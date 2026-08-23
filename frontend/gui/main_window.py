@@ -169,20 +169,69 @@ class FoliumMainWindow(QMainWindow):
 
         # Clock
         self.clock_label = QLabel()
-        self.clock_label.setStyleSheet(f"color: {FROST_1}; font-weight: bold; padding: 0 12px;")
+        self.clock_label.setStyleSheet(f"color: {FROST_1}; font-weight: bold; padding: 0 10px;")
         self.status_bar.addPermanentWidget(self.clock_label)
+
+        # RAM Usage Monitor
+        self.ram_label = QLabel("RAM: -- MB")
+        self.ram_label.setStyleSheet(f"color: {SNOW_STORM_0}; padding: 0 10px;")
+        self.status_bar.addPermanentWidget(self.ram_label)
+
+        # Active Workers count
+        self.workers_label = QLabel("⚡ WORKERS: IDLE")
+        self.workers_label.setStyleSheet(f"color: {FROST_2}; font-weight: bold; padding: 0 10px;")
+        self.status_bar.addPermanentWidget(self.workers_label)
 
         # Mode indicator
         self.mode_label = QLabel("● LIVE DATABASE")
-        self.mode_label.setStyleSheet(f"color: {AURORA_GREEN}; font-weight: bold; padding: 0 12px;")
+        self.mode_label.setStyleSheet(f"color: {AURORA_GREEN}; font-weight: bold; padding: 0 10px;")
         self.status_bar.addPermanentWidget(self.mode_label)
 
-        # DB status
+        # DB status & latency
         self.db_label = QLabel("DB: Connecting...")
-        self.db_label.setStyleSheet(f"color: {SNOW_STORM_0}; padding: 0 12px;")
+        self.db_label.setStyleSheet(f"color: {SNOW_STORM_0}; padding: 0 10px;")
         self.status_bar.addWidget(self.db_label)
 
         self._update_db_status()
+        self._update_system_diagnostics()
+
+    def _update_system_diagnostics(self):
+        """Update live RAM usage and active worker threads counter."""
+        import os
+        # 1. RAM Usage
+        try:
+            import psutil
+            process = psutil.Process(os.getpid())
+            mem_mb = process.memory_info().rss / (1024 * 1024)
+            self.ram_label.setText(f"RAM: {mem_mb:.1f} MB")
+        except Exception:
+            # Linux fallback via procfs
+            try:
+                with open("/proc/self/statm") as f:
+                    pages = int(f.read().split()[1])
+                    mem_mb = (pages * os.sysconf("SC_PAGE_SIZE")) / (1024 * 1024)
+                    self.ram_label.setText(f"RAM: {mem_mb:.1f} MB")
+            except Exception:
+                self.ram_label.setText("RAM: OK")
+
+        # 2. Active Workers
+        active_count = 0
+        for attr in ["_fetch_worker", "_scanner_worker", "_inference_worker"]:
+            w = getattr(self, attr, None)
+            if w is not None and hasattr(w, "isRunning") and w.isRunning():
+                active_count += 1
+
+        if hasattr(self, "backtest_lab") and hasattr(self.backtest_lab, "_worker"):
+            bt_w = self.backtest_lab._worker
+            if bt_w is not None and hasattr(bt_w, "isRunning") and bt_w.isRunning():
+                active_count += 1
+
+        if active_count > 0:
+            self.workers_label.setText(f"⚙️ ACTIVE ({active_count})")
+            self.workers_label.setStyleSheet(f"color: {AURORA_YELLOW}; font-weight: bold; padding: 0 10px;")
+        else:
+            self.workers_label.setText("⚡ IDLE")
+            self.workers_label.setStyleSheet(f"color: {FROST_2}; font-weight: bold; padding: 0 10px;")
 
     def _update_db_status(self):
         try:
@@ -212,7 +261,8 @@ class FoliumMainWindow(QMainWindow):
 
     def _update_clock(self):
         now = datetime.now().strftime("%d %b %Y  %H:%M:%S").upper()
-        self.clock_label.setText(now)
+        self.clock_label.setText(f"🕒 {now}")
+        self._update_system_diagnostics()
 
     # ── Dock Panels ──────────────────────────────────────────────
 
@@ -551,3 +601,47 @@ class FoliumMainWindow(QMainWindow):
 
     def _show_status(self, msg: str, timeout: int = 3000):
         self.status_bar.showMessage(msg, timeout)
+
+    # ── Graceful Teardown on Window Close ─────────────────────────
+
+    def closeEvent(self, event):
+        """
+        Graceful Teardown (Zero Zombie Workers Policy).
+        Safely cancel, drain, and wait for all active background QThreads
+        to prevent dangling threads, SQLite DB locks, and memory leaks.
+        """
+        # Stop status clock timer
+        if hasattr(self, "clock_timer") and self.clock_timer.isActive():
+            self.clock_timer.stop()
+
+        active_workers = []
+
+        # 1. Collect all potential workers
+        for worker_attr in ["_fetch_worker", "_scanner_worker", "_inference_worker"]:
+            w = getattr(self, worker_attr, None)
+            if w is not None and hasattr(w, "isRunning") and w.isRunning():
+                active_workers.append(w)
+
+        # 2. Backtest lab worker
+        if hasattr(self, "backtest_lab") and hasattr(self.backtest_lab, "_worker"):
+            bt_w = self.backtest_lab._worker
+            if bt_w is not None and hasattr(bt_w, "isRunning") and bt_w.isRunning():
+                active_workers.append(bt_w)
+
+        # 3. Cancel and drain each worker
+        for worker in active_workers:
+            try:
+                if hasattr(worker, "cancel"):
+                    worker.cancel()
+                elif hasattr(worker, "requestInterruption"):
+                    worker.requestInterruption()
+
+                # Bounded wait (2000ms max)
+                if not worker.wait(2000):
+                    # Force terminate if still unresponsive
+                    worker.terminate()
+                    worker.wait(500)
+            except Exception:
+                pass
+
+        event.accept()

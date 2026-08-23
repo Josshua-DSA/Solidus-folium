@@ -44,36 +44,73 @@ FROST_0        = "#8FBCBB"
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Custom Candlestick Graphics Item (PyQtGraph)
+# Custom Candlestick Graphics Item (PyQtGraph with Viewport Culling)
 # ═══════════════════════════════════════════════════════════════════
 
 class CandlestickItem(pg.GraphicsObject):
-    """Custom GraphicsObject to render OHLC candlesticks in a single draw pass."""
+    """
+    Optimized Candlestick GraphicsObject with Dynamic Viewport Culling & LOD.
+    Only paints bars visible within the current viewRect / viewRange to ensure
+    smooth 60 FPS performance even with 5000+ historical bars.
+    """
 
     def __init__(self, data=None):
         super().__init__()
-        self.data = data  # list of (t, open, high, low, close)
-        self.picture = QPicture()
-        if data is not None:
-            self.generatePicture()
+        self._data = np.array(data) if data is not None else np.empty((0, 5))
+        self._bounds = pg.QtCore.QRectF()
+        if data is not None and len(data) > 0:
+            self._compute_bounds()
 
     def set_data(self, data):
-        self.data = data
-        self.generatePicture()
+        if data is not None and len(data) > 0:
+            self._data = np.array(data)
+            self._compute_bounds()
+        else:
+            self._data = np.empty((0, 5))
+            self._bounds = pg.QtCore.QRectF()
         self.informViewBoundsChanged()
         self.update()
 
-    def generatePicture(self):
-        self.picture = QPicture()
-        p = QPainter(self.picture)
-        w = 0.35  # bar half-width
+    def _compute_bounds(self):
+        if len(self._data) == 0:
+            self._bounds = pg.QtCore.QRectF()
+            return
+        t_min = self._data[:, 0].min()
+        t_max = self._data[:, 0].max()
+        l_min = self._data[:, 3].min()
+        h_max = self._data[:, 1:5].max()
+        self._bounds = pg.QtCore.QRectF(t_min - 0.5, l_min, (t_max - t_min) + 1.0, max(h_max - l_min, 1.0))
 
+    def boundingRect(self):
+        return self._bounds
+
+    def paint(self, p, *args):
+        if len(self._data) == 0:
+            return
+
+        # Viewport Culling: extract visible X range from ViewBox
+        view = self.getViewBox()
+        if view is not None:
+            view_range = view.viewRange()[0]
+            x_min, x_max = view_range[0] - 2, view_range[1] + 2
+            mask = (self._data[:, 0] >= x_min) & (self._data[:, 0] <= x_max)
+            visible_data = self._data[mask]
+        else:
+            visible_data = self._data
+
+        if len(visible_data) == 0:
+            return
+
+        w = 0.35  # bar half-width
         pen_bull = QPen(QColor(CANDLE_BULL), 1.2)
         pen_bear = QPen(QColor(CANDLE_BEAR), 1.2)
         brush_bull = QBrush(QColor(CANDLE_BULL))
         brush_bear = QBrush(QColor(CANDLE_BEAR))
 
-        for row in self.data:
+        # Level of Detail (LOD): if zoomed out (>600 bars visible), skip wick drawing details
+        lod_fast = len(visible_data) > 600
+
+        for row in visible_data:
             t, o, h, l, c = row[0], row[1], row[2], row[3], row[4]
             if c >= o:
                 p.setPen(pen_bull)
@@ -82,22 +119,17 @@ class CandlestickItem(pg.GraphicsObject):
                 p.setPen(pen_bear)
                 p.setBrush(brush_bear)
 
-            # Wick
-            p.drawLine(pg.QtCore.QPointF(t, l), pg.QtCore.QPointF(t, h))
-
-            # Body
-            body_top = max(o, c)
-            body_bot = min(o, c)
-            body_h = max(body_top - body_bot, 0.001 * (h - l if h > l else 1))
-            p.drawRect(pg.QtCore.QRectF(t - w, body_bot, w * 2, body_h))
-
-        p.end()
-
-    def paint(self, p, *args):
-        p.drawPicture(0, 0, self.picture)
-
-    def boundingRect(self):
-        return pg.QtCore.QRectF(self.picture.boundingRect())
+            if not lod_fast:
+                # High Detail: Wick + Box Body
+                p.drawLine(pg.QtCore.QPointF(t, l), pg.QtCore.QPointF(t, h))
+                body_top = max(o, c)
+                body_bot = min(o, c)
+                body_h = max(body_top - body_bot, 0.001 * (h - l if h > l else 1))
+                p.drawRect(pg.QtCore.QRectF(t - w, body_bot, w * 2, body_h))
+            else:
+                # Fast LOD: Single High-Low Vertical Line + Close Tick
+                p.drawLine(pg.QtCore.QPointF(t, l), pg.QtCore.QPointF(t, h))
+                p.drawLine(pg.QtCore.QPointF(t, c), pg.QtCore.QPointF(t + w, c))
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -314,6 +346,9 @@ class ChartCanvasWidget(QWidget):
         # Auto-range
         self.price_plot.autoRange()
         self.volume_plot.autoRange()
+
+        import gc
+        gc.collect()
 
         # Update info header with latest candle
         if len(df) > 0:

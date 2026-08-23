@@ -551,3 +551,47 @@ class FoliumMainWindow(QMainWindow):
 
     def _show_status(self, msg: str, timeout: int = 3000):
         self.status_bar.showMessage(msg, timeout)
+
+    # ── Graceful Teardown on Window Close ─────────────────────────
+
+    def closeEvent(self, event):
+        """
+        Graceful Teardown (Zero Zombie Workers Policy).
+        Safely cancel, drain, and wait for all active background QThreads
+        to prevent dangling threads, SQLite DB locks, and memory leaks.
+        """
+        # Stop status clock timer
+        if hasattr(self, "clock_timer") and self.clock_timer.isActive():
+            self.clock_timer.stop()
+
+        active_workers = []
+
+        # 1. Collect all potential workers
+        for worker_attr in ["_fetch_worker", "_scanner_worker", "_inference_worker"]:
+            w = getattr(self, worker_attr, None)
+            if w is not None and hasattr(w, "isRunning") and w.isRunning():
+                active_workers.append(w)
+
+        # 2. Backtest lab worker
+        if hasattr(self, "backtest_lab") and hasattr(self.backtest_lab, "_worker"):
+            bt_w = self.backtest_lab._worker
+            if bt_w is not None and hasattr(bt_w, "isRunning") and bt_w.isRunning():
+                active_workers.append(bt_w)
+
+        # 3. Cancel and drain each worker
+        for worker in active_workers:
+            try:
+                if hasattr(worker, "cancel"):
+                    worker.cancel()
+                elif hasattr(worker, "requestInterruption"):
+                    worker.requestInterruption()
+
+                # Bounded wait (2000ms max)
+                if not worker.wait(2000):
+                    # Force terminate if still unresponsive
+                    worker.terminate()
+                    worker.wait(500)
+            except Exception:
+                pass
+
+        event.accept()

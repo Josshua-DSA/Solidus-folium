@@ -33,3 +33,10 @@ mlflow.db*
 artifacts/registry.db*
 artifacts/*.db*
 artifacts/saved_models/*.pkl
+
+# Secrets & Harvested External Data
+.env
+.env.*
+!.env.example
+data/eulerpool/
+data/folium_snapshot.db*

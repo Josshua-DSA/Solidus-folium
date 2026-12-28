@@ -242,3 +242,70 @@ def test_cast_float32_preserves_dates_and_strings() -> None:
     assert casted.schema["symbol"] == pl.String
     assert casted.schema["in_idx500"] == pl.Boolean
     assert casted.schema["count"] == pl.Int64
+
+
+def test_build_macro_obs_core_lags_exclusions_and_determinism(tmp_path: pathlib.Path) -> None:
+    from scripts.build_ml_packs import ECB_CORE_LAGS, build_macro_obs_core
+
+    cutoff = date(2026, 12, 28)
+    obs_a = tmp_path / "obs_a"
+    obs_b = tmp_path / "obs_b"
+    obs_a.mkdir()
+    obs_b.mkdir()
+
+    rows = [
+        # Excluded projection series (even if explicitly passed in lag map)
+        {"date": "2026-10-01", "value": 24000.0, "symbol": "GDPPOT", "ticker": "GDPPOT"},
+        {"date": "2036-10-01", "value": 28000.0, "symbol": "GDPPOT", "ticker": "GDPPOT"},
+        {"date": "2026-10-01", "value": 4.2, "symbol": "NROU", "ticker": "NROU"},
+        # Underscore ECB symbol matched against slash key in ECB_CORE_LAGS (+1d)
+        {"date": "2026-12-27", "value": 19500.0, "symbol": "EXR_D.IDR.EUR.SP00.A", "ticker": "EXR_D.IDR.EUR.SP00.A"},
+        # date == cutoff but avail_date = cutoff + 1d -> must be dropped
+        {"date": "2026-12-28", "value": 19600.0, "symbol": "EXR_D.IDR.EUR.SP00.A", "ticker": "EXR_D.IDR.EUR.SP00.A"},
+        # Substring U2_10Y.YLD and 10Y.YLD rules (+35d)
+        {"date": "2026-11-20", "value": 2.85, "symbol": "FM_M.U2.EUR.4F.BB.U2_10Y.YLD", "ticker": "FM_M.U2.EUR.4F.BB.U2_10Y.YLD"},
+        {"date": "2026-12-01", "value": 2.90, "symbol": "FM_M.U2.EUR.4F.BB.U2_10Y.YLD", "ticker": "FM_M.U2.EUR.4F.BB.U2_10Y.YLD"},
+        {"date": "2026-11-01", "value": 3.10, "symbol": "ALT_M.10Y.YLD", "ticker": "ALT_M.10Y.YLD"},
+        # Duplicate (symbol, date) with different values -> deterministic regardless of row order
+        {"date": "2026-12-10", "value": 1.05, "symbol": "EXR_D.USD.EUR.SP00.A", "ticker": "EXR_D.USD.EUR.SP00.A"},
+        {"date": "2026-12-10", "value": 1.09, "symbol": "EXR_D.USD.EUR.SP00.A", "ticker": "EXR_D.USD.EUR.SP00.A"},
+        # Unrequested series ignored
+        {"date": "2026-12-01", "value": 99.0, "symbol": "UNLISTED_SERIES", "ticker": "UNLISTED_SERIES"},
+    ]
+    pl.DataFrame(rows).write_parquet(obs_a / "part0.parquet")
+    pl.DataFrame(list(reversed(rows))).write_parquet(obs_b / "part0.parquet")
+
+    lag_map = {**ECB_CORE_LAGS, "GDPPOT": 1, "NROU": 1}
+    out_a = build_macro_obs_core(obs_a, lag_map, cutoff=cutoff)
+    out_b = build_macro_obs_core(obs_b, lag_map, cutoff=cutoff)
+
+    assert out_a.equals(out_b)
+    syms = set(out_a["symbol"].unique().to_list())
+    assert syms == {
+        "EXR_D.IDR.EUR.SP00.A",
+        "EXR_D.USD.EUR.SP00.A",
+        "FM_M.U2.EUR.4F.BB.U2_10Y.YLD",
+        "ALT_M.10Y.YLD",
+    }
+    assert out_a.filter(pl.col("date") > cutoff).is_empty()
+    assert out_a.filter(pl.col("avail_date") > cutoff).is_empty()
+
+    idr_row = out_a.filter(pl.col("symbol") == "EXR_D.IDR.EUR.SP00.A")
+    assert idr_row.height == 1
+    assert idr_row["lag_days"][0] == 1
+    assert idr_row["avail_date"][0] == date(2026, 12, 28)
+
+    u2_row = out_a.filter(pl.col("symbol") == "FM_M.U2.EUR.4F.BB.U2_10Y.YLD")
+    assert u2_row.height == 1
+    assert u2_row["lag_days"][0] == 35
+    assert u2_row["date"][0] == date(2026, 11, 20)
+    assert u2_row["avail_date"][0] == date(2026, 12, 25)
+
+    alt_row = out_a.filter(pl.col("symbol") == "ALT_M.10Y.YLD")
+    assert alt_row.height == 1
+    assert alt_row["lag_days"][0] == 35
+    assert alt_row["avail_date"][0] == date(2026, 12, 6)
+
+    usd_row = out_a.filter(pl.col("symbol") == "EXR_D.USD.EUR.SP00.A")
+    assert usd_row.height == 1
+    assert usd_row["value"][0] == pytest.approx(1.09)

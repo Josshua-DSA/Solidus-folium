@@ -233,11 +233,10 @@ def build_crypto_top50_daily(
         .filter(pl.col("date") <= cutoff)
         .with_columns((pl.col("date") + pl.duration(days=1)).alias("avail_date"))
         .filter(pl.col("avail_date") <= cutoff)
-        .sort(["symbol", "_ts_utc"])
         .group_by(["symbol", "date"])
         .agg(
-            pl.col("close").last().alias("close"),
-            pl.col("avail_date").last().alias("avail_date"),
+            pl.col("close").sort_by("_ts_utc").last().alias("close"),
+            pl.col("avail_date").sort_by("_ts_utc").last().alias("avail_date"),
         )
         .collect()
     )
@@ -308,11 +307,10 @@ def build_crypto_top50_daily(
         .filter(pl.col("date") <= cutoff)
         .with_columns((pl.col("date") + pl.duration(days=1)).alias("avail_date"))
         .filter(pl.col("avail_date") <= cutoff)
-        .sort(["symbol", "_ts_utc"])
         .group_by(["symbol", "date"])
         .agg(
-            pl.col("close").last().alias("close"),
-            pl.col("avail_date").last().alias("avail_date"),
+            pl.col("close").sort_by("_ts_utc").last().alias("close"),
+            pl.col("avail_date").sort_by("_ts_utc").last().alias("avail_date"),
         )
         .with_columns(pl.lit("fx_hourly").alias("source"))
         .select("symbol", "date", "avail_date", "close", "source")
@@ -386,7 +384,8 @@ def build_macro_obs_core(
         .join(lag_df, on="symbol", how="inner")
         .with_columns((pl.col("date") + pl.duration(days=pl.col("lag_days"))).alias("avail_date"))
         .filter((pl.col("date") <= cutoff) & (pl.col("avail_date") <= cutoff))
-        .unique(subset=["symbol", "date"], keep="last")
+        .sort(["symbol", "date", "value"])
+        .unique(subset=["symbol", "date"], keep="last", maintain_order=True)
         .select("symbol", "date", "avail_date", "lag_days", "value")
         .sort(["symbol", "date"])
     )
@@ -1022,6 +1021,7 @@ def _populate_cross_asset_macro_fx(pack_dir: pathlib.Path, audit_path: pathlib.P
         ],
         disclosures=[
             "**Crypto close-only disclosure:** `crypto_top50_daily.parquet` is **close-only** (no OHLC/volume). It selects the top 48 active (`max_date >= 2026-12-01`) deduplicated coins from `crypto_quotes` (numeric `_<digits>` aliases stripped and identical series fingerprints removed) plus daily UTC-collapsed `BTCUSD` and `ETHUSD` from `fx_hourly` (`source = 'fx_hourly'`).",
+            "**Crypto shard alphabetical skew:** The 48 `crypto_quotes` coins skew alphabetically (`4`/`A`/`B..BNT`) because the underlying harvested shard only covers alphabetically up through `BNT`, and are **not** a market-cap-ranked top 48 (whereas `BTCUSD` and `ETHUSD` come from `fx_hourly`).",
             "**FRED projection exclusions:** `GDPPOT` and `NROU` (projections through `2036`) are excluded entirely from `fred_obs_core.parquet`. Note: `DGS3MO` is listed in `FRED_CORE_LAGS` but absent from the source FRED shard (0 rows).",
             "Revised macro backtests should prefer `macro_vintages.parquet` (true `valid_from`/`valid_to`) over latest-vintage `fred_obs_core.parquet`.",
             "`commodities_clean.parquet` enforces `no_cross_cadence_ret` (0 `log_ret_1p` values across `gap_days > 4`).",

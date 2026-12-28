@@ -45,6 +45,14 @@ class KeyPressReader:
             except Exception:
                 pass
 
+    def __enter__(self):
+        self.set_raw()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.restore_normal()
+        return False
+
     def get_key(self, timeout: Optional[float] = 0.05) -> Optional[str]:
         """Gets a single keypress if available within timeout window."""
         if not self.is_tty or self.fd is None:

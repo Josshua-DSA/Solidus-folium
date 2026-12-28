@@ -636,3 +636,172 @@ def test_macro_join_asof_tie_break_keeps_latest_date(tmp_path: pathlib.Path) -> 
     assert row[0] == pytest.approx(0.044)
     assert row[1] == pytest.approx(0.077)
 
+
+def _write_custom_research_bundle(
+    bundle_dir: pathlib.Path,
+    *,
+    model_id: str,
+    rows: list[dict[str, object]],
+    data_end_date: str = "2026-12-28",
+) -> pathlib.Path:
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "model_id": model_id,
+        "track": "research",
+        "model_type": "lightgbm",
+        "data_end_date": data_end_date,
+    }
+    (bundle_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    pl.DataFrame(rows).write_parquet(bundle_dir / "oos_predictions.parquet")
+    return bundle_dir
+
+
+@pytest.mark.parametrize("bad_prob", [float("inf"), float("nan")])
+def test_snapshot_rejects_non_finite_probability_and_keeps_existing_db(
+    tmp_path: pathlib.Path, bad_prob: float
+) -> None:
+    clean_dir = tmp_path / "clean"
+    _write_synthetic_clean_dir(clean_dir)
+    out_path = tmp_path / "folium_snapshot.db"
+
+    build_snapshot(out_path, research_bundles=None, clean_dir=clean_dir)
+    with sqlite3.connect(out_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO snapshot_meta (key, value) VALUES ('sentinel', 'keep-me')"
+        )
+        conn.commit()
+
+    bad_bundle = _write_custom_research_bundle(
+        tmp_path / "bad_prob_bundle",
+        model_id="bad_prob_model",
+        rows=[
+            {
+                "date": dt.date(2026, 12, 23),
+                "ticker": "BBCA.JK",
+                "fold_id": 1,
+                "p_loss": bad_prob,
+                "p_neutral": 0.3,
+                "p_profit": 0.5,
+                "alpha_z": 0.1,
+                "confidence_1_5": 3,
+                "top_drivers": None,
+            }
+        ],
+    )
+
+    with pytest.raises(ValueError, match="p_loss"):
+        build_snapshot(out_path, research_bundles=[bad_bundle], clean_dir=clean_dir)
+
+    assert not out_path.with_suffix(".db.tmp").exists()
+    with _open_ro(out_path) as conn:
+        meta = dict(conn.execute("SELECT key, value FROM snapshot_meta").fetchall())
+        assert meta["sentinel"] == "keep-me"
+
+
+def test_snapshot_rejects_non_finite_confidence_and_maps_nan_to_null(
+    tmp_path: pathlib.Path,
+) -> None:
+    clean_dir = tmp_path / "clean"
+    _write_synthetic_clean_dir(clean_dir)
+    out_path = tmp_path / "folium_snapshot.db"
+
+    nan_conf_bundle = _write_custom_research_bundle(
+        tmp_path / "nan_conf_bundle",
+        model_id="nan_conf_model",
+        rows=[
+            {
+                "date": dt.date(2026, 12, 23),
+                "ticker": "BBCA.JK",
+                "fold_id": 1,
+                "p_loss": 0.2,
+                "p_neutral": 0.3,
+                "p_profit": 0.5,
+                "alpha_z": 0.5,
+                "confidence_1_5": float("nan"),
+                "top_drivers": None,
+            }
+        ],
+    )
+
+    build_snapshot(out_path, research_bundles=[nan_conf_bundle], clean_dir=clean_dir)
+    with _open_ro(out_path) as conn:
+        conf_val = conn.execute(
+            "SELECT confidence_1_5 FROM research_oos_replay WHERE model_id = 'nan_conf_model'"
+        ).fetchone()
+    assert conf_val == (None,)
+
+    inf_conf_bundle = _write_custom_research_bundle(
+        tmp_path / "inf_conf_bundle",
+        model_id="inf_conf_model",
+        rows=[
+            {
+                "date": dt.date(2026, 12, 23),
+                "ticker": "BBCA.JK",
+                "fold_id": 1,
+                "p_loss": 0.2,
+                "p_neutral": 0.3,
+                "p_profit": 0.5,
+                "alpha_z": 0.5,
+                "confidence_1_5": float("inf"),
+                "top_drivers": None,
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="confidence_1_5"):
+        build_snapshot(out_path, research_bundles=[inf_conf_bundle], clean_dir=clean_dir)
+
+
+def test_snapshot_dedup_prefers_highest_fold_id_deterministically(
+    tmp_path: pathlib.Path,
+) -> None:
+    clean_dir = tmp_path / "clean"
+    _write_synthetic_clean_dir(clean_dir)
+    out_path = tmp_path / "folium_snapshot.db"
+
+    # Put fold_id=3 BEFORE fold_id=1 so insertion-order dedup would pick fold_id=1.
+    dup_bundle = _write_custom_research_bundle(
+        tmp_path / "dup_fold_bundle",
+        model_id="dup_fold_model",
+        rows=[
+            {
+                "date": dt.date(2026, 12, 23),
+                "ticker": "BBCA.JK",
+                "fold_id": 3,
+                "p_loss": 0.11,
+                "p_neutral": 0.22,
+                "p_profit": 0.67,
+                "alpha_z": 1.5,
+                "confidence_1_5": 5,
+                "top_drivers": None,
+            },
+            {
+                "date": dt.date(2026, 12, 23),
+                "ticker": "BBCA.JK",
+                "fold_id": 1,
+                "p_loss": 0.60,
+                "p_neutral": 0.25,
+                "p_profit": 0.15,
+                "alpha_z": -0.5,
+                "confidence_1_5": 2,
+                "top_drivers": None,
+            },
+        ],
+    )
+
+    build_snapshot(out_path, research_bundles=[dup_bundle], clean_dir=clean_dir)
+    with _open_ro(out_path) as conn:
+        row = conn.execute(
+            """
+            SELECT fold_id, p_loss, p_neutral, p_profit, confidence_1_5
+            FROM research_oos_replay
+            WHERE model_id = 'dup_fold_model' AND date = '2026-12-23' AND ticker = 'BBCA.JK'
+            """
+        ).fetchone()
+    assert row is not None
+    assert row[0] == 3
+    assert row[1] == pytest.approx(0.11)
+    assert row[2] == pytest.approx(0.22)
+    assert row[3] == pytest.approx(0.67)
+    assert row[4] == 5
+
+

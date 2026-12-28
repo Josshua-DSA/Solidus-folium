@@ -169,6 +169,46 @@ def _finite_float(val: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def _require_finite_prob(val: Any, model_id: str, field: str) -> float:
+    if val is None or isinstance(val, bool):
+        raise ValueError(
+            f"Research bundle {model_id!r} has invalid {field}={val!r}"
+        )
+    try:
+        f = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Research bundle {model_id!r} has invalid {field}={val!r}"
+        ) from exc
+    if not math.isfinite(f):
+        raise ValueError(
+            f"Research bundle {model_id!r} has non-finite {field}={val!r}"
+        )
+    return f
+
+
+def _parse_confidence_1_5(conf_val: Any, model_id: str) -> int | None:
+    if conf_val is None:
+        return None
+    if isinstance(conf_val, bool):
+        raise ValueError(
+            f"Research bundle {model_id!r} has invalid confidence_1_5={conf_val!r}"
+        )
+    try:
+        f = float(conf_val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Research bundle {model_id!r} has invalid confidence_1_5={conf_val!r}"
+        ) from exc
+    if math.isnan(f):
+        return None
+    if not math.isfinite(f):
+        raise ValueError(
+            f"Research bundle {model_id!r} has non-finite confidence_1_5={conf_val!r}"
+        )
+    return int(conf_val)
+
+
 def _iso_date(val: Any) -> str | None:
     if val is None:
         return None
@@ -305,7 +345,9 @@ def _load_and_validate_research_bundles(
                 .sort("date", descending=True)
                 .head(RESEARCH_DATES_CAP)
             )
-            df = df.join(keep_dates, on="date", how="semi").sort(["date", "ticker"])
+            df = df.join(keep_dates, on="date", how="semi").sort(
+                ["date", "ticker", "fold_id"], maintain_order=True
+            )
             max_pred_iso = max_date.isoformat() if max_date is not None else ""
         else:
             max_pred_iso = ""
@@ -333,11 +375,11 @@ def _load_and_validate_research_bundles(
                     d_iso,
                     str(rec["ticker"]),
                     int(rec["fold_id"]),
-                    float(rec["p_loss"]),
-                    float(rec["p_neutral"]),
-                    float(rec["p_profit"]),
+                    _require_finite_prob(rec["p_loss"], model_id, "p_loss"),
+                    _require_finite_prob(rec["p_neutral"], model_id, "p_neutral"),
+                    _require_finite_prob(rec["p_profit"], model_id, "p_profit"),
                     _finite_float(rec["alpha_z"]) if has_alpha else None,
-                    int(conf_val) if conf_val is not None else None,
+                    _parse_confidence_1_5(conf_val, model_id),
                     _serialize_top_drivers(rec["top_drivers"]) if has_drivers else None,
                 )
             )

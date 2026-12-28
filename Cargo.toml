@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/folium-domain",
+    "crates/folium-storage",
+    "crates/folium-features",
+    "crates/folium-ml",
+    "crates/folium-market-feed",
+    "crates/folium-risk",
+    "crates/folium-execution",
+    "crates/folium-backtest",
+    "crates/folium-app",
+    "crates/folium-server",
+    "crates/folium-tui",
+    "crates/folium-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs", "io-util"] }
+futures-util = "0.3"
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+rusqlite = { version = "0.33", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+uuid = { version = "1", features = ["v7", "serde"] }
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+ratatui = { version = "0.29", features = ["all-widgets"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+clap = { version = "4", features = ["derive"] }
+arrow = { version = "54", default-features = false, features = ["ipc", "ffi"] }
+parquet = { version = "54", default-features = false, features = ["arrow", "zstd"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
+rust-embed = "8"
+mime_guess = "2"
+open = "5"
+unicode-width = "0.2"
+tempfile = "3"
+
+folium-domain = { path = "crates/folium-domain" }
+folium-storage = { path = "crates/folium-storage" }
+folium-features = { path = "crates/folium-features" }
+folium-ml = { path = "crates/folium-ml" }
+folium-market-feed = { path = "crates/folium-market-feed" }
+folium-risk = { path = "crates/folium-risk" }
+folium-execution = { path = "crates/folium-execution" }
+folium-backtest = { path = "crates/folium-backtest" }
+folium-app = { path = "crates/folium-app" }
+folium-server = { path = "crates/folium-server" }
+folium-tui = { path = "crates/folium-tui" }

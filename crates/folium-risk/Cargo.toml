@@ -1,0 +1,11 @@
+[package]
+name = "folium-risk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+folium-domain.workspace = true
+folium-features.workspace = true
+serde.workspace = true
+thiserror.workspace = true

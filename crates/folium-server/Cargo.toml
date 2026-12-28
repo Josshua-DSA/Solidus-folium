@@ -1,0 +1,27 @@
+[package]
+name = "folium-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+folium-domain.workspace = true
+folium-app.workspace = true
+folium-backtest.workspace = true
+folium-storage.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+hex.workspace = true
+rust-embed.workspace = true
+mime_guess.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }

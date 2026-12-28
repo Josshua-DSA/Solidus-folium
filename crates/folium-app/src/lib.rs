@@ -1,0 +1,757 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use folium_backtest::{run_momentum_backtest, BacktestConfig, BacktestReport};
+use folium_domain::{
+    idr_to_sen, sen_to_idr, validate_ticker, DomainError, FillRecord, FoliumConfig,
+    Fundamentals, IntradayBar, KseiFlowDelta, MacroRegimeRow, ModelTrack, ModelVersion, OhlcvBar,
+    ScreenerPitRow, Side, SnapshotMeta, SEN_PER_IDR,
+};
+use folium_execution::{replay_ledger, CostBreakdown, TransactionCostModel};
+use folium_features::{compute_features_single, export_dataset_parquet, LOOKBACK_BARS_REQUIRED};
+use folium_market_feed::{jats_session_status, MarketFeedClient};
+use folium_ml::ProductionModel;
+use folium_risk::{check_drift, DriftAlert, PreTradeContext, PreTradeRiskGateway, RiskVerdict};
+use folium_storage::{MarketRepo, SnapshotRepo, StateRepo, StorageError};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum AppError {
+    #[error("domain error: {0}")]
+    Domain(#[from] DomainError),
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    #[error("execution error: {0}")]
+    Execution(#[from] folium_execution::ExecutionError),
+    #[error("feature error: {0}")]
+    Feature(#[from] folium_features::FeatureError),
+    #[error("ml error: {0}")]
+    Ml(#[from] folium_ml::MlError),
+    #[error("feed error: {0}")]
+    Feed(#[from] folium_market_feed::FeedError),
+    #[error("research track blocked: {0}")]
+    Forbidden(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("rejected: {0}")]
+    Rejected(String),
+}
+
+pub type AppResult<T> = Result<T, AppError>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthStatus {
+    pub status: String,
+    pub service: String,
+    pub api_version: String,
+    pub mode: String,
+    pub db_ok: bool,
+    pub price_rows: i64,
+    pub ticker_count: usize,
+    pub prod_model: Option<String>,
+    pub snapshot_available: bool,
+    pub jats_label: String,
+    pub jats_open: bool,
+    pub clock_wib: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PositionView {
+    pub ticker: String,
+    pub shares: i64,
+    pub lots: i64,
+    pub avg_price_idr: f64,
+    pub last_price_idr: f64,
+    pub market_value_idr: f64,
+    pub cost_basis_idr: f64,
+    pub unrealized_pnl_idr: f64,
+    pub unrealized_pnl_pct: f64,
+    pub weight_pct: f64,
+    pub sector: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortfolioSummary {
+    pub account_id: String,
+    pub mode: String,
+    pub cash_idr: f64,
+    pub market_value_idr: f64,
+    pub nav_idr: f64,
+    pub initial_cash_idr: f64,
+    pub realized_pnl_idr: f64,
+    pub unrealized_pnl_idr: f64,
+    pub total_return_pct: f64,
+    pub drawdown_pct: f64,
+    pub positions: Vec<PositionView>,
+    pub drift_alerts: Vec<DriftAlert>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderPreviewRequest {
+    pub ticker: String,
+    pub side: Side,
+    pub lots: i64,
+    pub price_idr: f64,
+    pub model_version_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderPreviewResponse {
+    pub verdict: String,
+    pub reasons: Vec<String>,
+    pub ticker: String,
+    pub side: Side,
+    pub quantity_shares: i64,
+    pub requested_price_idr: f64,
+    pub execution_price_idr: f64,
+    pub commission_idr: f64,
+    pub tax_idr: f64,
+    pub levy_idr: f64,
+    pub slippage_audit_idr: f64,
+    pub cash_impact_idr: f64,
+    pub post_trade_position_pct: f64,
+    pub post_trade_sector_pct: f64,
+    pub portfolio_var_95_pct: Option<f64>,
+    pub preview_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecuteOrderRequest {
+    pub ticker: String,
+    pub side: Side,
+    pub lots: i64,
+    pub price_idr: f64,
+    pub preview_token: String,
+    pub idempotency_key: String,
+    pub model_version_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScannerSignal {
+    pub ticker: String,
+    pub signal: String,
+    pub price_idr: f64,
+    pub score_pct: f64,
+    pub p_loss: Option<f64>,
+    pub p_neutral: Option<f64>,
+    pub p_profit: Option<f64>,
+    pub stop_loss_idr: f64,
+    pub take_profit_idr: f64,
+    pub rr_ratio: f64,
+    pub track: String,
+    pub model_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TickerInspectData {
+    pub ticker: String,
+    pub ohlcv: Vec<OhlcvBar>,
+    pub intraday: Vec<IntradayBar>,
+    pub fundamentals: Option<Fundamentals>,
+    pub ksei_history: Vec<KseiFlowDelta>,
+    pub ml_probs: Option<[f32; 3]>,
+    pub ml_model_id: Option<String>,
+}
+
+struct StoredPreview {
+    ticker: String,
+    side: Side,
+    quantity_shares: i64,
+    requested_price_sen: i64,
+    created_at: Instant,
+}
+
+pub struct FoliumApp {
+    pub config: FoliumConfig,
+    pub market: MarketRepo,
+    pub state: StateRepo,
+    pub snapshot: SnapshotRepo,
+    pub cost_model: TransactionCostModel,
+    pub risk_gateway: PreTradeRiskGateway,
+    prod_model: Mutex<Option<Arc<ProductionModel>>>,
+    previews: Mutex<HashMap<String, StoredPreview>>,
+}
+
+impl FoliumApp {
+    pub fn new(config: FoliumConfig) -> AppResult<Self> {
+        let market = MarketRepo::new(&config.market_db_path);
+        let state = StateRepo::new(&config.state_db_path);
+        let snapshot = SnapshotRepo::new(&config.snapshot_db_path);
+
+        if config.market_db_path.is_file() || config.market_db_path.parent().map(|p| p.is_dir()).unwrap_or(false) {
+            let _ = market.migrate();
+        }
+        state.migrate()?;
+        let init_sen = (config.initial_capital_idr.max(0.0) * (SEN_PER_IDR as f64)).round() as i64;
+        state.ensure_default_account(init_sen)?;
+
+        let cost_model = TransactionCostModel {
+            commission_buy_pct: config.commission_buy_pct,
+            commission_sell_pct: config.commission_sell_pct,
+            sell_tax_pct: config.sell_tax_pct,
+            bei_levy_pct: config.bei_levy_pct,
+            slippage_pct: config.slippage_pct,
+        };
+        let risk_gateway = PreTradeRiskGateway::new(config.risk.clone());
+
+        Ok(Self {
+            config,
+            market,
+            state,
+            snapshot,
+            cost_model,
+            risk_gateway,
+            prod_model: Mutex::new(None),
+            previews: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn try_load_production_model(&self) -> Option<Arc<ProductionModel>> {
+        if let Ok(guard) = self.prod_model.lock() {
+            if let Some(m) = guard.as_ref() {
+                return Some(m.clone());
+            }
+        }
+        let rec = self.state.get_production_model("xgboost").ok().flatten()
+            .or_else(|| self.state.get_production_model("lightgbm").ok().flatten())?;
+        match ProductionModel::load_verified(&rec, &self.config.artifacts_dir, false) {
+            Ok(loaded) => {
+                let arc = Arc::new(loaded);
+                if let Ok(mut guard) = self.prod_model.lock() {
+                    *guard = Some(arc.clone());
+                }
+                Some(arc)
+            }
+            Err(e) => {
+                tracing::warn!("production model load gate failed closed: {e}");
+                None
+            }
+        }
+    }
+
+    pub fn health(&self) -> HealthStatus {
+        let (rows, tickers, db_ok) = match (self.market.row_count(), self.market.get_available_tickers()) {
+            (Ok(r), Ok(t)) => (r, t.len(), true),
+            _ => (0, 0, false),
+        };
+        let prod_model = self
+            .state
+            .get_production_model("xgboost")
+            .ok()
+            .flatten()
+            .or_else(|| self.state.get_production_model("lightgbm").ok().flatten())
+            .map(|m| m.version_id);
+        let (label, open, clock) = jats_session_status(Utc::now());
+        HealthStatus {
+            status: "ok".to_string(),
+            service: "folium-server".to_string(),
+            api_version: "1".to_string(),
+            mode: "PAPER".to_string(),
+            db_ok,
+            price_rows: rows,
+            ticker_count: tickers,
+            prod_model,
+            snapshot_available: self.snapshot.is_available(),
+            jats_label: label.to_string(),
+            jats_open: open,
+            clock_wib: clock,
+        }
+    }
+
+    pub fn portfolio_summary(&self) -> AppResult<PortfolioSummary> {
+        let account = self
+            .state
+            .ensure_default_account((self.config.initial_capital_idr * (SEN_PER_IDR as f64)) as i64)?;
+        let entries = self.state.load_ledger_entries(&account.account_id)?;
+        let replayed = replay_ledger(&entries);
+        let latest = self.market.get_latest_prices().unwrap_or_default();
+        let sectors = self.market.load_all_sectors().unwrap_or_default();
+
+        let mut mv_sen = 0_i64;
+        let mut unreal_sen = 0_i64;
+        let mut raw_positions = Vec::new();
+        for (tk, pos) in &replayed.positions {
+            let last_sen = latest
+                .get(tk)
+                .map(|b| (b.close * (SEN_PER_IDR as f64)).round() as i64)
+                .unwrap_or(pos.avg_price_sen);
+            let mv = pos.shares.saturating_mul(last_sen);
+            let cost = pos.shares.saturating_mul(pos.avg_price_sen);
+            let upnl = mv - cost;
+            mv_sen = mv_sen.saturating_add(mv);
+            unreal_sen = unreal_sen.saturating_add(upnl);
+            raw_positions.push((tk.clone(), pos.shares, pos.avg_price_sen, last_sen, mv, cost, upnl));
+        }
+        let nav_sen = replayed.cash_sen.saturating_add(mv_sen);
+        let total_ret = if account.initial_cash_sen > 0 {
+            ((nav_sen - account.initial_cash_sen) as f64) / (account.initial_cash_sen as f64)
+        } else {
+            0.0
+        };
+        let dd = total_ret.min(0.0);
+
+        let mut positions: Vec<PositionView> = raw_positions
+            .into_iter()
+            .map(|(tk, sh, avg_sen, last_sen, mv, cost, upnl)| PositionView {
+                sector: sectors
+                    .get(&tk)
+                    .cloned()
+                    .unwrap_or_else(|| "Unclassified".to_string()),
+                ticker: tk,
+                shares: sh,
+                lots: sh / 100,
+                avg_price_idr: sen_to_idr(avg_sen),
+                last_price_idr: sen_to_idr(last_sen),
+                market_value_idr: sen_to_idr(mv),
+                cost_basis_idr: sen_to_idr(cost),
+                unrealized_pnl_idr: sen_to_idr(upnl),
+                unrealized_pnl_pct: if cost > 0 {
+                    (upnl as f64 / cost as f64) * 100.0
+                } else {
+                    0.0
+                },
+                weight_pct: if nav_sen > 0 {
+                    (mv as f64 / nav_sen as f64) * 100.0
+                } else {
+                    0.0
+                },
+            })
+            .collect();
+        positions.sort_by(|a, b| a.ticker.cmp(&b.ticker));
+
+        let drift_alerts = check_drift(dd, 0.0, &self.config.risk);
+        Ok(PortfolioSummary {
+            account_id: account.account_id,
+            mode: account.mode,
+            cash_idr: sen_to_idr(replayed.cash_sen),
+            market_value_idr: sen_to_idr(mv_sen),
+            nav_idr: sen_to_idr(nav_sen),
+            initial_cash_idr: sen_to_idr(account.initial_cash_sen),
+            realized_pnl_idr: sen_to_idr(replayed.realized_pnl_sen),
+            unrealized_pnl_idr: sen_to_idr(unreal_sen),
+            total_return_pct: total_ret * 100.0,
+            drawdown_pct: dd * 100.0,
+            positions,
+            drift_alerts,
+        })
+    }
+
+    pub fn preview_order(&self, req: &OrderPreviewRequest) -> AppResult<OrderPreviewResponse> {
+        if let Some(ref mid) = req.model_version_id {
+            if let Some(m) = self.state.get_model(mid)? {
+                if m.track != ModelTrack::Production {
+                    return Err(AppError::Forbidden(format!(
+                        "Research track model '{}' cannot execute live orders",
+                        mid
+                    )));
+                }
+            } else if mid.to_lowercase().contains("research") {
+                return Err(AppError::Forbidden(format!(
+                    "Research track model '{}' cannot execute live orders",
+                    mid
+                )));
+            }
+        }
+        let ticker = validate_ticker(&req.ticker)?;
+        let qty = req.lots.saturating_mul(100);
+        let req_price_sen = idr_to_sen(req.price_idr)?;
+        let cb: CostBreakdown = match self.cost_model.compute(req.side, qty, req_price_sen) {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(OrderPreviewResponse {
+                    verdict: "REJECTED".to_string(),
+                    reasons: vec![e.to_string()],
+                    ticker,
+                    side: req.side,
+                    quantity_shares: qty,
+                    requested_price_idr: req.price_idr,
+                    execution_price_idr: req.price_idr,
+                    commission_idr: 0.0,
+                    tax_idr: 0.0,
+                    levy_idr: 0.0,
+                    slippage_audit_idr: 0.0,
+                    cash_impact_idr: 0.0,
+                    post_trade_position_pct: 0.0,
+                    post_trade_sector_pct: 0.0,
+                    portfolio_var_95_pct: None,
+                    preview_token: None,
+                });
+            }
+        };
+
+        let entries = self.state.load_ledger_entries("paper_default")?;
+        let replayed = replay_ledger(&entries);
+        let latest = self.market.get_latest_prices().unwrap_or_default();
+        let sectors = self.market.load_all_sectors().unwrap_or_default();
+
+        let mut holdings_shares = HashMap::new();
+        let mut prices_sen = HashMap::new();
+        let mut returns_by_ticker = HashMap::new();
+        for (tk, pos) in &replayed.positions {
+            holdings_shares.insert(tk.clone(), pos.shares);
+            if let Some(b) = latest.get(tk) {
+                prices_sen.insert(tk.clone(), (b.close * (SEN_PER_IDR as f64)).round() as i64);
+            }
+            if let Ok(bars) = self.market.load_ohlcv(tk, Some(252)) {
+                let rs: Vec<f64> = bars.iter().filter_map(|b| b.log_return).collect();
+                returns_by_ticker.insert(tk.clone(), rs);
+            }
+        }
+        if !returns_by_ticker.contains_key(&ticker) {
+            if let Ok(bars) = self.market.load_ohlcv(&ticker, Some(252)) {
+                let rs: Vec<f64> = bars.iter().filter_map(|b| b.log_return).collect();
+                returns_by_ticker.insert(ticker.clone(), rs);
+            }
+        }
+
+        let required_cash_sen = match req.side {
+            Side::Buy => -cb.cash_impact_sen,
+            Side::Sell => 0,
+        };
+        let ctx = PreTradeContext {
+            ticker: ticker.clone(),
+            side: req.side,
+            quantity_shares: qty,
+            requested_price_sen: req_price_sen,
+            estimated_total_cash_required_sen: required_cash_sen,
+            cash_sen: replayed.cash_sen,
+            holdings_shares,
+            prices_sen,
+            sectors,
+            returns_by_ticker,
+            current_drawdown_pct: 0.0,
+            daily_pnl_pct: 0.0,
+            kill_switch_active: false,
+            quote_age_secs: 0,
+        };
+        let verdict: RiskVerdict = self.risk_gateway.evaluate(&ctx);
+
+        let token = if verdict.approved {
+            let tok = Uuid::now_v7().to_string();
+            if let Ok(mut map) = self.previews.lock() {
+                map.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(300));
+                map.insert(
+                    tok.clone(),
+                    StoredPreview {
+                        ticker: ticker.clone(),
+                        side: req.side,
+                        quantity_shares: qty,
+                        requested_price_sen: req_price_sen,
+                        created_at: Instant::now(),
+                    },
+                );
+            }
+            Some(tok)
+        } else {
+            None
+        };
+
+        Ok(OrderPreviewResponse {
+            verdict: if verdict.approved { "APPROVED" } else { "REJECTED" }.to_string(),
+            reasons: verdict.reasons,
+            ticker,
+            side: req.side,
+            quantity_shares: qty,
+            requested_price_idr: req.price_idr,
+            execution_price_idr: sen_to_idr(cb.execution_price_sen),
+            commission_idr: sen_to_idr(cb.commission_sen),
+            tax_idr: sen_to_idr(cb.tax_sen),
+            levy_idr: sen_to_idr(cb.levy_sen),
+            slippage_audit_idr: sen_to_idr(cb.slippage_sen),
+            cash_impact_idr: sen_to_idr(cb.cash_impact_sen),
+            post_trade_position_pct: verdict.post_trade_position_pct * 100.0,
+            post_trade_sector_pct: verdict.post_trade_sector_pct * 100.0,
+            portfolio_var_95_pct: verdict.portfolio_var_95.map(|v| v * 100.0),
+            preview_token: token,
+        })
+    }
+
+    pub fn execute_order(&self, req: &ExecuteOrderRequest) -> AppResult<FillRecord> {
+        if let Some(ref mid) = req.model_version_id {
+            if let Some(m) = self.state.get_model(mid)? {
+                if m.track != ModelTrack::Production {
+                    return Err(AppError::Forbidden(format!(
+                        "Research track model '{}' cannot execute live orders",
+                        mid
+                    )));
+                }
+            } else if mid.to_lowercase().contains("research") {
+                return Err(AppError::Forbidden(format!(
+                    "Research track model '{}' cannot execute live orders",
+                    mid
+                )));
+            }
+        }
+        let ticker = validate_ticker(&req.ticker)?;
+        let qty = req.lots.saturating_mul(100);
+        let req_price_sen = idr_to_sen(req.price_idr)?;
+
+        // Validate unexpired preview token
+        let valid_token = if let Ok(mut map) = self.previews.lock() {
+            if let Some(prev) = map.remove(&req.preview_token) {
+                prev.created_at.elapsed() < Duration::from_secs(300)
+                    && prev.ticker == ticker
+                    && prev.side == req.side
+                    && prev.quantity_shares == qty
+                    && prev.requested_price_sen == req_price_sen
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !valid_token {
+            return Err(AppError::Rejected(
+                "Invalid or expired preview_token; preview order again".to_string(),
+            ));
+        }
+
+        // Re-evaluate risk fail-closed right before commit
+        let check = self.preview_order(&OrderPreviewRequest {
+            ticker: ticker.clone(),
+            side: req.side,
+            lots: req.lots,
+            price_idr: req.price_idr,
+            model_version_id: req.model_version_id.clone(),
+        })?;
+        if check.verdict != "APPROVED" {
+            return Err(AppError::Rejected(check.reasons.join("; ")));
+        }
+
+        let cb = self.cost_model.compute(req.side, qty, req_price_sen)?;
+        let fill = self.state.commit_filled_order(
+            &req.idempotency_key,
+            "paper_default",
+            &ticker,
+            req.side,
+            "LIMIT",
+            qty,
+            req_price_sen,
+            "paper_quote",
+            &Utc::now().to_rfc3339(),
+            Some("manual_ticket"),
+            req.model_version_id.as_deref(),
+            cb.execution_price_sen,
+            cb.commission_sen,
+            cb.tax_sen,
+            cb.levy_sen,
+            cb.slippage_sen,
+        )?;
+        Ok(fill)
+    }
+
+    pub fn scan_signals(&self, limit: usize) -> AppResult<Vec<ScannerSignal>> {
+        let tickers = self.market.get_available_tickers()?;
+        let model = self.try_load_production_model();
+        let mut out = Vec::new();
+        for tk in tickers.into_iter().take(limit.clamp(1, 200)) {
+            let Ok(bars) = self.market.load_ohlcv(&tk, Some(60)) else {
+                continue;
+            };
+            if bars.len() <= LOOKBACK_BARS_REQUIRED {
+                continue;
+            }
+            let last = &bars[bars.len() - 1];
+            let feats = compute_features_single(&bars);
+            let f_last = &feats[feats.len() - 1];
+
+            let (signal, score_pct, p_l, p_n, p_p, track, model_id) = if let Some(ref m) = model {
+                if let Ok(probs) = m.predict_single(f_last) {
+                    let (sig, sc) = if probs[2] >= probs[0] && probs[2] >= probs[1] {
+                        ("BUY", probs[2] * 100.0)
+                    } else if probs[0] >= probs[1] {
+                        ("SELL", probs[0] * 100.0)
+                    } else {
+                        ("HOLD", probs[1] * 100.0)
+                    };
+                    (
+                        sig.to_string(),
+                        sc as f64,
+                        Some(probs[0] as f64),
+                        Some(probs[1] as f64),
+                        Some(probs[2] as f64),
+                        "production".to_string(),
+                        Some(m.version_id.clone()),
+                    )
+                } else {
+                    Self::momentum_fallback(&bars)
+                }
+            } else {
+                Self::momentum_fallback(&bars)
+            };
+
+            let sl = last.close * 0.97;
+            let tp = last.close * 1.045;
+            out.push(ScannerSignal {
+                ticker: tk,
+                signal,
+                price_idr: last.close,
+                score_pct,
+                p_loss: p_l,
+                p_neutral: p_n,
+                p_profit: p_p,
+                stop_loss_idr: sl,
+                take_profit_idr: tp,
+                rr_ratio: 1.5,
+                track,
+                model_id,
+            });
+        }
+        out.sort_by(|a, b| b.score_pct.total_cmp(&a.score_pct));
+        Ok(out)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn momentum_fallback(bars: &[OhlcvBar]) -> (String, f64, Option<f64>, Option<f64>, Option<f64>, String, Option<String>) {
+        let last = bars[bars.len() - 1].close;
+        let prev = bars[bars.len() - 21].close;
+        let ret = if prev > 0.0 { (last / prev) - 1.0 } else { 0.0 };
+        let sig = if ret > 0.02 { "BUY" } else if ret < -0.02 { "SELL" } else { "HOLD" };
+        let score = (50.0 + ret * 300.0).clamp(10.0, 99.0);
+        (sig.to_string(), score, None, None, None, "momentum".to_string(), None)
+    }
+
+    pub fn inspect_ticker(&self, symbol: &str, limit: usize) -> AppResult<TickerInspectData> {
+        let tk = folium_storage::normalize_idx_symbol(symbol);
+        let ohlcv = self.market.load_ohlcv(&tk, Some(limit.clamp(30, 1000)))?;
+        let intraday = self.market.load_intraday(&tk, 60).unwrap_or_default();
+        let fundamentals = self.market.load_fundamentals(&tk).ok().flatten();
+        let ksei_history = self.snapshot.ksei(&tk, 12).unwrap_or_default();
+
+        let (ml_probs, ml_model_id) = if ohlcv.len() > LOOKBACK_BARS_REQUIRED {
+            if let Some(m) = self.try_load_production_model() {
+                let feats = compute_features_single(&ohlcv);
+                let f_last = &feats[feats.len() - 1];
+                match m.predict_single(f_last) {
+                    Ok(p) => (Some(p), Some(m.version_id.clone())),
+                    Err(_) => (None, None),
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        Ok(TickerInspectData {
+            ticker: tk,
+            ohlcv,
+            intraday,
+            fundamentals,
+            ksei_history,
+            ml_probs,
+            ml_model_id,
+        })
+    }
+
+    pub fn run_backtest(&self, cfg: &BacktestConfig) -> AppResult<BacktestReport> {
+        let tickers = self.market.get_available_tickers()?;
+        let mut panels = Vec::new();
+        for tk in tickers.into_iter().take(25) {
+            if let Ok(bars) = self.market.load_ohlcv(&tk, Some(600)) {
+                if bars.len() > cfg.momentum_window + 5 {
+                    panels.push((tk, bars));
+                }
+            }
+        }
+        Ok(run_momentum_backtest(&panels, cfg))
+    }
+
+    pub fn export_dataset(&self, out_path: &std::path::Path) -> AppResult<usize> {
+        let tickers = self.market.get_available_tickers()?;
+        let mut panels = Vec::new();
+        for tk in tickers {
+            if let Ok(bars) = self.market.load_ohlcv(&tk, None) {
+                if bars.len() >= LOOKBACK_BARS_REQUIRED {
+                    panels.push((tk, bars));
+                }
+            }
+        }
+        Ok(export_dataset_parquet(&panels, out_path)?)
+    }
+
+    pub fn list_models(&self) -> AppResult<Vec<ModelVersion>> {
+        Ok(self.state.list_models()?)
+    }
+
+    pub fn promote_model(&self, version_id: &str, actor: &str, reason: &str) -> AppResult<ModelVersion> {
+        match self.state.promote_model(version_id, actor, reason) {
+            Ok(m) => {
+                if let Ok(mut g) = self.prod_model.lock() {
+                    *g = None;
+                }
+                Ok(m)
+            }
+            Err(StorageError::Domain(DomainError::ResearchTrackBlocked(id))) => {
+                Err(AppError::Forbidden(format!(
+                    "Research track model '{}' cannot be promoted to production",
+                    id
+                )))
+            }
+            Err(StorageError::NotFound(m)) => Err(AppError::NotFound(m)),
+            Err(e) => Err(AppError::Storage(e)),
+        }
+    }
+
+    pub fn snapshot_meta(&self) -> AppResult<SnapshotMeta> {
+        Ok(self.snapshot.meta()?)
+    }
+
+    pub fn snapshot_ksei(&self, symbol: &str, months: usize) -> AppResult<Vec<KseiFlowDelta>> {
+        Ok(self.snapshot.ksei(symbol, months)?)
+    }
+
+    pub fn snapshot_screener(
+        &self,
+        in_idx500: bool,
+        min_adv20: f64,
+        limit: usize,
+    ) -> AppResult<Vec<ScreenerPitRow>> {
+        Ok(self.snapshot.screener(in_idx500, min_adv20, limit)?)
+    }
+
+    pub fn snapshot_macro(&self, days: usize) -> AppResult<Vec<MacroRegimeRow>> {
+        Ok(self.snapshot.macro_recent(days)?)
+    }
+
+    pub async fn sync_ticker(&self, ticker: &str) -> AppResult<usize> {
+        let client = MarketFeedClient::new()?;
+        let bars = client.fetch_yahoo_daily(ticker, "6mo").await?;
+        let n = self.market.save_prices(ticker, &bars)?;
+        Ok(n)
+    }
+
+    pub fn migrate_legacy(&self) -> AppResult<String> {
+        self.market.migrate()?;
+        self.state.migrate()?;
+        let rows = self.market.row_count().unwrap_or(0);
+        let init_sen = (self.config.initial_capital_idr * (SEN_PER_IDR as f64)).round() as i64;
+        self.state.ensure_default_account(init_sen)?;
+
+        // Seed sector mapping for major LQ45 issuers if empty
+        let sectors = [
+            ("BBCA.JK", "Financials"), ("BBRI.JK", "Financials"), ("BMRI.JK", "Financials"),
+            ("BBNI.JK", "Financials"), ("TLKM.JK", "Telecom"), ("ASII.JK", "Industrials"),
+            ("UNVR.JK", "Consumer"), ("ICBP.JK", "Consumer"), ("INDF.JK", "Consumer"),
+            ("KLBF.JK", "Healthcare"), ("ADRO.JK", "Energy"), ("PTBA.JK", "Energy"),
+            ("MEDC.JK", "Energy"), ("PGAS.JK", "Energy"), ("ANTM.JK", "Materials"),
+            ("MDKA.JK", "Materials"), ("SMGR.JK", "Materials"), ("BRPT.JK", "Materials"),
+            ("AMRT.JK", "Consumer"), ("CPIN.JK", "Consumer"), ("GGRM.JK", "Consumer"),
+            ("HMSP.JK", "Consumer"), ("UNTR.JK", "Industrials"), ("TOWR.JK", "Telecom"),
+        ];
+        for (tk, sec) in sectors {
+            if let Ok(Some(f)) = self.market.load_fundamentals(tk) {
+                if f.sector.is_none() {
+                    let _ = self.market.seed_sector(tk, sec);
+                }
+            }
+        }
+        Ok(format!(
+            "Migration complete (idempotent). ihsg_trading.db rows={rows}, folium_state.db ready."
+        ))
+    }
+}

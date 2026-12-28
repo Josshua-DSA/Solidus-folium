@@ -1,0 +1,134 @@
+//! Locked Spotify Dark theme tokens for Folium Terminal TUI.
+//! Supports truecolor RGB default and NO_COLOR graceful fallback.
+
+use ratatui::style::{Color, Modifier, Style};
+
+#[derive(Debug, Clone, Copy)]
+pub struct SpotifyTheme {
+    pub no_color: bool,
+    pub bg: Color,
+    pub panel: Color,
+    pub raised: Color,
+    pub border: Color,
+    pub border_strong: Color,
+    pub text_primary: Color,
+    pub text_secondary: Color,
+    pub text_muted: Color,
+    pub accent: Color,
+    pub accent_hover: Color,
+    pub on_accent: Color,
+    pub negative: Color,
+    pub on_negative: Color,
+    pub warning: Color,
+    pub on_warning: Color,
+}
+
+impl SpotifyTheme {
+    pub fn from_env() -> Self {
+        let no_color = std::env::var_os("NO_COLOR").is_some();
+        Self::new(no_color)
+    }
+
+    pub fn new(no_color: bool) -> Self {
+        if no_color {
+            return Self {
+                no_color: true,
+                bg: Color::Reset,
+                panel: Color::Reset,
+                raised: Color::Reset,
+                border: Color::Reset,
+                border_strong: Color::Reset,
+                text_primary: Color::Reset,
+                text_secondary: Color::Reset,
+                text_muted: Color::Reset,
+                accent: Color::Reset,
+                accent_hover: Color::Reset,
+                on_accent: Color::Reset,
+                negative: Color::Reset,
+                on_negative: Color::Reset,
+                warning: Color::Reset,
+                on_warning: Color::Reset,
+            };
+        }
+        Self {
+            no_color: false,
+            bg: Color::Rgb(0x12, 0x12, 0x12),            // #121212
+            panel: Color::Rgb(0x18, 0x18, 0x18),         // #181818
+            raised: Color::Rgb(0x24, 0x24, 0x24),        // #242424
+            border: Color::Rgb(0x28, 0x28, 0x28),        // #282828
+            border_strong: Color::Rgb(0x53, 0x53, 0x53), // #535353
+            text_primary: Color::Rgb(0xFF, 0xFF, 0xFF),  // #FFFFFF
+            text_secondary: Color::Rgb(0xB3, 0xB3, 0xB3),// #B3B3B3
+            text_muted: Color::Rgb(0x72, 0x72, 0x72),    // #727272
+            accent: Color::Rgb(0x1D, 0xB9, 0x54),        // #1DB954 Spotify Green
+            accent_hover: Color::Rgb(0x1E, 0xD7, 0x60),  // #1ED760
+            on_accent: Color::Rgb(0x00, 0x00, 0x00),     // #000000
+            negative: Color::Rgb(0xE2, 0x21, 0x34),      // #E22134
+            on_negative: Color::Rgb(0xFF, 0xFF, 0xFF),   // #FFFFFF
+            warning: Color::Rgb(0xE8, 0xB8, 0x4B),       // #E8B84B
+            on_warning: Color::Rgb(0x12, 0x12, 0x12),    // #121212
+        }
+    }
+
+    pub fn base(&self) -> Style {
+        Style::default().bg(self.bg).fg(self.text_primary)
+    }
+
+    pub fn panel_block(&self) -> Style {
+        Style::default().bg(self.panel).fg(self.text_primary)
+    }
+
+    pub fn border_style(&self, focused: bool) -> Style {
+        Style::default().fg(if focused { self.accent } else { self.border })
+    }
+
+    pub fn header(&self) -> Style {
+        Style::default().fg(self.text_primary).add_modifier(Modifier::BOLD)
+    }
+
+    pub fn label(&self) -> Style {
+        Style::default().fg(self.text_secondary)
+    }
+
+    pub fn muted(&self) -> Style {
+        Style::default().fg(self.text_muted)
+    }
+
+    pub fn positive(&self) -> Style {
+        Style::default().fg(self.accent).add_modifier(Modifier::BOLD)
+    }
+
+    pub fn negative(&self) -> Style {
+        Style::default().fg(self.negative).add_modifier(Modifier::BOLD)
+    }
+
+    pub fn warning(&self) -> Style {
+        Style::default().fg(self.warning).add_modifier(Modifier::BOLD)
+    }
+
+    pub fn tab_active(&self) -> Style {
+        if self.no_color {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .bg(self.accent)
+                .fg(self.on_accent)
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+
+    pub fn tab_inactive(&self) -> Style {
+        Style::default().fg(self.text_secondary)
+    }
+
+    pub fn provenance_research(&self) -> Style {
+        if self.no_color {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+                .bg(self.warning)
+                .fg(self.on_warning)
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+}

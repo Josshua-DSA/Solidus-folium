@@ -318,15 +318,19 @@ def build_fx_usdidr() -> tuple[pl.DataFrame, dict[str, Any]]:
         }
         for dt, (_, val, src) in sorted(rows_by_priority.items())
     ]
-    df = pl.DataFrame(
-        records,
-        schema={
-            "date": pl.Date,
-            "usdidr_mid": pl.Float64,
-            "source": pl.String,
-            "avail_date": pl.Date,
-        },
-    ).with_columns((pl.col("usdidr_mid") / pl.col("usdidr_mid").shift(1)).log().alias("log_ret_1d"))
+    df = (
+        pl.DataFrame(
+            records,
+            schema={
+                "date": pl.Date,
+                "usdidr_mid": pl.Float64,
+                "source": pl.String,
+                "avail_date": pl.Date,
+            },
+        )
+        .with_columns((pl.col("usdidr_mid") / pl.col("usdidr_mid").shift(1)).log().alias("log_ret_1d"))
+        .filter(pl.col("avail_date") <= AUDIT_CUTOFF_DATE)
+    )
 
     out_path = CLEAN_ROOT / "macro_fx_usdidr_clean.parquet"
     n = _write_parquet(df, out_path)
@@ -518,13 +522,14 @@ def build_idx_ksei_pit() -> dict[str, Any]:
             (pl.col("foreign_inst_pct") - pl.col("foreign_inst_pct").shift(1).over("code")).alias("foreign_inst_pct_d1m"),
             (pl.col("local_retail_pct") - pl.col("local_retail_pct").shift(1).over("code")).alias("local_retail_pct_d1m"),
         ])
+        .filter(pl.col("avail_date") <= AUDIT_CUTOFF_DATE)
     )
     n = _write_parquet(df, CLEAN_ROOT / "idx_ksei_pit.parquet")
     return {
         "rows": n,
-        "codes": df["code"].n_unique(),
-        "min_date": str(df["date"].min()),
-        "max_date": str(df["date"].max()),
+        "codes": df["code"].n_unique() if n else 0,
+        "min_date": str(df["date"].min()) if n else None,
+        "max_date": str(df["date"].max()) if n else None,
         "indr_remaining": int(df.filter(pl.col("currency") == "INDR").height),
     }
 
@@ -1089,17 +1094,20 @@ def build_etf_tables() -> dict[str, Any]:
 
     frames = _read_candle_tier(s1 / "etf_candles")
     if frames:
-        df = _clean_candles_df(pl.concat(frames, how="vertical_relaxed"))
-        df = df.with_columns([
-            pl.col("date").alias("us_avail_date"),
-            (pl.col("date") + pl.duration(days=1)).alias("idx_avail_date"),
-        ])
+        df = (
+            _clean_candles_df(pl.concat(frames, how="vertical_relaxed"))
+            .with_columns([
+                pl.col("date").alias("us_avail_date"),
+                (pl.col("date") + pl.duration(days=1)).alias("idx_avail_date"),
+            ])
+            .filter(pl.col("idx_avail_date") <= AUDIT_CUTOFF_DATE)
+        )
         n = _write_parquet(df, CLEAN_ROOT / "etf_daily_clean.parquet")
         summary["etf_daily_clean.parquet"] = {
             "rows": n,
-            "symbols": df["symbol"].n_unique(),
-            "min_date": str(df["date"].min()),
-            "max_date": str(df["date"].max()),
+            "symbols": df["symbol"].n_unique() if n else 0,
+            "min_date": str(df["date"].min()) if n else None,
+            "max_date": str(df["date"].max()) if n else None,
         }
 
     flow_rows: list[dict[str, Any]] = []
@@ -1146,13 +1154,14 @@ def build_etf_tables() -> dict[str, Any]:
                 pl.col("flow_pct_aum").rolling_sum(window_size=5, min_samples=1).over("symbol").alias("flow_pct_5d_sum"),
                 pl.col("flow_pct_aum").rolling_sum(window_size=20, min_samples=1).over("symbol").alias("flow_pct_20d_sum"),
             ])
+            .filter(pl.col("idx_avail_date") <= AUDIT_CUTOFF_DATE)
         )
         nf = _write_parquet(fdf, CLEAN_ROOT / "etf_flows_clean.parquet")
         summary["etf_flows_clean.parquet"] = {
             "rows": nf,
-            "symbols": fdf["symbol"].n_unique(),
-            "min_date": str(fdf["date"].min()),
-            "max_date": str(fdf["date"].max()),
+            "symbols": fdf["symbol"].n_unique() if nf else 0,
+            "min_date": str(fdf["date"].min()) if nf else None,
+            "max_date": str(fdf["date"].max()) if nf else None,
         }
     return summary
 
@@ -1223,14 +1232,15 @@ def build_risk_factors() -> dict[str, Any]:
         .sort(["source", "factor_id", "date"])
         .unique(subset=["source", "factor_id", "date"], keep="first")
         .sort(["source", "factor_id", "date"])
+        .filter(pl.col("avail_date") <= AUDIT_CUTOFF_DATE)
     )
     n = _write_parquet(df, CLEAN_ROOT / "risk_factor_returns_clean.parquet")
     return {
         "rows": n,
-        "factors": df["factor_id"].n_unique(),
-        "min_date": str(df["date"].min()),
-        "max_date": str(df["date"].max()),
-        "sources": df.group_by("source").len().to_dicts(),
+        "factors": df["factor_id"].n_unique() if n else 0,
+        "min_date": str(df["date"].min()) if n else None,
+        "max_date": str(df["date"].max()) if n else None,
+        "sources": df.group_by("source").len().to_dicts() if n else [],
     }
 
 
@@ -1279,13 +1289,14 @@ def build_us_long_history_macro() -> dict[str, Any]:
         .sort(["series", "date"])
         .unique(subset=["series", "date"], keep="first")
         .sort(["series", "date"])
+        .filter(pl.col("avail_date") <= AUDIT_CUTOFF_DATE)
     )
     n = _write_parquet(df, CLEAN_ROOT / "us_long_history_macro_clean.parquet")
     return {
         "rows": n,
-        "series": df["series"].n_unique(),
-        "min_date": str(df["date"].min()),
-        "max_date": str(df["date"].max()),
+        "series": df["series"].n_unique() if n else 0,
+        "min_date": str(df["date"].min()) if n else None,
+        "max_date": str(df["date"].max()) if n else None,
     }
 
 
@@ -1360,27 +1371,31 @@ def build_commodities() -> dict[str, Any]:
 
     if not rows:
         return {"rows": 0}
-    df = pl.DataFrame(
-        rows,
-        schema={
-            "symbol": pl.String,
-            "date": pl.Date,
-            "avail_date": pl.Date,
-            "price": pl.Float64,
-            "unit": pl.String,
-            "currency": pl.String,
-            "gap_days": pl.Int64,
-            "row_freq": pl.String,
-            "log_ret_obs": pl.Float64,
-            "log_ret_1p": pl.Float64,
-        },
-    ).sort(["symbol", "date"])
+    df = (
+        pl.DataFrame(
+            rows,
+            schema={
+                "symbol": pl.String,
+                "date": pl.Date,
+                "avail_date": pl.Date,
+                "price": pl.Float64,
+                "unit": pl.String,
+                "currency": pl.String,
+                "gap_days": pl.Int64,
+                "row_freq": pl.String,
+                "log_ret_obs": pl.Float64,
+                "log_ret_1p": pl.Float64,
+            },
+        )
+        .sort(["symbol", "date"])
+        .filter(pl.col("avail_date") <= AUDIT_CUTOFF_DATE)
+    )
     n = _write_parquet(df, CLEAN_ROOT / "commodities_clean.parquet")
     return {
         "rows": n,
-        "symbols": df["symbol"].n_unique(),
-        "min_date": str(df["date"].min()),
-        "max_date": str(df["date"].max()),
+        "symbols": df["symbol"].n_unique() if n else 0,
+        "min_date": str(df["date"].min()) if n else None,
+        "max_date": str(df["date"].max()) if n else None,
     }
 
 
@@ -1435,13 +1450,14 @@ def build_pihps_food_index() -> dict[str, Any]:
             ((pl.col("food_price_index") / pl.col("food_price_index").shift(21).over("price_type")) - 1.0).alias("food_mom_21d"),
             ((pl.col("food_price_index") / pl.col("food_price_index").shift(252).over("price_type")) - 1.0).alias("food_yoy_252d"),
         ])
+        .filter(pl.col("avail_date") <= AUDIT_CUTOFF_DATE)
     )
     n = _write_parquet(idx_df, CLEAN_ROOT / "pihps_food_index_clean.parquet")
     return {
         "rows": n,
         "raw_rows_deduped": raw_df.height,
-        "min_date": str(idx_df["date"].min()),
-        "max_date": str(idx_df["date"].max()),
+        "min_date": str(idx_df["date"].min()) if n else None,
+        "max_date": str(idx_df["date"].max()) if n else None,
     }
 
 
@@ -1498,9 +1514,22 @@ def verify_and_audit(stats: dict[str, Any]) -> dict[str, Any]:
             res = lf.select([
                 (pl.col(av_col) <= pl.col(dt_col)).sum().alias("bad_lag"),
                 (pl.col(dt_col) > AUDIT_CUTOFF_DATE).sum().alias("future_dt"),
+                (pl.col(av_col) > AUDIT_CUTOFF_DATE).sum().alias("future_av"),
             ]).collect()
             _assert(f"{pname}:strict_pit_lag", int(res["bad_lag"][0]) == 0, int(res["bad_lag"][0]))
             _assert(f"{pname}:no_future_dates", int(res["future_dt"][0]) == 0, int(res["future_dt"][0]))
+            if pname != "etf_flows_clean.parquet":
+                _assert(f"{pname}:no_future_avail_date", int(res["future_av"][0]) == 0, int(res["future_av"][0]))
+
+    for etf_name in ("etf_daily_clean.parquet", "etf_flows_clean.parquet"):
+        etf_p = CLEAN_ROOT / etf_name
+        if etf_p.exists():
+            res = pl.scan_parquet(etf_p).select([
+                (pl.col("us_avail_date") > AUDIT_CUTOFF_DATE).sum().alias("future_us_av"),
+                (pl.col("idx_avail_date") > AUDIT_CUTOFF_DATE).sum().alias("future_idx_av"),
+            ]).collect()
+            _assert(f"{etf_name}:no_future_us_avail_date", int(res["future_us_av"][0]) == 0, int(res["future_us_av"][0]))
+            _assert(f"{etf_name}:no_future_idx_avail_date", int(res["future_idx_av"][0]) == 0, int(res["future_idx_av"][0]))
 
     micro_p = CLEAN_ROOT / "us_sp500_microstructure_pit.parquet"
     if micro_p.exists():

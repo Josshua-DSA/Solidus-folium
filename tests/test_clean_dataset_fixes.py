@@ -175,3 +175,163 @@ def test_commodities_per_row_cadence_lag_and_returns(tmp_path: pathlib.Path, mon
     assert report["all_assertions_passed"] is True
     names = {a["name"] for a in report["assertions"]}
     assert "commodities_clean.parquet:no_cross_cadence_ret" in names
+
+
+def test_pit_builders_drop_future_avail_date_after_window_math(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    raw_root, _, clean_root = _patch_roots(monkeypatch, tmp_path)
+
+    # 1. Commodities: 2026-12-24 -> 2026-12-25 (kept) -> 2026-12-28 (avail 2026-12-29 -> dropped)
+    _write_gz_json(
+        raw_root / "macro" / "commodity_hist" / "WTI.json.gz",
+        [
+            {"date": "2026-12-24", "price": 70.0, "unit": "USD/bbl", "currency": "USD"},
+            {"date": "2026-12-25", "price": 71.0, "unit": "USD/bbl", "currency": "USD"},
+            {"date": "2026-12-28", "price": 72.0, "unit": "USD/bbl", "currency": "USD"},
+        ],
+    )
+    com_stats = bcfd.build_commodities()
+    com_df = pl.read_parquet(clean_root / "commodities_clean.parquet").sort("date")
+    assert com_stats["rows"] == 2
+    assert com_df["date"].to_list() == [dt.date(2026, 12, 24), dt.date(2026, 12, 25)]
+    assert com_df["avail_date"].max() <= bcfd.AUDIT_CUTOFF_DATE
+    assert math.isclose(com_df["log_ret_1p"][1], math.log(71.0 / 70.0))
+
+    # 2. FX USD/IDR: 2026-12-25 kept, 2026-12-28 dropped
+    _write_gz_json(
+        raw_root / "shard_news_msci_energy" / "macro_cb_fx_id" / "USD.json.gz",
+        [
+            {"date": "2026-12-24", "rate": 16000.0, "kind": "mid"},
+            {"date": "2026-12-25", "rate": 16100.0, "kind": "mid"},
+            {"date": "2026-12-28", "rate": 16200.0, "kind": "mid"},
+        ],
+    )
+    fx_df, fx_stats = bcfd.build_fx_usdidr()
+    assert fx_stats["rows"] == 2
+    assert fx_df["avail_date"].max() <= bcfd.AUDIT_CUTOFF_DATE
+
+    # 3. IDX KSEI: 2026-12-22 (+7d = 2026-12-29) dropped, 2026-11-30 (+7d = 2026-12-07) kept
+    _write_gz_json(
+        raw_root / "idx500" / "ksei_investor_types" / "BBCA.JK.json.gz",
+        [
+            {"date": "2026-11-30", "securities": 1000.0, "local_individual": 400.0, "foreign_other": 600.0},
+            {"date": "2026-12-22", "securities": 1000.0, "local_individual": 390.0, "foreign_other": 610.0},
+        ],
+    )
+    ksei_stats = bcfd.build_idx_ksei_pit()
+    assert ksei_stats["rows"] == 1
+    ksei_df = pl.read_parquet(clean_root / "idx_ksei_pit.parquet")
+    assert ksei_df["avail_date"].max() <= bcfd.AUDIT_CUTOFF_DATE
+
+    # 4. Risk factors & US long history macro
+    _write_gz_json(
+        raw_root / "macro" / "risk_factor_returns" / "rf.json.gz",
+        {"factors": [{"id": "MKT", "returns": [{"date": "2026-12-25", "value": 0.01}, {"date": "2026-12-28", "value": 0.02}]}]},
+    )
+    rf_stats = bcfd.build_risk_factors()
+    assert rf_stats["rows"] == 1
+    assert pl.read_parquet(clean_root / "risk_factor_returns_clean.parquet")["avail_date"].max() <= bcfd.AUDIT_CUTOFF_DATE
+
+    _write_gz_json(
+        raw_root / "shard_news_msci_energy" / "macro_us_long_history" / "CPI.json.gz",
+        [
+            {"date": "2026-10-01", "series": "CPI", "value": 300.0},
+            {"date": "2026-12-01", "series": "CPI", "value": 301.0},  # monthly +45d > 2026-12-28
+        ],
+    )
+    lh_stats = bcfd.build_us_long_history_macro()
+    assert lh_stats["rows"] == 1
+    assert pl.read_parquet(clean_root / "us_long_history_macro_clean.parquet")["avail_date"].max() <= bcfd.AUDIT_CUTOFF_DATE
+
+    # 5. PIHPS food index: 2026-12-25 kept, 2026-12-28 (+1d = 2026-12-29) dropped
+    _write_gz_json(
+        raw_root / "macro" / "id_food_prices" / "rice.json.gz",
+        [
+            {"date": "2026-12-25", "price_type": "all", "commodity": "Beras", "price_idr": 15000.0},
+            {"date": "2026-12-28", "price_type": "all", "commodity": "Beras", "price_idr": 15200.0},
+        ],
+    )
+    pihps_stats = bcfd.build_pihps_food_index()
+    assert pihps_stats["rows"] == 1
+    assert pl.read_parquet(clean_root / "pihps_food_index_clean.parquet")["avail_date"].max() <= bcfd.AUDIT_CUTOFF_DATE
+
+    # 6. ETF daily (idx_avail_date = +1d) & ETF flows (idx_avail_date = +2d)
+    _write_gz_json(
+        raw_root / "shard_macro_etf_fx" / "etf_candles" / "SPY.json.gz",
+        [
+            {"date": "2026-12-25", "open": 500.0, "high": 505.0, "low": 499.0, "close": 504.0, "adjusted_close": 504.0, "volume": 1000, "currency": "USD"},
+            {"date": "2026-12-28", "open": 504.0, "high": 506.0, "low": 503.0, "close": 505.0, "adjusted_close": 505.0, "volume": 1000, "currency": "USD"},
+        ],
+    )
+    _write_gz_json(
+        raw_root / "shard_macro_etf_fx" / "etf_flows_daily" / "SPY.json.gz",
+        [
+            {"date": f"2026-12-{day:02d}", "nav": 500.0, "shares": 100.0, "assets": 50000.0, "flow": 1000.0}
+            for day in range(15, 29)
+        ],
+    )
+    etf_stats = bcfd.build_etf_tables()
+    etf_daily = pl.read_parquet(clean_root / "etf_daily_clean.parquet")
+    etf_flows = pl.read_parquet(clean_root / "etf_flows_clean.parquet")
+    assert etf_stats["etf_daily_clean.parquet"]["rows"] == 1
+    assert etf_daily["idx_avail_date"].max() <= bcfd.AUDIT_CUTOFF_DATE
+    assert etf_flows["idx_avail_date"].max() <= bcfd.AUDIT_CUTOFF_DATE
+    assert etf_flows["date"].max() == dt.date(2026, 12, 26)
+
+    report = bcfd.verify_and_audit({
+        "commodities_clean.parquet": com_stats,
+        "macro_fx_usdidr_clean.parquet": fx_stats,
+        "idx_ksei_pit.parquet": ksei_stats,
+        "risk_factor_returns_clean.parquet": rf_stats,
+        "us_long_history_macro_clean.parquet": lh_stats,
+        "pihps_food_index_clean.parquet": pihps_stats,
+        **etf_stats,
+    })
+    assert report["all_assertions_passed"] is True
+    names = {a["name"] for a in report["assertions"]}
+    for expected in (
+        "commodities_clean.parquet:no_future_avail_date",
+        "macro_fx_usdidr_clean.parquet:no_future_avail_date",
+        "idx_ksei_pit.parquet:no_future_avail_date",
+        "risk_factor_returns_clean.parquet:no_future_avail_date",
+        "us_long_history_macro_clean.parquet:no_future_avail_date",
+        "pihps_food_index_clean.parquet:no_future_avail_date",
+        "etf_flows_clean.parquet:no_future_us_avail_date",
+        "etf_flows_clean.parquet:no_future_idx_avail_date",
+        "etf_daily_clean.parquet:no_future_us_avail_date",
+        "etf_daily_clean.parquet:no_future_idx_avail_date",
+    ):
+        assert expected in names
+
+
+def test_verify_and_audit_rejects_future_avail_date(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, _, clean_root = _patch_roots(monkeypatch, tmp_path)
+
+    # Plant a clean-looking commodities table that illegally leaks avail_date == 2026-12-29
+    bad_df = pl.DataFrame({
+        "symbol": ["XAU"],
+        "date": [dt.date(2026, 12, 28)],
+        "avail_date": [dt.date(2026, 12, 29)],
+        "price": [2000.0],
+        "unit": ["USD/oz"],
+        "currency": ["USD"],
+        "gap_days": [1],
+        "row_freq": ["daily"],
+        "log_ret_obs": [None],
+        "log_ret_1p": [None],
+    }, schema={
+        "symbol": pl.String,
+        "date": pl.Date,
+        "avail_date": pl.Date,
+        "price": pl.Float64,
+        "unit": pl.String,
+        "currency": pl.String,
+        "gap_days": pl.Int64,
+        "row_freq": pl.String,
+        "log_ret_obs": pl.Float64,
+        "log_ret_1p": pl.Float64,
+    })
+    bad_df.write_parquet(clean_root / "commodities_clean.parquet")
+
+    with pytest.raises(AssertionError, match="no_future_avail_date"):
+        bcfd.verify_and_audit({})
+

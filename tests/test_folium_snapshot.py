@@ -551,3 +551,88 @@ def test_snapshot_imports_research_bundle_and_caps_models(tmp_path: pathlib.Path
             "SELECT value FROM snapshot_meta WHERE key = 'active_research_model_id'"
         ).fetchone()[0]
         assert active_id == "model_4"
+
+
+def test_macro_join_asof_tie_break_keeps_latest_date(tmp_path: pathlib.Path) -> None:
+    clean_dir = tmp_path / "clean"
+    _write_synthetic_clean_dir(clean_dir)
+    out_path = tmp_path / "folium_snapshot.db"
+
+    shared_avail = dt.date(2026, 12, 26)
+    newer_date = dt.date(2026, 12, 25)
+    older_date = dt.date(2026, 12, 24)
+
+    # Put the newer date BEFORE the older date so unsorted/non-deduped tie-breaking fails.
+    pihps = pl.read_parquet(clean_dir / "pihps_food_index_clean.parquet").filter(
+        ~(
+            (pl.col("price_type") == "traditional market")
+            & (pl.col("avail_date") == shared_avail)
+        )
+    )
+    pihps_tied = pl.DataFrame(
+        [
+            {
+                "date": newer_date,
+                "price_type": "traditional market",
+                "n_items": 29,
+                "food_price_index": 125.0,
+                "mean_price_idr": 51000.0,
+                "avail_date": shared_avail,
+                "food_mom_21d": 0.044,
+                "food_yoy_252d": 0.05,
+            },
+            {
+                "date": older_date,
+                "price_type": "traditional market",
+                "n_items": 29,
+                "food_price_index": 115.0,
+                "mean_price_idr": 49000.0,
+                "avail_date": shared_avail,
+                "food_mom_21d": 0.011,
+                "food_yoy_252d": 0.03,
+            },
+        ]
+    )
+    pl.concat([pihps, pihps_tied], how="vertical").write_parquet(
+        clean_dir / "pihps_food_index_clean.parquet"
+    )
+
+    flows = pl.read_parquet(clean_dir / "etf_flows_clean.parquet").filter(
+        ~((pl.col("symbol") == "EIDO") & (pl.col("idx_avail_date") == shared_avail))
+    )
+    flows_tied = pl.DataFrame(
+        [
+            {
+                "symbol": "EIDO",
+                "date": newer_date,
+                "us_avail_date": newer_date + dt.timedelta(days=1),
+                "idx_avail_date": shared_avail,
+                "flow_pct_20d_sum": 0.077,
+            },
+            {
+                "symbol": "EIDO",
+                "date": older_date,
+                "us_avail_date": older_date + dt.timedelta(days=1),
+                "idx_avail_date": shared_avail,
+                "flow_pct_20d_sum": -0.022,
+            },
+        ]
+    )
+    pl.concat([flows, flows_tied], how="vertical").write_parquet(
+        clean_dir / "etf_flows_clean.parquet"
+    )
+
+    build_snapshot(out_path, research_bundles=None, clean_dir=clean_dir)
+
+    with _open_ro(out_path) as conn:
+        row = conn.execute(
+            """
+            SELECT pihps_trad_mom_21d, eido_flow_pct_20d
+            FROM macro_regime_daily
+            WHERE date = '2026-12-25'
+            """
+        ).fetchone()
+    assert row is not None
+    assert row[0] == pytest.approx(0.044)
+    assert row[1] == pytest.approx(0.077)
+

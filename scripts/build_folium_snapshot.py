@@ -628,15 +628,19 @@ def _extract_macro_rows(clean_dir: pathlib.Path, cutoff_dt: dt.date) -> list[tup
         etf_daily.filter(pl.col("symbol") == "EIDO")
         .sort("date")
         .with_columns((pl.col("close_adj") / pl.col("close_adj").shift(20) - 1.0).alias("eido_ret_20d"))
-        .select([pl.col("idx_avail_date").alias("_eido_avail"), "eido_ret_20d"])
-        .sort("_eido_avail")
+        .select(["date", pl.col("idx_avail_date").alias("_eido_avail"), "eido_ret_20d"])
+        .sort(["_eido_avail", "date"])
+        .unique(subset=["_eido_avail"], keep="last", maintain_order=True)
+        .drop("date")
     )
     gld_daily = (
         etf_daily.filter(pl.col("symbol") == "GLD")
         .sort("date")
         .with_columns((pl.col("close_adj") / pl.col("close_adj").shift(20) - 1.0).alias("gld_ret_20d"))
-        .select([pl.col("idx_avail_date").alias("_gld_avail"), "gld_ret_20d"])
-        .sort("_gld_avail")
+        .select(["date", pl.col("idx_avail_date").alias("_gld_avail"), "gld_ret_20d"])
+        .sort(["_gld_avail", "date"])
+        .unique(subset=["_gld_avail"], keep="last", maintain_order=True)
+        .drop("date")
     )
 
     etf_flows = pl.read_parquet(clean_dir / "etf_flows_clean.parquet").filter(
@@ -646,21 +650,27 @@ def _extract_macro_rows(clean_dir: pathlib.Path, cutoff_dt: dt.date) -> list[tup
         etf_flows.filter(pl.col("symbol") == "EIDO")
         .select(
             [
+                "date",
                 pl.col("idx_avail_date").alias("_eido_flow_avail"),
                 pl.col("flow_pct_20d_sum").alias("eido_flow_pct_20d"),
             ]
         )
-        .sort("_eido_flow_avail")
+        .sort(["_eido_flow_avail", "date"])
+        .unique(subset=["_eido_flow_avail"], keep="last", maintain_order=True)
+        .drop("date")
     )
     idx_flows = (
         etf_flows.filter(pl.col("symbol") == "IDX")
         .select(
             [
+                "date",
                 pl.col("idx_avail_date").alias("_idx_flow_avail"),
                 pl.col("flow_pct_20d_sum").alias("idx_etf_flow_pct_20d"),
             ]
         )
-        .sort("_idx_flow_avail")
+        .sort(["_idx_flow_avail", "date"])
+        .unique(subset=["_idx_flow_avail"], keep="last", maintain_order=True)
+        .drop("date")
     )
 
     brent = (
@@ -672,8 +682,10 @@ def _extract_macro_rows(clean_dir: pathlib.Path, cutoff_dt: dt.date) -> list[tup
         )
         .sort("date")
         .with_columns((pl.col("price") / pl.col("price").shift(20) - 1.0).alias("brent_ret_20d"))
-        .select([pl.col("avail_date").alias("_brent_avail"), "brent_ret_20d"])
-        .sort("_brent_avail")
+        .select(["date", pl.col("avail_date").alias("_brent_avail"), "brent_ret_20d"])
+        .sort(["_brent_avail", "date"])
+        .unique(subset=["_brent_avail"], keep="last", maintain_order=True)
+        .drop("date")
     )
 
     pihps = (
@@ -685,11 +697,14 @@ def _extract_macro_rows(clean_dir: pathlib.Path, cutoff_dt: dt.date) -> list[tup
         )
         .select(
             [
+                "date",
                 pl.col("avail_date").alias("_pihps_avail"),
                 pl.col("food_mom_21d").alias("pihps_trad_mom_21d"),
             ]
         )
-        .sort("_pihps_avail")
+        .sort(["_pihps_avail", "date"])
+        .unique(subset=["_pihps_avail"], keep="last", maintain_order=True)
+        .drop("date")
     )
 
     usm = pl.read_parquet(clean_dir / "us_long_history_macro_clean.parquet").filter(
@@ -709,8 +724,10 @@ def _extract_macro_rows(clean_dir: pathlib.Path, cutoff_dt: dt.date) -> list[tup
                 (pl.col("_y10") - pl.col("_y2")).alias("us_10y_2y_spread"),
             ]
         )
-        .select(["_spread_avail", "us_10y_2y_spread"])
-        .sort("_spread_avail")
+        .select(["date", "_spread_avail", "us_10y_2y_spread"])
+        .sort(["_spread_avail", "date"])
+        .unique(subset=["_spread_avail"], keep="last", maintain_order=True)
+        .drop("date")
     )
 
     joined = (

@@ -169,13 +169,13 @@ class FeatureBuilder:
         features["mean_10"] = log_ret.rolling(window=10).mean()
 
         # 7. ATR ratio
-        features["atr_ratio"] = self._compute_atr(high, low, close) / close
+        features["atr_ratio"] = self._compute_atr(high, low, close) / (close + 1e-10)
 
         # 8. Bollinger Band position
         features["bb_pos"] = self._compute_bb_position(close, window=20)
 
         # 9. VWAP deviation
-        features["vwap_dev"] = self._compute_vwap_deviation(close, volume)
+        features["vwap_dev"] = self._compute_vwap_deviation(close, volume, high=high, low=low)
 
         # 10. OBV slope
         features["obv_slope"] = self._compute_obv_slope(close, volume)
@@ -221,10 +221,18 @@ class FeatureBuilder:
         return (close - lower) / (upper - lower + 1e-10)
 
     def _compute_vwap_deviation(
-        self, close: pd.Series, volume: pd.Series, window: int = 20
+        self,
+        close: pd.Series,
+        volume: pd.Series,
+        window: int = 20,
+        high: Optional[pd.Series] = None,
+        low: Optional[pd.Series] = None,
     ) -> pd.Series:
-        """VWAP deviation."""
-        typical = (close + close.shift(1) + close.shift(2)) / 3  # Approximation
+        """VWAP deviation using true OHLC typical price (H+L+C)/3."""
+        if high is not None and low is not None:
+            typical = (high + low + close) / 3.0
+        else:
+            typical = (close + close.shift(1) + close.shift(2)) / 3.0
         vol = volume.rolling(window=window).sum()
         vwap = (typical * volume).rolling(window=window).sum() / (vol + 1e-10)
         return (close - vwap) / (vwap + 1e-10)
@@ -400,12 +408,11 @@ class FeatureBuilder:
         """
         sequences, indices = self.create_sequences(ohlcv, window_size)
 
-        # Label setiap sequence
+        # Label setiap sequence pada akhir window (zero sequence lookahead)
         labels = np.full(len(sequences), np.nan, dtype=float)
         for i, idx in enumerate(indices):
-            # Label berdasarkan entry di akhir sequence
-            entry_idx = idx - window_size + 1
-            if entry_idx >= 0:
+            entry_idx = idx
+            if 0 <= entry_idx and entry_idx + self.tbl_horizon < len(ohlcv):
                 labels[i] = self.apply_triple_barrier(ohlcv, entry_idx)
 
         # Hapus baris tanpa label

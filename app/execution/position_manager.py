@@ -3,6 +3,7 @@ Position Manager — Tracking posisi portofolio dan P/L.
 
 Layer 5: app/execution/ — Execution Engine.
 """
+import math
 import pandas as pd
 import numpy as np
 from decimal import Decimal, ROUND_HALF_UP
@@ -82,8 +83,22 @@ class PositionManager:
         Returns:
             True jika berhasil, False jika gagal (modal tidak cukup)
         """
-        if quantity_shares % 100 != 0:
-            logger.error("Quantity harus kelipatan 100 (IDX lot). Got: %d", quantity_shares)
+        if not isinstance(ticker, str) or not ticker.strip():
+            logger.error("Ticker harus non-empty string. Got: %r", ticker)
+            return False
+        if (
+            isinstance(quantity_shares, bool)
+            or not isinstance(quantity_shares, (int, np.integer))
+            or quantity_shares <= 0
+            or quantity_shares % 100 != 0
+        ):
+            logger.error("Quantity harus integer positif kelipatan 100 (IDX lot). Got: %r", quantity_shares)
+            return False
+        if isinstance(price, bool) or not math.isfinite(float(price)) or float(price) <= 0.0:
+            logger.error("Price harus finite > 0. Got: %r", price)
+            return False
+        if isinstance(cost, bool) or not math.isfinite(float(cost)) or float(cost) < 0.0:
+            logger.error("Cost harus finite >= 0. Got: %r", cost)
             return False
 
         total_cost = Decimal(str(price)) * Decimal(str(quantity_shares)) + Decimal(str(cost))
@@ -143,7 +158,21 @@ class PositionManager:
             return False
 
         pos = self.positions[ticker]
-        close_qty = quantity_shares or pos.quantity_shares
+        close_qty = pos.quantity_shares if quantity_shares is None else quantity_shares
+        if (
+            isinstance(close_qty, bool)
+            or not isinstance(close_qty, (int, np.integer))
+            or close_qty <= 0
+            or close_qty % 100 != 0
+        ):
+            logger.error("Close quantity harus integer positif kelipatan 100. Got: %r", close_qty)
+            return False
+        if isinstance(price, bool) or not math.isfinite(float(price)) or float(price) <= 0.0:
+            logger.error("Close price harus finite > 0. Got: %r", price)
+            return False
+        if isinstance(cost, bool) or not math.isfinite(float(cost)) or float(cost) < 0.0:
+            logger.error("Close cost harus finite >= 0. Got: %r", cost)
+            return False
 
         if close_qty > pos.quantity_shares:
             logger.error("Cannot close %d shares, only have %d", close_qty, pos.quantity_shares)

@@ -154,8 +154,8 @@ class PortfolioService:
         except ValueError as e:
             return {"success": False, "message": str(e), "trade": None}
 
-        # Update position manager
-        cost = trade.commission + trade.slippage_cost
+        # Update position manager (slippage already embedded in trade.execution_price)
+        cost = trade.commission
         if side == "BUY":
             success = self.position_manager.open_position(
                 ticker=ticker,

@@ -127,13 +127,22 @@ class StorageManager:
         data["date"] = pd.to_datetime(data["date"]).dt.strftime("%Y-%m-%d")
         data["ticker"] = ticker
 
-        # Hitung log return
         data = data.sort_values("date")
         close_values = data["close"].values.astype(float)
-        data["log_return"] = self._compute_log_returns(close_values)
+        log_returns = self._compute_log_returns(close_values)
 
-        # Upsert ke database
+        # Upsert ke database (query prior close agar incremental batch tidak NULL)
         with self._connect() as conn:
+            if len(data) > 0:
+                first_date = data["date"].iloc[0]
+                prev_row = conn.execute(
+                    "SELECT close FROM prices WHERE ticker = ? AND date < ? ORDER BY date DESC LIMIT 1",
+                    (ticker, first_date),
+                ).fetchone()
+                if prev_row and prev_row[0] and prev_row[0] > 0 and close_values[0] > 0:
+                    log_returns[0] = float(np.log(close_values[0] / float(prev_row[0])))
+            data["log_return"] = log_returns
+
             for _, row in data.iterrows():
                 conn.execute("""
                     INSERT OR REPLACE INTO prices

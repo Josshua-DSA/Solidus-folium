@@ -6,6 +6,7 @@ Constraint IDX:
   - Jam bursa: 09:00-12:00 & 13:30-16:00 WIB
   - T+2 settlement
 """
+import math
 import numpy as np
 import pandas as pd
 from typing import Dict, List, Optional
@@ -27,11 +28,27 @@ class Order:
 
     def __post_init__(self):
         """Validasi constraint IDX."""
-        if self.quantity_shares % 100 != 0:
+        if not isinstance(self.ticker, str) or not self.ticker.strip():
+            raise ValueError(f"Ticker harus non-empty string. Got: {self.ticker!r}")
+        if (
+            isinstance(self.quantity_shares, bool)
+            or not isinstance(self.quantity_shares, (int, np.integer))
+            or self.quantity_shares <= 0
+            or self.quantity_shares % 100 != 0
+        ):
             raise ValueError(
-                f"Quantity harus kelipatan 100 lembar (IDX lot). "
-                f"Got: {self.quantity_shares}"
+                f"Quantity harus integer positif kelipatan 100 lembar (IDX lot). "
+                f"Got: {self.quantity_shares!r}"
             )
+        self.quantity_shares = int(self.quantity_shares)
+        if (
+            isinstance(self.price, bool)
+            or not isinstance(self.price, (int, float, np.number))
+            or not math.isfinite(float(self.price))
+            or float(self.price) <= 0.0
+        ):
+            raise ValueError(f"Price harus finite > 0. Got: {self.price!r}")
+        self.price = float(self.price)
         if self.side not in ("BUY", "SELL"):
             raise ValueError(f"Side harus 'BUY' atau 'SELL'. Got: {self.side}")
 

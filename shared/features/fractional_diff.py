@@ -86,8 +86,9 @@ def frac_diff_ffd(
         )
 
     result = np.full(n, np.nan)
+    weights_rev = weights[::-1]
     for i in range(width, n):
-        result[i] = np.dot(weights, values[i - width: i + 1])
+        result[i] = np.dot(weights_rev, values[i - width: i + 1])
 
     return pd.Series(result, index=series.index, name=series.name)
 
@@ -265,6 +266,7 @@ class FractionalDifferencer:
             Series yang terdifferensiasi
         """
         if self.method == "ffd":
+            log_prices = np.log(prices) if prices.min() > 0 else prices
             d_val = self.d
             if d_val is None:
                 d_val = find_min_adf_d(prices)
@@ -272,7 +274,7 @@ class FractionalDifferencer:
                     d_val = 0.5
                 self.d = d_val
 
-            return frac_diff_ffd(prices, d_val, self.threshold)
+            return frac_diff_ffd(log_prices, d_val, self.threshold)
 
         elif self.method == "arfima":
             _, diff = frac_diff_arfima(prices)

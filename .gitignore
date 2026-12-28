@@ -40,3 +40,16 @@ artifacts/saved_models/*.pkl
 !.env.example
 data/eulerpool/
 data/folium_snapshot.db*
+data/folium_state.db*
+artifacts/models/*/*.onnx
+artifacts/models/*/oos_predictions.parquet
+!spec/*.json
+!web/*.json
+!web/tsconfig*.json
+!ml_lab/pyproject.toml
+!ml_lab/**/*.json
+ml_lab/.venv/
+ml_lab/data/
+target/
+web/node_modules/
+web/dist/

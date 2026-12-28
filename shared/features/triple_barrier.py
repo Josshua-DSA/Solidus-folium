@@ -51,6 +51,55 @@ class TripleBarrierLabeler:
             barrier_pct * 100, horizon, use_high_low,
         )
 
+    def label_with_touch(
+        self,
+        ohlc: pd.DataFrame,
+        start_idx: int,
+    ) -> Tuple[int, int]:
+        """
+        Label satu entry point menggunakan triple barrier dan kembalikan touch_idx.
+
+        Window mencakup tepat [start_idx + 1 .. start_idx + horizon] inklusif.
+        Evaluasi berjalan kronologis hari demi hari sehingga hit awal tidak
+        ditimpa hari berikutnya.
+
+        Returns:
+            (label, touch_idx) dengan label: 0 = LOSS, 1 = NEUTRAL, 2 = PROFIT
+        """
+        if start_idx < 0 or start_idx + self.horizon >= len(ohlc):
+            return 1, min(max(start_idx, 0), max(len(ohlc) - 1, 0))
+
+        entry_price = float(ohlc.iloc[start_idx]["close"])
+        upper_barrier = entry_price * (1.0 + self.barrier_pct)
+        lower_barrier = entry_price * (1.0 - self.barrier_pct)
+
+        window = ohlc.iloc[start_idx + 1 : start_idx + self.horizon + 1]
+        if len(window) < self.horizon:
+            return 1, start_idx
+
+        if self.use_high_low:
+            for offset in range(len(window)):
+                row = window.iloc[offset]
+                hit_up = row["high"] >= upper_barrier
+                hit_dn = row["low"] <= lower_barrier
+                touch_idx = start_idx + 1 + offset
+                if hit_up and hit_dn:
+                    return 1, touch_idx
+                if hit_up:
+                    return 2, touch_idx
+                if hit_dn:
+                    return 0, touch_idx
+            return 1, start_idx + self.horizon
+
+        for offset in range(len(window)):
+            close = window.iloc[offset]["close"]
+            touch_idx = start_idx + 1 + offset
+            if close >= upper_barrier:
+                return 2, touch_idx
+            if close <= lower_barrier:
+                return 0, touch_idx
+        return 1, start_idx + self.horizon
+
     def label(
         self,
         ohlc: pd.DataFrame,
@@ -66,24 +115,8 @@ class TripleBarrierLabeler:
         Returns:
             0 = LOSS, 1 = NEUTRAL, 2 = PROFIT
         """
-        if start_idx >= len(ohlc):
-            return 1  # NEUTRAL (no data)
-
-        entry_price = ohlc.iloc[start_idx]["close"]
-        upper_barrier = entry_price * (1 + self.barrier_pct)
-        lower_barrier = entry_price * (1 - self.barrier_pct)
-
-        # Window dari entry+1 sampai entry+horizon
-        end_idx = min(start_idx + self.horizon, len(ohlc))
-        window = ohlc.iloc[start_idx + 1: end_idx]
-
-        if window.empty:
-            return 1  # NEUTRAL (insufficient data)
-
-        if self.use_high_low:
-            return self._label_high_low(window, upper_barrier, lower_barrier)
-        else:
-            return self._label_close_only(window, upper_barrier, lower_barrier)
+        lbl, _ = self.label_with_touch(ohlc, start_idx)
+        return lbl
 
     def _label_high_low(
         self,
@@ -91,32 +124,18 @@ class TripleBarrierLabeler:
         upper: float,
         lower: float,
     ) -> int:
-        """
-        Labeling menggunakan HIGH dan LOW.
-
-        Rules (Kang & Kim):
-          - Jika HIGH >= upper barrier → PROFIT (2)
-          - Jika LOW <= lower barrier → LOSS (0)
-          - Jika keduanya pada hari yang sama → NEUTRAL (1)
-          - Jika tidak ada yang tersentuh sampai horizon → NEUTRAL (1)
-        """
-        profit_hit = window["high"] >= upper
-        loss_hit = window["low"] <= lower
-
-        # Cek apakah keduanya terjadi pada hari yang sama
-        both_hit = (profit_hit & loss_hit).any()
-        if both_hit:
-            return 1  # NEUTRAL (Kang & Kim rule)
-
-        # Cari yang mana terjadi duluan
+        """Labeling kronologis menggunakan HIGH dan LOW."""
         for i in range(len(window)):
             row = window.iloc[i]
-            if row["high"] >= upper:
-                return 2  # PROFIT
-            if row["low"] <= lower:
-                return 0  # LOSS
-
-        return 1  # NEUTRAL (horizon reached without hitting barriers)
+            hit_up = row["high"] >= upper
+            hit_dn = row["low"] <= lower
+            if hit_up and hit_dn:
+                return 1
+            if hit_up:
+                return 2
+            if hit_dn:
+                return 0
+        return 1
 
     def _label_close_only(
         self,

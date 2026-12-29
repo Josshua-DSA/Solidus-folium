@@ -30,11 +30,28 @@ body,
   background: var(--bg);
   color: var(--text-primary);
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
 }
 
 .mono {
   font-family: ui-monospace, "JetBrains Mono", "Fira Code", SFMono-Regular, Menlo, monospace;
   font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.surface-panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+}
+
+.surface-raised {
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 2px;
 }
 
 *:focus-visible {
@@ -51,4 +68,8 @@ body,
 }
 ::-webkit-scrollbar-thumb {
   background: var(--border-strong);
+  border-radius: 2px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
 }

@@ -12,8 +12,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use folium_app::{AppError, ExecuteOrderRequest, FoliumApp, OrderPreviewRequest};
-use folium_backtest::BacktestConfig;
+use folium_app::{AppError, BacktestRequest, ExecuteOrderRequest, FoliumApp, OrderPreviewRequest};
+use folium_backtest::render_html_report;
 use folium_domain::DomainEvent;
 use rand::RngCore;
 use rust_embed::Embed;
@@ -112,13 +112,21 @@ pub fn build_router(state: ServerState, port: u16) -> Router {
         .route("/api/v1/scanner/signals", get(scanner_signals))
         .route("/api/v1/portfolio/summary", get(portfolio_summary))
         .route("/api/v1/portfolio/fills", get(portfolio_fills))
+        .route("/api/v1/portfolio/export.csv", get(portfolio_export_csv))
+        .route("/api/v1/risk/status", get(risk_status))
+        .route("/api/v1/risk/kill-switch", post(risk_kill_switch))
         .route("/api/v1/orders/preview", post(orders_preview))
         .route("/api/v1/orders", post(orders_execute))
         .route("/api/v1/backtest", post(backtest_run))
+        .route("/api/v1/backtest/report.html", get(backtest_report_html))
+        .route("/api/v1/arena", get(arena_run))
+        .route("/api/v1/jobs/sync", post(jobs_sync))
         .route("/api/v1/models", get(models_list))
         .route("/api/v1/models/{id}/promote", post(models_promote))
+        .route("/api/v1/models/{id}/archive", post(models_archive))
         .route("/api/v1/snapshot/meta", get(snapshot_meta))
         .route("/api/v1/snapshot/ksei/{symbol}", get(snapshot_ksei))
+        .route("/api/v1/snapshot/research/{symbol}", get(snapshot_research))
         .route("/api/v1/snapshot/screener", get(snapshot_screener))
         .route("/api/v1/snapshot/macro", get(snapshot_macro))
         .fallback(static_handler)
@@ -307,16 +315,190 @@ async fn orders_execute(
 async fn backtest_run(
     State(st): State<ServerState>,
     headers: HeaderMap,
-    body: Option<Json<BacktestConfig>>,
+    body: Option<Json<BacktestRequest>>,
 ) -> Response {
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let cfg = body.map(|b| b.0).unwrap_or_default();
-    match st.app.run_backtest(&cfg) {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match st.app.run_backtest_mode(&req) {
         Ok(rep) => Json(rep).into_response(),
         Err(e) => app_err_response(e),
     }
+}
+
+#[derive(Deserialize)]
+struct ReportQuery {
+    mode: Option<String>,
+    model_id: Option<String>,
+}
+
+async fn backtest_report_html(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Query(q): Query<ReportQuery>,
+) -> Response {
+    if !is_authorized(&headers, &st.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let req = BacktestRequest {
+        mode: q.mode,
+        model_id: q.model_id,
+        ..BacktestRequest::default()
+    };
+    let rep = match st.app.run_backtest_mode(&req) {
+        Ok(r) => r,
+        Err(e) => return app_err_response(e),
+    };
+    let arena = st.app.run_arena().unwrap_or_default();
+    let html = render_html_report(&rep, &arena);
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response()
+}
+
+async fn arena_run(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    if !is_authorized(&headers, &st.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match st.app.run_arena() {
+        Ok(entries) => Json(json!({ "entries": entries })).into_response(),
+        Err(e) => app_err_response(e),
+    }
+}
+
+async fn portfolio_export_csv(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    if !is_authorized(&headers, &st.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match st.app.export_ledger_csv() {
+        Ok(csv) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"folium_ledger.csv\"",
+                ),
+            ],
+            csv,
+        )
+            .into_response(),
+        Err(e) => app_err_response(e),
+    }
+}
+
+async fn risk_status(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    if !is_authorized(&headers, &st.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match st.app.risk_status() {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => app_err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct KillSwitchRequest {
+    active: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn risk_kill_switch(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<KillSwitchRequest>,
+) -> Response {
+    if !is_authorized(&headers, &st.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let reason = req.reason.as_deref().unwrap_or("Manual API toggle");
+    let status = st.app.set_kill_switch(req.active, "api", reason);
+    let _ = st.tx.send(DomainEvent::RiskAlert {
+        severity: if req.active { "CRITICAL" } else { "INFO" }.to_string(),
+        message: format!(
+            "Kill-switch {}: {}",
+            if req.active { "ENGAGED" } else { "CLEARED" },
+            reason
+        ),
+    });
+    Json(status).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct SyncJobRequest {
+    #[serde(default)]
+    ticker: Option<String>,
+}
+
+async fn jobs_sync(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    body: Option<Json<SyncJobRequest>>,
+) -> Response {
+    if !is_authorized(&headers, &st.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    if let Some(tk) = req.ticker.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match st.app.sync_ticker(tk).await {
+            Ok(n) => {
+                let _ = st.tx.send(DomainEvent::SyncProgress {
+                    ticker: tk.to_string(),
+                    done: 1,
+                    total: 1,
+                });
+                return Json(json!({
+                    "status": "synced",
+                    "ticker": tk,
+                    "synced_bars": n,
+                }))
+                .into_response();
+            }
+            Err(e) => {
+                let cached = st
+                    .app
+                    .market
+                    .load_ohlcv(tk, None)
+                    .map(|b| b.len())
+                    .unwrap_or(0);
+                let _ = st.tx.send(DomainEvent::SyncProgress {
+                    ticker: tk.to_string(),
+                    done: 1,
+                    total: 1,
+                });
+                return Json(json!({
+                    "status": "offline_cached",
+                    "ticker": tk,
+                    "cached_bars": cached,
+                    "message": e.to_string(),
+                }))
+                .into_response();
+            }
+        }
+    }
+
+    let tickers = st.app.market.get_available_tickers().unwrap_or_default();
+    let count = tickers.len();
+    let (min_date, max_date) = st.app.market.date_range().unwrap_or((None, None));
+    let snap = st.app.snapshot_meta().ok();
+    let _ = st.tx.send(DomainEvent::SyncProgress {
+        ticker: "ALL".to_string(),
+        done: count,
+        total: count,
+    });
+    Json(json!({
+        "status": "ok",
+        "tickers": count,
+        "min_date": min_date,
+        "max_date": max_date,
+        "snapshot_available": snap.map(|s| s.available).unwrap_or(false),
+    }))
+    .into_response()
 }
 
 async fn models_list(State(st): State<ServerState>, headers: HeaderMap) -> Response {
@@ -343,6 +525,20 @@ async fn models_promote(
     }
 }
 
+async fn models_archive(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !is_authorized(&headers, &st.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match st.app.archive_model(&id, "api", "Archived via folium-server") {
+        Ok(m) => Json(m).into_response(),
+        Err(e) => app_err_response(e),
+    }
+}
+
 async fn snapshot_meta(State(st): State<ServerState>) -> Response {
     match st.app.snapshot_meta() {
         Ok(m) => Json(m).into_response(),
@@ -363,6 +559,21 @@ async fn snapshot_ksei(
     match st.app.snapshot_ksei(&symbol, q.months.unwrap_or(12)) {
         Ok(rows) => Json(json!({ "symbol": symbol, "rows": rows })).into_response(),
         Err(e) => app_err_response(e),
+    }
+}
+
+async fn snapshot_research(
+    State(st): State<ServerState>,
+    Path(symbol): Path<String>,
+    Query(q): Query<LimitQuery>,
+) -> Response {
+    match st
+        .app
+        .snapshot
+        .research_for_ticker(&symbol, q.limit.unwrap_or(120))
+    {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => app_err_response(AppError::Storage(e)),
     }
 }
 
@@ -519,6 +730,7 @@ mod tests {
         assert_eq!(r1.status(), StatusCode::FORBIDDEN);
 
         let r2 = router
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -533,5 +745,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r2.status(), StatusCode::FORBIDDEN);
+
+        // Risk kill-switch toggle + status
+        let r_ks = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/risk/kill-switch")
+                    .header("authorization", "Bearer test-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"active":true,"reason":"test halt"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ks.status(), StatusCode::OK);
+
+        let r_rs = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/risk/status")
+                    .header("authorization", "Bearer test-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_rs.status(), StatusCode::OK);
+
+        // CSV export, HTML report, Arena, Jobs sync, Research snapshot
+        for (method, uri, expected_ct) in [
+            ("GET", "/api/v1/portfolio/export.csv", Some("text/csv")),
+            ("GET", "/api/v1/backtest/report.html", Some("text/html")),
+            ("GET", "/api/v1/arena", None),
+            ("POST", "/api/v1/jobs/sync", None),
+            ("GET", "/api/v1/snapshot/research/BBCA.JK", None),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("authorization", "Bearer test-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed on {method} {uri}");
+            if let Some(ct_prefix) = expected_ct {
+                let ct = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                assert!(ct.starts_with(ct_prefix), "unexpected content-type {ct}");
+            }
+        }
     }
 }

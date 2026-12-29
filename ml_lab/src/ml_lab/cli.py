@@ -6,6 +6,13 @@ import json
 import pathlib
 
 from ml_lab.export import train_and_export_bundle
+from ml_lab.multimodal_research import (
+    DEFAULT_CUTOFF_DATE,
+    DEFAULT_MODEL_ID,
+    MAX_REPLAY_DATES,
+    MAX_REPLAY_TICKERS,
+    train_multimodal_research_bundle,
+)
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
@@ -22,6 +29,25 @@ def main() -> None:
     tr.add_argument("--promote", action="store_true")
     tr.add_argument("--n-splits", type=int, default=4)
 
+    res_p = sub.add_parser(
+        "train-research",
+        help="Train multimodal IDX500 research LightGBM bundle (OHLCV+KSEI+fundamentals+macro)",
+    )
+    res_p.add_argument(
+        "--pack-dir",
+        type=pathlib.Path,
+        default=REPO_ROOT / "data" / "eulerpool" / "ml_packs" / "folium-idx-alpha" / "tables",
+    )
+    res_p.add_argument("--artifacts", type=pathlib.Path, default=REPO_ROOT / "artifacts")
+    res_p.add_argument(
+        "--state-db", type=pathlib.Path, default=REPO_ROOT / "data" / "folium_state.db"
+    )
+    res_p.add_argument("--model-id", default=DEFAULT_MODEL_ID)
+    res_p.add_argument("--cutoff-date", default=DEFAULT_CUTOFF_DATE)
+    res_p.add_argument("--n-splits", type=int, default=4)
+    res_p.add_argument("--max-tickers", type=int, default=MAX_REPLAY_TICKERS)
+    res_p.add_argument("--max-dates", type=int, default=MAX_REPLAY_DATES)
+
     args = parser.parse_args()
     if args.cmd == "train":
         res = train_and_export_bundle(
@@ -31,6 +57,18 @@ def main() -> None:
             state_db=args.state_db,
             promote=args.promote,
             n_splits=args.n_splits,
+        )
+        print(json.dumps(res, indent=2))
+    elif args.cmd == "train-research":
+        res = train_multimodal_research_bundle(
+            pack_tables_dir=args.pack_dir,
+            artifacts_dir=args.artifacts,
+            state_db=args.state_db,
+            model_id=args.model_id,
+            cutoff_date=args.cutoff_date,
+            n_splits=args.n_splits,
+            max_tickers=args.max_tickers,
+            max_dates=args.max_dates,
         )
         print(json.dumps(res, indent=2))
 

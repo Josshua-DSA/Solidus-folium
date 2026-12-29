@@ -131,4 +131,53 @@ impl SpotifyTheme {
                 .add_modifier(Modifier::BOLD)
         }
     }
+
+    pub fn raised_block(&self) -> Style {
+        Style::default().bg(self.raised).fg(self.text_primary)
+    }
+
+    pub fn badge_positive(&self) -> Style {
+        if self.no_color {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .bg(self.accent)
+                .fg(self.on_accent)
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+
+    pub fn badge_negative(&self) -> Style {
+        if self.no_color {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .bg(self.negative)
+                .fg(self.on_negative)
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+
+    pub fn badge_muted(&self) -> Style {
+        if self.no_color {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().bg(self.raised).fg(self.text_secondary)
+        }
+    }
+
+    pub fn focus_field(&self, focused: bool) -> Style {
+        if focused {
+            if self.no_color {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .bg(self.raised)
+                    .fg(self.accent_hover)
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else {
+            Style::default().fg(self.text_primary)
+        }
+    }
 }

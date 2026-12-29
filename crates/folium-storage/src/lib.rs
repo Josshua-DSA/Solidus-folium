@@ -7,6 +7,7 @@ use folium_domain::{
     ModelTrack, ModelVersion, OhlcvBar, ScreenerPitRow, Side, SnapshotMeta,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -25,6 +26,33 @@ pub enum StorageError {
 }
 
 pub type StorageResult<T> = Result<T, StorageError>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResearchSignalRow {
+    pub model_id: String,
+    pub date: String,
+    pub ticker: String,
+    pub fold_id: i64,
+    pub p_loss: f64,
+    pub p_neutral: f64,
+    pub p_profit: f64,
+    pub alpha_z: Option<f64>,
+    pub confidence_1_5: Option<i64>,
+    pub top_drivers: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RiskAuditEvent {
+    pub id: i64,
+    pub account_id: String,
+    pub event_type: String,
+    pub severity: String,
+    pub ticker: Option<String>,
+    pub metric_value: Option<f64>,
+    pub threshold: Option<f64>,
+    pub details_json: String,
+    pub created_at: String,
+}
 
 const STATE_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -481,6 +509,37 @@ impl MarketRepo {
         )?;
         Ok(())
     }
+
+    pub fn recent_risk_events(
+        &self,
+        account_id: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<RiskAuditEvent>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, event_type, severity, ticker, metric_value, threshold, details_json, created_at
+             FROM risk_audit_log
+             WHERE account_id = ?1
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![account_id, limit.clamp(1, 500) as i64], |r| {
+                Ok(RiskAuditEvent {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    event_type: r.get(2)?,
+                    severity: r.get(3)?,
+                    ticker: r.get(4)?,
+                    metric_value: r.get(5)?,
+                    threshold: r.get(6)?,
+                    details_json: r.get(7)?,
+                    created_at: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }
 
 pub struct StateRepo {
@@ -859,6 +918,33 @@ impl StateRepo {
         Ok(self.get_model(version_id)?.expect("promoted model exists"))
     }
 
+    pub fn archive_model(&self, version_id: &str, actor: &str, reason: &str) -> StorageResult<ModelVersion> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let m: ModelVersion = tx
+            .query_row(
+                "SELECT version_id, model_type, version_num, track, stage, runtime_format, opset_version, bundle_dir, manifest_sha256, artifact_sha256, feature_schema_hash, created_at, promoted_at, oos_f1_macro, oos_auc_ovr, oos_log_loss, description
+                 FROM model_versions WHERE version_id = ?1",
+                params![version_id],
+                map_model_version,
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(format!("model {version_id}")))?;
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE model_versions SET stage = 'archived' WHERE version_id = ?1",
+            params![version_id],
+        )?;
+        tx.execute(
+            "INSERT INTO promotion_audit_log (version_id, from_stage, to_stage, actor, reason, created_at)
+             VALUES (?1, ?2, 'archived', ?3, ?4, ?5)",
+            params![version_id, m.stage, actor, reason, now],
+        )?;
+        tx.commit()?;
+        Ok(self.get_model(version_id)?.expect("archived model exists"))
+    }
+
     pub fn insert_model_for_test(&self, m: &ModelVersion) -> StorageResult<()> {
         let conn = self.connect()?;
         conn.execute(
@@ -918,6 +1004,37 @@ impl StateRepo {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn recent_risk_events(
+        &self,
+        account_id: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<RiskAuditEvent>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, event_type, severity, ticker, metric_value, threshold, details_json, created_at
+             FROM risk_audit_log
+             WHERE account_id = ?1
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![account_id, limit.clamp(1, 500) as i64], |r| {
+                Ok(RiskAuditEvent {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    event_type: r.get(2)?,
+                    severity: r.get(3)?,
+                    ticker: r.get(4)?,
+                    metric_value: r.get(5)?,
+                    threshold: r.get(6)?,
+                    details_json: r.get(7)?,
+                    created_at: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 }
 
@@ -1143,6 +1260,140 @@ impl SnapshotRepo {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    fn resolve_research_model_id(&self, conn: &Connection, explicit: Option<&str>) -> StorageResult<Option<String>> {
+        if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(Some(id.to_string()));
+        }
+        let has_meta: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='snapshot_meta')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_meta {
+            let active: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM snapshot_meta WHERE key = 'active_research_model_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .filter(|s: &String| !s.trim().is_empty());
+            if active.is_some() {
+                return Ok(active);
+            }
+        }
+        let has_replay: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_oos_replay')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has_replay {
+            return Ok(None);
+        }
+        let latest: Option<String> = conn
+            .query_row(
+                "SELECT model_id FROM research_oos_replay ORDER BY date DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(latest)
+    }
+
+    pub fn research_for_ticker(&self, symbol: &str, limit: usize) -> StorageResult<Vec<ResearchSignalRow>> {
+        let Some(conn) = self.connect_ro()? else {
+            return Ok(Vec::new());
+        };
+        let has_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_oos_replay')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has_table {
+            return Ok(Vec::new());
+        }
+        let Some(model_id) = self.resolve_research_model_id(&conn, None)? else {
+            return Ok(Vec::new());
+        };
+        let sym = normalize_idx_symbol(symbol);
+        let mut stmt = conn.prepare(
+            "SELECT model_id, date, ticker, fold_id, p_loss, p_neutral, p_profit, alpha_z, confidence_1_5, top_drivers
+             FROM (
+               SELECT model_id, date, ticker, fold_id, p_loss, p_neutral, p_profit, alpha_z, confidence_1_5, top_drivers
+               FROM research_oos_replay
+               WHERE model_id = ?1 AND ticker = ?2
+               ORDER BY date DESC
+               LIMIT ?3
+             ) sub
+             ORDER BY date ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![model_id, sym, limit.clamp(1, 2000) as i64], |r| {
+                Ok(ResearchSignalRow {
+                    model_id: r.get(0)?,
+                    date: r.get(1)?,
+                    ticker: r.get(2)?,
+                    fold_id: r.get(3)?,
+                    p_loss: r.get(4)?,
+                    p_neutral: r.get(5)?,
+                    p_profit: r.get(6)?,
+                    alpha_z: r.get(7)?,
+                    confidence_1_5: r.get(8)?,
+                    top_drivers: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn research_oos_rows(&self, model_id: Option<&str>) -> StorageResult<Vec<ResearchSignalRow>> {
+        let Some(conn) = self.connect_ro()? else {
+            return Ok(Vec::new());
+        };
+        let has_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_oos_replay')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has_table {
+            return Ok(Vec::new());
+        }
+        let Some(resolved) = self.resolve_research_model_id(&conn, model_id)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare(
+            "SELECT model_id, date, ticker, fold_id, p_loss, p_neutral, p_profit, alpha_z, confidence_1_5, top_drivers
+             FROM research_oos_replay
+             WHERE model_id = ?1
+             ORDER BY date ASC, ticker ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![resolved], |r| {
+                Ok(ResearchSignalRow {
+                    model_id: r.get(0)?,
+                    date: r.get(1)?,
+                    ticker: r.get(2)?,
+                    fold_id: r.get(3)?,
+                    p_loss: r.get(4)?,
+                    p_neutral: r.get(5)?,
+                    p_profit: r.get(6)?,
+                    alpha_z: r.get(7)?,
+                    confidence_1_5: r.get(8)?,
+                    top_drivers: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }
 
 pub fn normalize_idx_symbol(symbol: &str) -> String {
@@ -1260,6 +1511,29 @@ mod tests {
         // Append-only trigger prevents UPDATE/DELETE on ledger_entries
         let conn = Connection::open(repo.path()).unwrap();
         assert!(conn.execute("DELETE FROM ledger_entries", []).is_err());
+
+        // Archive model + audit log + missing model NotFound
+        let archived = repo.archive_model("res_v001", "qa", "superseded").unwrap();
+        assert_eq!(archived.stage, "archived");
+        assert!(matches!(
+            repo.archive_model("missing_model", "qa", "nope"),
+            Err(StorageError::NotFound(_))
+        ));
+
+        // Risk events log & retrieval
+        repo.log_risk_event(
+            "paper_default",
+            "KILL_SWITCH_ENGAGED",
+            "CRITICAL",
+            None,
+            Some(1.0),
+            None,
+            "{}",
+        )
+        .unwrap();
+        let events = repo.recent_risk_events("paper_default", 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "KILL_SWITCH_ENGAGED");
     }
 
     #[test]
@@ -1271,5 +1545,37 @@ mod tests {
         assert!(snap.ksei("BBCA.JK", 12).unwrap().is_empty());
         assert!(snap.screener(true, 0.0, 50).unwrap().is_empty());
         assert!(snap.macro_recent(20).unwrap().is_empty());
+        assert!(snap.research_for_ticker("BBCA", 10).unwrap().is_empty());
+        assert!(snap.research_oos_rows(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn snapshot_repo_reads_research_rows_when_present() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("snap.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE snapshot_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO snapshot_meta VALUES ('active_research_model_id', 'idx_mm_v1');
+             CREATE TABLE research_oos_replay (
+               model_id TEXT NOT NULL, date TEXT NOT NULL, ticker TEXT NOT NULL,
+               fold_id INTEGER NOT NULL, p_loss REAL NOT NULL, p_neutral REAL NOT NULL,
+               p_profit REAL NOT NULL, alpha_z REAL, confidence_1_5 INTEGER, top_drivers TEXT,
+               PRIMARY KEY (model_id, date, ticker)
+             );
+             INSERT INTO research_oos_replay VALUES ('idx_mm_v1','2026-01-03','BBCA.JK',0,0.1,0.2,0.7,1.4,5,'[]');
+             INSERT INTO research_oos_replay VALUES ('idx_mm_v1','2026-01-02','BBCA.JK',0,0.2,0.3,0.5,0.8,4,'[]');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let snap = SnapshotRepo::new(db_path);
+        let ticker_rows = snap.research_for_ticker("bbca", 10).unwrap();
+        assert_eq!(ticker_rows.len(), 2);
+        assert_eq!(ticker_rows[0].date, "2026-01-02");
+        assert_eq!(ticker_rows[1].date, "2026-01-03");
+
+        let all_rows = snap.research_oos_rows(None).unwrap();
+        assert_eq!(all_rows.len(), 2);
     }
 }

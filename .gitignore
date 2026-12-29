@@ -43,6 +43,7 @@ data/folium_snapshot.db*
 data/folium_state.db*
 artifacts/models/*/*.onnx
 artifacts/models/*/oos_predictions.parquet
+artifacts/research/
 !spec/*.json
 !web/*.json
 !web/tsconfig*.json

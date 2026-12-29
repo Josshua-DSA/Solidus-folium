@@ -1,20 +1,26 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use folium_backtest::{run_momentum_backtest, BacktestConfig, BacktestReport};
+use folium_backtest::{
+    load_oos_parquet, replay_oos_predictions, run_momentum_backtest, ArenaEntry, BacktestConfig,
+    BacktestReport, OosPredRow,
+};
 use folium_domain::{
     idr_to_sen, sen_to_idr, validate_ticker, DomainError, FillRecord, FoliumConfig,
     Fundamentals, IntradayBar, KseiFlowDelta, MacroRegimeRow, ModelTrack, ModelVersion, OhlcvBar,
     ScreenerPitRow, Side, SnapshotMeta, SEN_PER_IDR,
 };
 use folium_execution::{replay_ledger, CostBreakdown, TransactionCostModel};
-use folium_features::{compute_features_single, export_dataset_parquet, LOOKBACK_BARS_REQUIRED};
+use folium_features::{compute_features_single, export_dataset_parquet, sma, LOOKBACK_BARS_REQUIRED};
 use folium_market_feed::{jats_session_status, MarketFeedClient};
 use folium_ml::ProductionModel;
 use folium_risk::{check_drift, DriftAlert, PreTradeContext, PreTradeRiskGateway, RiskVerdict};
-use folium_storage::{MarketRepo, SnapshotRepo, StateRepo, StorageError};
+use folium_storage::{
+    MarketRepo, ResearchSignalRow, RiskAuditEvent, SnapshotRepo, StateRepo, StorageError,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -146,6 +152,42 @@ pub struct ScannerSignal {
     pub model_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TechnicalSnapshot {
+    pub rsi_14: Option<f64>,
+    pub macd: Option<f64>,
+    pub macd_signal: Option<f64>,
+    pub macd_hist: Option<f64>,
+    pub sma_5: Option<f64>,
+    pub sma_20: Option<f64>,
+    pub atr_14: Option<f64>,
+    pub bb_upper: Option<f64>,
+    pub bb_lower: Option<f64>,
+    pub vol_20d_ann: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RiskStatus {
+    pub kill_switch_active: bool,
+    pub drawdown_pct: f64,
+    pub max_drawdown_stop: f64,
+    pub daily_pnl_pct: f64,
+    pub daily_loss_limit: f64,
+    pub recent_events: Vec<RiskAuditEvent>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BacktestRequest {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub threshold: Option<f64>,
+    #[serde(flatten, default)]
+    pub config: BacktestConfig,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TickerInspectData {
     pub ticker: String,
@@ -155,6 +197,14 @@ pub struct TickerInspectData {
     pub ksei_history: Vec<KseiFlowDelta>,
     pub ml_probs: Option<[f32; 3]>,
     pub ml_model_id: Option<String>,
+    #[serde(default)]
+    pub technicals: TechnicalSnapshot,
+    #[serde(default)]
+    pub sma_5_series: Vec<Option<f64>>,
+    #[serde(default)]
+    pub sma_20_series: Vec<Option<f64>>,
+    #[serde(default)]
+    pub research_signal: Option<ResearchSignalRow>,
 }
 
 struct StoredPreview {
@@ -172,6 +222,7 @@ pub struct FoliumApp {
     pub snapshot: SnapshotRepo,
     pub cost_model: TransactionCostModel,
     pub risk_gateway: PreTradeRiskGateway,
+    pub kill_switch: Arc<AtomicBool>,
     prod_model: Mutex<Option<Arc<ProductionModel>>>,
     previews: Mutex<HashMap<String, StoredPreview>>,
 }
@@ -205,8 +256,62 @@ impl FoliumApp {
             snapshot,
             cost_model,
             risk_gateway,
+            kill_switch: Arc::new(AtomicBool::new(false)),
             prod_model: Mutex::new(None),
             previews: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn is_kill_switch_active(&self) -> bool {
+        self.kill_switch.load(Ordering::SeqCst)
+    }
+
+    pub fn set_kill_switch(&self, active: bool, actor: &str, reason: &str) -> RiskStatus {
+        self.kill_switch.store(active, Ordering::SeqCst);
+        let event_type = if active {
+            "KILL_SWITCH_ENGAGED"
+        } else {
+            "KILL_SWITCH_CLEARED"
+        };
+        let severity = if active { "CRITICAL" } else { "INFO" };
+        let details = serde_json::json!({
+            "actor": actor,
+            "reason": reason,
+            "active": active,
+        })
+        .to_string();
+        if let Err(e) = self.state.log_risk_event(
+            "paper_default",
+            event_type,
+            severity,
+            None,
+            Some(if active { 1.0 } else { 0.0 }),
+            None,
+            &details,
+        ) {
+            tracing::warn!("failed to log kill-switch risk event: {e}");
+        }
+        self.risk_status().unwrap_or_else(|_| RiskStatus {
+            kill_switch_active: active,
+            drawdown_pct: 0.0,
+            max_drawdown_stop: self.config.risk.max_drawdown_stop * 100.0,
+            daily_pnl_pct: 0.0,
+            daily_loss_limit: self.config.risk.daily_loss_limit * 100.0,
+            recent_events: Vec::new(),
+        })
+    }
+
+    pub fn risk_status(&self) -> AppResult<RiskStatus> {
+        let summary = self.portfolio_summary().ok();
+        let drawdown_pct = summary.as_ref().map(|s| s.drawdown_pct).unwrap_or(0.0);
+        let recent_events = self.state.recent_risk_events("paper_default", 25)?;
+        Ok(RiskStatus {
+            kill_switch_active: self.is_kill_switch_active(),
+            drawdown_pct,
+            max_drawdown_stop: self.config.risk.max_drawdown_stop * 100.0,
+            daily_pnl_pct: 0.0,
+            daily_loss_limit: self.config.risk.daily_loss_limit * 100.0,
+            recent_events,
         })
     }
 
@@ -425,7 +530,7 @@ impl FoliumApp {
             returns_by_ticker,
             current_drawdown_pct: 0.0,
             daily_pnl_pct: 0.0,
-            kill_switch_active: false,
+            kill_switch_active: self.is_kill_switch_active(),
             quote_age_secs: 0,
         };
         let verdict: RiskVerdict = self.risk_gateway.evaluate(&ctx);
@@ -471,6 +576,11 @@ impl FoliumApp {
     }
 
     pub fn execute_order(&self, req: &ExecuteOrderRequest) -> AppResult<FillRecord> {
+        if self.is_kill_switch_active() {
+            return Err(AppError::Rejected(
+                "kill-switch is ACTIVE — execution locked".to_string(),
+            ));
+        }
         if let Some(ref mid) = req.model_version_id {
             if let Some(m) = self.state.get_model(mid)? {
                 if m.track != ModelTrack::Production {
@@ -637,6 +747,13 @@ impl FoliumApp {
             (None, None)
         };
 
+        let research_signal = self
+            .snapshot
+            .research_for_ticker(&tk, 1)
+            .ok()
+            .and_then(|mut rows| rows.pop());
+        let (technicals, sma_5_series, sma_20_series) = compute_technicals(&ohlcv);
+
         Ok(TickerInspectData {
             ticker: tk,
             ohlcv,
@@ -645,11 +762,15 @@ impl FoliumApp {
             ksei_history,
             ml_probs,
             ml_model_id,
+            technicals,
+            sma_5_series,
+            sma_20_series,
+            research_signal,
         })
     }
 
     pub fn run_backtest(&self, cfg: &BacktestConfig) -> AppResult<BacktestReport> {
-        let tickers = self.market.get_available_tickers()?;
+        let tickers = self.market.get_available_tickers().unwrap_or_default();
         let mut panels = Vec::new();
         for tk in tickers.into_iter().take(25) {
             if let Ok(bars) = self.market.load_ohlcv(&tk, Some(600)) {
@@ -659,6 +780,258 @@ impl FoliumApp {
             }
         }
         Ok(run_momentum_backtest(&panels, cfg))
+    }
+
+    pub fn run_backtest_mode(&self, req: &BacktestRequest) -> AppResult<BacktestReport> {
+        let mode = req
+            .mode
+            .as_deref()
+            .unwrap_or("momentum")
+            .trim()
+            .to_lowercase();
+        if mode.is_empty() || mode == "momentum" {
+            return self.run_backtest(&req.config);
+        }
+        if mode == "oos_replay" || mode == "oos" {
+            let threshold = req.threshold.unwrap_or(0.45);
+            let snap_rows = self.snapshot.research_oos_rows(req.model_id.as_deref())?;
+            let (oos_rows, strategy_name) = if !snap_rows.is_empty() {
+                let name = snap_rows[0].model_id.clone();
+                let mapped: Vec<OosPredRow> = snap_rows
+                    .into_iter()
+                    .map(|r| OosPredRow {
+                        date: r.date,
+                        ticker: r.ticker,
+                        fold_id: r.fold_id,
+                        p_loss: r.p_loss,
+                        p_neutral: r.p_neutral,
+                        p_profit: r.p_profit,
+                        alpha_z: r.alpha_z,
+                    })
+                    .collect();
+                (mapped, name)
+            } else {
+                let candidate_id = req
+                    .model_id
+                    .clone()
+                    .or_else(|| {
+                        self.state
+                            .get_production_model("xgboost")
+                            .ok()
+                            .flatten()
+                            .map(|m| m.version_id)
+                    })
+                    .or_else(|| {
+                        self.state
+                            .get_production_model("lightgbm")
+                            .ok()
+                            .flatten()
+                            .map(|m| m.version_id)
+                    })
+                    .unwrap_or_else(|| "xgboost_v001".to_string());
+                let parquet_path = self
+                    .config
+                    .artifacts_dir
+                    .join("models")
+                    .join(&candidate_id)
+                    .join("oos_predictions.parquet");
+                if parquet_path.is_file() {
+                    let rows = load_oos_parquet(&parquet_path).map_err(|e| {
+                        AppError::Rejected(format!("failed to load OOS parquet: {e}"))
+                    })?;
+                    (rows, candidate_id)
+                } else {
+                    (Vec::new(), candidate_id)
+                }
+            };
+
+            let bars_by_ticker = self.load_bars_for_oos(&oos_rows);
+            let mut rep =
+                replay_oos_predictions(&bars_by_ticker, &oos_rows, &req.config, threshold);
+            rep.strategy = strategy_name;
+            return Ok(rep);
+        }
+
+        Err(AppError::Rejected(format!("unknown backtest mode: {mode}")))
+    }
+
+    fn load_bars_for_oos(&self, oos_rows: &[OosPredRow]) -> HashMap<String, Vec<OhlcvBar>> {
+        let tickers: BTreeSet<&str> = oos_rows.iter().map(|r| r.ticker.as_str()).collect();
+        let mut bars_by_ticker = HashMap::new();
+        for tk in tickers {
+            if let Ok(bars) = self.market.load_ohlcv(tk, None) {
+                if !bars.is_empty() {
+                    bars_by_ticker.insert(tk.to_string(), bars);
+                }
+            }
+        }
+        bars_by_ticker
+    }
+
+    pub fn run_arena(&self) -> AppResult<Vec<ArenaEntry>> {
+        let cfg = BacktestConfig::default();
+        let mut entries = Vec::new();
+
+        // 1. Momentum baseline
+        let mom = self.run_backtest(&cfg)?;
+        entries.push(report_to_arena_entry(
+            "momentum_20d",
+            "Momentum 20D",
+            "baseline",
+            true,
+            &mom,
+            "20-bar causal price momentum over top 25 tickers",
+        ));
+
+        // 2 & 3. Production parquet models
+        for (id, label) in [
+            ("xgboost_v001", "XGBoost v001 (Prod)"),
+            ("lightgbm_v001", "LightGBM v001 (Prod)"),
+        ] {
+            let p = self
+                .config
+                .artifacts_dir
+                .join("models")
+                .join(id)
+                .join("oos_predictions.parquet");
+            if p.is_file() {
+                match load_oos_parquet(&p) {
+                    Ok(rows) if !rows.is_empty() => {
+                        let bars = self.load_bars_for_oos(&rows);
+                        let rep = replay_oos_predictions(&bars, &rows, &cfg, 0.45);
+                        entries.push(report_to_arena_entry(
+                            id,
+                            label,
+                            "production",
+                            true,
+                            &rep,
+                            &format!("OOS replay ({} predictions)", rows.len()),
+                        ));
+                    }
+                    Ok(_) => entries.push(unavailable_arena_entry(
+                        id,
+                        label,
+                        "production",
+                        "oos_predictions.parquet has 0 rows",
+                    )),
+                    Err(e) => entries.push(unavailable_arena_entry(
+                        id,
+                        label,
+                        "production",
+                        &format!("Failed to read OOS parquet: {e}"),
+                    )),
+                }
+            } else {
+                entries.push(unavailable_arena_entry(
+                    id,
+                    label,
+                    "production",
+                    &format!("Artifact not found: {}", p.display()),
+                ));
+            }
+        }
+
+        // 4. Research model from snapshot
+        let meta = self.snapshot_meta()?;
+        let res_id = meta
+            .active_research_model_id
+            .clone()
+            .unwrap_or_else(|| "idx_multimodal_lgbm_v1".to_string());
+        let res_rows = self.snapshot.research_oos_rows(Some(&res_id))?;
+        if res_rows.is_empty() {
+            entries.push(unavailable_arena_entry(
+                &res_id,
+                "IDX Multimodal LGBM (Research)",
+                "research",
+                "No research_oos_replay rows in folium_snapshot.db",
+            ));
+        } else {
+            let mapped: Vec<OosPredRow> = res_rows
+                .into_iter()
+                .map(|r| OosPredRow {
+                    date: r.date,
+                    ticker: r.ticker,
+                    fold_id: r.fold_id,
+                    p_loss: r.p_loss,
+                    p_neutral: r.p_neutral,
+                    p_profit: r.p_profit,
+                    alpha_z: r.alpha_z,
+                })
+                .collect();
+            let bars = self.load_bars_for_oos(&mapped);
+            let rep = replay_oos_predictions(&bars, &mapped, &cfg, 0.45);
+            entries.push(report_to_arena_entry(
+                &res_id,
+                "IDX Multimodal LGBM (Research)",
+                "research",
+                true,
+                &rep,
+                &format!("Snapshot research replay ({} rows)", mapped.len()),
+            ));
+        }
+
+        Ok(entries)
+    }
+
+    pub fn export_ledger_csv(&self) -> AppResult<String> {
+        let entries = self.state.load_ledger_entries("paper_default")?;
+        let fills = self.state.list_fills("paper_default", 10_000)?;
+        let fill_map: HashMap<String, FillRecord> =
+            fills.into_iter().map(|f| (f.fill_id.clone(), f)).collect();
+
+        let mut out = String::from(
+            "seq,entry_id,account_id,fill_id,entry_type,ticker,shares_delta,cash_delta_idr,unit_price_idr,order_id,side,fill_shares,execution_price_idr,commission_idr,tax_idr,levy_idr,slippage_idr,executed_at,notes,created_at\n",
+        );
+        for e in entries {
+            let unit_px = e
+                .unit_price_sen
+                .map(|s| format!("{:.2}", sen_to_idr(s)))
+                .unwrap_or_default();
+            let (oid, side, f_sh, exec_px, comm, tax, levy, slip, exec_at) = match e
+                .fill_id
+                .as_deref()
+                .and_then(|fid| fill_map.get(fid))
+            {
+                Some(f) => (
+                    f.order_id.as_str(),
+                    f.side.as_str(),
+                    f.quantity_shares.to_string(),
+                    format!("{:.2}", sen_to_idr(f.execution_price_sen)),
+                    format!("{:.2}", sen_to_idr(f.commission_sen)),
+                    format!("{:.2}", sen_to_idr(f.tax_sen)),
+                    format!("{:.2}", sen_to_idr(f.levy_sen)),
+                    format!("{:.2}", sen_to_idr(f.slippage_sen)),
+                    f.executed_at.as_str(),
+                ),
+                None => ("", "", String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), ""),
+            };
+            let row = [
+                e.seq.to_string(),
+                csv_escape(&e.entry_id),
+                csv_escape(&e.account_id),
+                csv_escape(e.fill_id.as_deref().unwrap_or("")),
+                csv_escape(&e.entry_type),
+                csv_escape(e.ticker.as_deref().unwrap_or("")),
+                e.shares_delta.to_string(),
+                format!("{:.2}", sen_to_idr(e.cash_delta_sen)),
+                unit_px,
+                csv_escape(oid),
+                csv_escape(side),
+                f_sh,
+                exec_px,
+                comm,
+                tax,
+                levy,
+                slip,
+                csv_escape(exec_at),
+                csv_escape(&e.notes),
+                csv_escape(&e.created_at),
+            ]
+            .join(",");
+            out.push_str(&row);
+            out.push('\n');
+        }
+        Ok(out)
     }
 
     pub fn export_dataset(&self, out_path: &std::path::Path) -> AppResult<usize> {
@@ -691,6 +1064,19 @@ impl FoliumApp {
                     "Research track model '{}' cannot be promoted to production",
                     id
                 )))
+            }
+            Err(StorageError::NotFound(m)) => Err(AppError::NotFound(m)),
+            Err(e) => Err(AppError::Storage(e)),
+        }
+    }
+
+    pub fn archive_model(&self, version_id: &str, actor: &str, reason: &str) -> AppResult<ModelVersion> {
+        match self.state.archive_model(version_id, actor, reason) {
+            Ok(m) => {
+                if let Ok(mut g) = self.prod_model.lock() {
+                    *g = None;
+                }
+                Ok(m)
             }
             Err(StorageError::NotFound(m)) => Err(AppError::NotFound(m)),
             Err(e) => Err(AppError::Storage(e)),
@@ -753,5 +1139,153 @@ impl FoliumApp {
         Ok(format!(
             "Migration complete (idempotent). ihsg_trading.db rows={rows}, folium_state.db ready."
         ))
+    }
+}
+
+fn ewm_span(vals: &[f64], span: usize) -> Vec<f64> {
+    let n = vals.len();
+    let mut out = vec![f64::NAN; n];
+    if n == 0 {
+        return out;
+    }
+    let alpha = 2.0 / ((span as f64) + 1.0);
+    out[0] = vals[0];
+    for i in 1..n {
+        out[i] = alpha * vals[i] + (1.0 - alpha) * out[i - 1];
+    }
+    out
+}
+
+fn compute_technicals(
+    bars: &[OhlcvBar],
+) -> (TechnicalSnapshot, Vec<Option<f64>>, Vec<Option<f64>>) {
+    if bars.is_empty() {
+        return (TechnicalSnapshot::default(), Vec::new(), Vec::new());
+    }
+    let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+    let sma_5_series: Vec<Option<f64>> = sma(&closes, 5)
+        .into_iter()
+        .map(|v| v.filter(|x| x.is_finite()))
+        .collect();
+    let sma_20_series: Vec<Option<f64>> = sma(&closes, 20)
+        .into_iter()
+        .map(|v| v.filter(|x| x.is_finite()))
+        .collect();
+
+    let sma_5 = sma_5_series.last().copied().flatten();
+    let sma_20 = sma_20_series.last().copied().flatten();
+
+    let feats = compute_features_single(bars);
+    let last_feat = feats.last();
+    let last_close = bars.last().map(|b| b.close).unwrap_or(0.0);
+
+    let rsi_14 = last_feat.map(|f| f[22]).filter(|v| v.is_finite());
+    let atr_14 = last_feat
+        .map(|f| f[24] * last_close)
+        .filter(|v| v.is_finite());
+    let vol_20d_ann = last_feat
+        .map(|f| f[21] * 252.0_f64.sqrt() * 100.0)
+        .filter(|v| v.is_finite());
+
+    let (macd, macd_signal, macd_hist) = if closes.len() >= 26 {
+        let ema12 = ewm_span(&closes, 12);
+        let ema26 = ewm_span(&closes, 26);
+        let macd_line: Vec<f64> = ema12.iter().zip(ema26.iter()).map(|(a, b)| a - b).collect();
+        let sig_line = ewm_span(&macd_line, 9);
+        let m = macd_line.last().copied().filter(|v| v.is_finite());
+        let s = sig_line.last().copied().filter(|v| v.is_finite());
+        let h = match (m, s) {
+            (Some(mv), Some(sv)) if (mv - sv).is_finite() => Some(mv - sv),
+            _ => None,
+        };
+        (m, s, h)
+    } else {
+        (None, None, None)
+    };
+
+    let (bb_upper, bb_lower) = if let (Some(mean), true) = (sma_20, closes.len() >= 20) {
+        let seg = &closes[(closes.len() - 20)..];
+        let var = seg.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / 19.0;
+        let std = var.sqrt();
+        let up = mean + 2.0 * std;
+        let lo = mean - 2.0 * std;
+        (
+            if up.is_finite() { Some(up) } else { None },
+            if lo.is_finite() { Some(lo) } else { None },
+        )
+    } else {
+        (None, None)
+    };
+
+    let snap = TechnicalSnapshot {
+        rsi_14,
+        macd,
+        macd_signal,
+        macd_hist,
+        sma_5,
+        sma_20,
+        atr_14,
+        bb_upper,
+        bb_lower,
+        vol_20d_ann,
+    };
+    (snap, sma_5_series, sma_20_series)
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn report_to_arena_entry(
+    strategy_id: &str,
+    label: &str,
+    track: &str,
+    available: bool,
+    rep: &BacktestReport,
+    notes: &str,
+) -> ArenaEntry {
+    ArenaEntry {
+        strategy_id: strategy_id.to_string(),
+        label: label.to_string(),
+        track: track.to_string(),
+        available,
+        total_return_pct: rep.metrics.total_return_pct,
+        cagr_pct: rep.metrics.cagr_pct,
+        sharpe: rep.metrics.sharpe_ratio,
+        sortino: rep.metrics.sortino_ratio,
+        max_drawdown_pct: rep.metrics.max_drawdown_pct,
+        win_rate: rep.metrics.win_rate_pct,
+        profit_factor: rep.metrics.profit_factor.unwrap_or(0.0),
+        n_trades: rep.metrics.n_trades,
+        folds: rep.folds.clone(),
+        notes: notes.to_string(),
+    }
+}
+
+fn unavailable_arena_entry(
+    strategy_id: &str,
+    label: &str,
+    track: &str,
+    notes: &str,
+) -> ArenaEntry {
+    ArenaEntry {
+        strategy_id: strategy_id.to_string(),
+        label: label.to_string(),
+        track: track.to_string(),
+        available: false,
+        total_return_pct: 0.0,
+        cagr_pct: 0.0,
+        sharpe: 0.0,
+        sortino: 0.0,
+        max_drawdown_pct: 0.0,
+        win_rate: 0.0,
+        profit_factor: 0.0,
+        n_trades: 0,
+        folds: Vec::new(),
+        notes: notes.to_string(),
     }
 }

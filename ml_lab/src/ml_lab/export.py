@@ -159,7 +159,7 @@ def _export_onnx(model: Any, model_type: str, out_path: pathlib.Path) -> None:
         onnx_model = convert_lightgbm(
             model,
             initial_types=initial_type,
-            target_opset=target_opset,
+            target_opset=OPSET_VERSION,
             zipmap=False,
         )
     else:

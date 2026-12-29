@@ -1,11 +1,34 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
+use std::path::Path;
 
+use arrow::array::{
+    Array, Date32Array, Date64Array, Float32Array, Float64Array, Int32Array, Int64Array,
+    LargeStringArray, StringArray, StringViewArray, TimestampMillisecondArray,
+    TimestampNanosecondArray,
+};
+use chrono::{DateTime, Duration, NaiveDate};
 use folium_domain::{OhlcvBar, Side, SEN_PER_IDR};
 use folium_execution::TransactionCostModel;
 use folium_features::math::{max_drawdown, sharpe_ratio, sortino_ratio};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum BacktestError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("parquet error: {0}")]
+    Parquet(#[from] parquet::errors::ParquetError),
+    #[error("arrow error: {0}")]
+    Arrow(#[from] arrow::error::ArrowError),
+    #[error("schema error: {0}")]
+    Schema(String),
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BacktestConfig {
     pub initial_capital_idr: f64,
     pub momentum_window: usize,
@@ -57,15 +80,67 @@ pub struct BacktestMetrics {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FoldMetrics {
+    pub fold_id: i64,
+    pub start_date: String,
+    pub end_date: String,
+    pub n_bars: usize,
+    pub total_return_pct: f64,
+    pub max_drawdown_pct: f64,
+    pub sharpe: f64,
+    pub n_trades: usize,
+    pub win_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaEntry {
+    pub strategy_id: String,
+    pub label: String,
+    pub track: String,
+    pub available: bool,
+    pub total_return_pct: f64,
+    pub cagr_pct: f64,
+    pub sharpe: f64,
+    pub sortino: f64,
+    pub max_drawdown_pct: f64,
+    pub win_rate: f64,
+    pub profit_factor: f64,
+    pub n_trades: usize,
+    pub folds: Vec<FoldMetrics>,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BacktestReport {
     pub strategy: String,
     pub metrics: BacktestMetrics,
     pub equity_curve: Vec<EquityPoint>,
     pub trades: Vec<BacktestTrade>,
+    #[serde(default)]
+    pub folds: Vec<FoldMetrics>,
+    #[serde(default)]
+    pub benchmark_curve: Vec<EquityPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OosPredRow {
+    pub date: String,
+    pub ticker: String,
+    pub fold_id: i64,
+    pub p_loss: f64,
+    pub p_neutral: f64,
+    pub p_profit: f64,
+    pub alpha_z: Option<f64>,
 }
 
 fn finite_or_zero(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
+}
+
+fn round_idx_px_sen(px: f64) -> i64 {
+    let px_whole_idr = px.round().max(1.0) as i64;
+    let tick = folium_domain::idx_tick_size_idr(px_whole_idr);
+    (((px_whole_idr + tick / 2) / tick) * tick).max(1) * SEN_PER_IDR
 }
 
 /// Momentum strategy returning {-1, 0, 1} signal per bar (strictly causal).
@@ -90,6 +165,264 @@ pub fn momentum_signals(bars: &[OhlcvBar], window: usize) -> Vec<i32> {
     sig
 }
 
+fn build_equity_curve(dates: &[String], vals: &[f64], initial_capital: f64) -> Vec<EquityPoint> {
+    let mut peak = initial_capital;
+    let mut curve = Vec::with_capacity(vals.len());
+    for (d, &eq) in dates.iter().zip(vals.iter()) {
+        if eq > peak {
+            peak = eq;
+        }
+        let dd = if peak > 0.0 { (eq - peak) / peak } else { 0.0 };
+        curve.push(EquityPoint {
+            date: d.clone(),
+            equity_idr: finite_or_zero(eq),
+            drawdown_pct: finite_or_zero(dd * 100.0),
+        });
+    }
+    curve
+}
+
+fn build_benchmark_curve(
+    dates: &[String],
+    by_ticker_date: &HashMap<String, HashMap<String, f64>>,
+    initial_capital: f64,
+) -> Vec<EquityPoint> {
+    let mut prev_px: HashMap<&String, f64> = HashMap::new();
+    let mut bench_vals = Vec::with_capacity(dates.len());
+    let mut eq = initial_capital;
+
+    for (idx, d) in dates.iter().enumerate() {
+        if idx > 0 {
+            let mut sum_ret = 0.0_f64;
+            let mut cnt = 0usize;
+            for (tk, pmap) in by_ticker_date {
+                if let Some(&px) = pmap.get(d) {
+                    if px > 0.0 {
+                        if let Some(&prev) = prev_px.get(tk) {
+                            if prev > 0.0 {
+                                sum_ret += (px / prev) - 1.0;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if cnt > 0 {
+                eq *= 1.0 + (sum_ret / (cnt as f64));
+            }
+        }
+        for (tk, pmap) in by_ticker_date {
+            if let Some(&px) = pmap.get(d) {
+                if px > 0.0 {
+                    prev_px.insert(tk, px);
+                }
+            }
+        }
+        bench_vals.push(eq);
+    }
+
+    build_equity_curve(dates, &bench_vals, initial_capital)
+}
+
+fn compute_fold_slice(
+    fold_id: i64,
+    dates: &[String],
+    vals: &[f64],
+    base_equity: f64,
+    trades: &[BacktestTrade],
+) -> FoldMetrics {
+    let start_date = dates.first().cloned().unwrap_or_default();
+    let end_date = dates.last().cloned().unwrap_or_default();
+    let final_eq = *vals.last().unwrap_or(&base_equity);
+    let total_ret_pct = if base_equity > 0.0 {
+        ((final_eq / base_equity) - 1.0) * 100.0
+    } else {
+        0.0
+    };
+    let daily_rets: Vec<f64> = vals
+        .windows(2)
+        .filter_map(|w| if w[0] > 0.0 { Some((w[1] / w[0]) - 1.0) } else { None })
+        .collect();
+    let mdd = max_drawdown(vals) * 100.0;
+    let sh = sharpe_ratio(&daily_rets, 0.0, 252.0);
+
+    let fold_trades: Vec<&BacktestTrade> = trades
+        .iter()
+        .filter(|t| t.date >= start_date && t.date <= end_date)
+        .collect();
+    let mut closed = 0usize;
+    let mut wins = 0usize;
+    for t in &fold_trades {
+        if let Some(pnl) = t.pnl_idr {
+            closed += 1;
+            if pnl > 0.0 {
+                wins += 1;
+            }
+        }
+    }
+    let win_rate = if closed > 0 {
+        (wins as f64 / closed as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    FoldMetrics {
+        fold_id,
+        start_date,
+        end_date,
+        n_bars: dates.len(),
+        total_return_pct: finite_or_zero(total_ret_pct),
+        max_drawdown_pct: finite_or_zero(mdd),
+        sharpe: finite_or_zero(sh),
+        n_trades: fold_trades.len(),
+        win_rate: finite_or_zero(win_rate),
+    }
+}
+
+fn compute_chronological_folds(
+    dates: &[String],
+    vals: &[f64],
+    initial_capital: f64,
+    trades: &[BacktestTrade],
+    n_chunks: usize,
+) -> Vec<FoldMetrics> {
+    let n = dates.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let k = n_chunks.clamp(1, n);
+    let mut folds = Vec::with_capacity(k);
+    for i in 0..k {
+        let s = (i * n) / k;
+        let e = ((i + 1) * n) / k;
+        if s >= e {
+            continue;
+        }
+        let base = if s == 0 { initial_capital } else { vals[s - 1] };
+        folds.push(compute_fold_slice(
+            i as i64,
+            &dates[s..e],
+            &vals[s..e],
+            base,
+            trades,
+        ));
+    }
+    folds
+}
+
+fn compute_named_folds(
+    dates: &[String],
+    vals: &[f64],
+    fold_ids_by_date: &HashMap<String, i64>,
+    initial_capital: f64,
+    trades: &[BacktestTrade],
+) -> Vec<FoldMetrics> {
+    let mut distinct = BTreeSet::new();
+    for d in dates {
+        if let Some(&fid) = fold_ids_by_date.get(d) {
+            distinct.insert(fid);
+        }
+    }
+    if distinct.len() <= 1 {
+        return compute_chronological_folds(dates, vals, initial_capital, trades, 4);
+    }
+
+    let mut grouped: BTreeMap<i64, (Vec<String>, Vec<f64>, f64)> = BTreeMap::new();
+    for (idx, (d, &eq)) in dates.iter().zip(vals.iter()).enumerate() {
+        let fid = *fold_ids_by_date.get(d).unwrap_or(&0);
+        let base = if idx == 0 { initial_capital } else { vals[idx - 1] };
+        let entry = grouped
+            .entry(fid)
+            .or_insert_with(|| (Vec::new(), Vec::new(), base));
+        entry.0.push(d.clone());
+        entry.1.push(eq);
+    }
+
+    let mut out: Vec<FoldMetrics> = grouped
+        .into_iter()
+        .map(|(fid, (ds, vs, base))| compute_fold_slice(fid, &ds, &vs, base, trades))
+        .collect();
+    out.sort_by(|a, b| a.start_date.cmp(&b.start_date));
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_report(
+    strategy: String,
+    dates: Vec<String>,
+    equity_vals: Vec<f64>,
+    trades: Vec<BacktestTrade>,
+    by_ticker_date: &HashMap<String, HashMap<String, f64>>,
+    initial_capital_idr: f64,
+    gross_profit: f64,
+    gross_loss: f64,
+    wins: usize,
+    closed: usize,
+    fold_ids_by_date: Option<&HashMap<String, i64>>,
+) -> BacktestReport {
+    let equity_curve = build_equity_curve(&dates, &equity_vals, initial_capital_idr);
+    let benchmark_curve = build_benchmark_curve(&dates, by_ticker_date, initial_capital_idr);
+    let folds = match fold_ids_by_date {
+        Some(fmap) => compute_named_folds(&dates, &equity_vals, fmap, initial_capital_idr, &trades),
+        None => compute_chronological_folds(&dates, &equity_vals, initial_capital_idr, &trades, 4),
+    };
+
+    let daily_rets: Vec<f64> = equity_vals
+        .windows(2)
+        .filter_map(|w| if w[0] > 0.0 { Some((w[1] / w[0]) - 1.0) } else { None })
+        .collect();
+
+    let final_eq = *equity_vals.last().unwrap_or(&initial_capital_idr);
+    let total_ret = if initial_capital_idr > 0.0 {
+        (final_eq / initial_capital_idr) - 1.0
+    } else {
+        0.0
+    };
+    let years = (equity_vals.len() as f64 / 252.0).max(1.0 / 252.0);
+    let cagr = if initial_capital_idr > 0.0 && final_eq > 0.0 {
+        (final_eq / initial_capital_idr).powf(1.0 / years) - 1.0
+    } else {
+        0.0
+    };
+    let sh = sharpe_ratio(&daily_rets, 0.0, 252.0);
+    let so = sortino_ratio(&daily_rets, 0.0, 252.0);
+    let mdd = max_drawdown(&equity_vals);
+    let pf = if gross_loss > 1e-6 {
+        Some(gross_profit / gross_loss)
+    } else {
+        None
+    };
+    let win_rate = if closed > 0 {
+        (wins as f64 / closed as f64) * 100.0
+    } else {
+        0.0
+    };
+    let j_val = if mdd.abs() > 1e-6 {
+        (sh * cagr) / mdd.abs()
+    } else {
+        0.0
+    };
+
+    BacktestReport {
+        strategy,
+        metrics: BacktestMetrics {
+            total_return_pct: finite_or_zero(total_ret * 100.0),
+            cagr_pct: finite_or_zero(cagr * 100.0),
+            sharpe_ratio: finite_or_zero(sh),
+            sortino_ratio: finite_or_zero(so),
+            max_drawdown_pct: finite_or_zero(mdd * 100.0),
+            profit_factor: pf.map(finite_or_zero),
+            win_rate_pct: finite_or_zero(win_rate),
+            j_value: finite_or_zero(j_val),
+            n_trades: trades.len(),
+        },
+        equity_curve,
+        trades,
+        folds,
+        benchmark_curve,
+    }
+}
+
 pub fn run_momentum_backtest(
     panels: &[(String, Vec<OhlcvBar>)],
     cfg: &BacktestConfig,
@@ -101,7 +434,7 @@ pub fn run_momentum_backtest(
         ..TransactionCostModel::default()
     };
 
-    let mut date_set: std::collections::BTreeSet<String> = Default::default();
+    let mut date_set: BTreeSet<String> = Default::default();
     let mut by_ticker_date: HashMap<String, HashMap<String, f64>> = HashMap::new();
     let mut sig_by_ticker_date: HashMap<String, HashMap<String, i32>> = HashMap::new();
 
@@ -144,9 +477,7 @@ pub fn run_momentum_backtest(
                 continue;
             }
             let held = *shares_held.get(tk).unwrap_or(&0);
-            let px_whole_idr = px.round().max(1.0) as i64;
-            let tick = folium_domain::idx_tick_size_idr(px_whole_idr);
-            let rounded_px_sen = (((px_whole_idr + tick / 2) / tick) * tick).max(1) * SEN_PER_IDR;
+            let rounded_px_sen = round_idx_px_sen(px);
 
             if sig == 1 && held == 0 {
                 let budget = cash_idr * cfg.position_pct;
@@ -207,92 +538,701 @@ pub fn run_momentum_backtest(
         dates_vec.push(date);
     }
 
-    let mut peak = cfg.initial_capital_idr;
-    let mut equity_curve = Vec::with_capacity(equity_vals.len());
-    for (d, &eq) in dates_vec.iter().zip(equity_vals.iter()) {
-        if eq > peak {
-            peak = eq;
-        }
-        let dd = if peak > 0.0 { (eq - peak) / peak } else { 0.0 };
-        equity_curve.push(EquityPoint {
-            date: d.clone(),
-            equity_idr: finite_or_zero(eq),
-            drawdown_pct: finite_or_zero(dd * 100.0),
-        });
-    }
-
-    let daily_rets: Vec<f64> = equity_vals
-        .windows(2)
-        .filter_map(|w| {
-            if w[0] > 0.0 {
-                Some((w[1] / w[0]) - 1.0)
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    let final_eq = *equity_vals.last().unwrap_or(&cfg.initial_capital_idr);
-    let total_ret = if cfg.initial_capital_idr > 0.0 {
-        (final_eq / cfg.initial_capital_idr) - 1.0
-    } else {
-        0.0
-    };
-    let years = (equity_vals.len() as f64 / 252.0).max(1.0 / 252.0);
-    let cagr = if cfg.initial_capital_idr > 0.0 && final_eq > 0.0 {
-        (final_eq / cfg.initial_capital_idr).powf(1.0 / years) - 1.0
-    } else {
-        0.0
-    };
-    let sh = sharpe_ratio(&daily_rets, 0.0, 252.0);
-    let so = sortino_ratio(&daily_rets, 0.0, 252.0);
-    let mdd = max_drawdown(&equity_vals);
-    let pf = if gross_loss > 1e-6 {
-        Some(gross_profit / gross_loss)
-    } else {
-        None
-    };
-    let win_rate = if closed > 0 {
-        (wins as f64 / closed as f64) * 100.0
-    } else {
-        0.0
-    };
-    let j_val = if mdd.abs() > 1e-6 {
-        (sh * cagr) / mdd.abs()
-    } else {
-        0.0
-    };
-
-    BacktestReport {
-        strategy: "momentum".to_string(),
-        metrics: BacktestMetrics {
-            total_return_pct: finite_or_zero(total_ret * 100.0),
-            cagr_pct: finite_or_zero(cagr * 100.0),
-            sharpe_ratio: finite_or_zero(sh),
-            sortino_ratio: finite_or_zero(so),
-            max_drawdown_pct: finite_or_zero(mdd * 100.0),
-            profit_factor: pf.map(finite_or_zero),
-            win_rate_pct: finite_or_zero(win_rate),
-            j_value: finite_or_zero(j_val),
-            n_trades: trades.len(),
-        },
-        equity_curve,
+    finalize_report(
+        "momentum".to_string(),
+        dates_vec,
+        equity_vals,
         trades,
+        &by_ticker_date,
+        cfg.initial_capital_idr,
+        gross_profit,
+        gross_loss,
+        wins,
+        closed,
+        None,
+    )
+}
+
+pub fn replay_oos_predictions(
+    bars_by_ticker: &HashMap<String, Vec<OhlcvBar>>,
+    oos_rows: &[OosPredRow],
+    cfg: &BacktestConfig,
+    threshold: f64,
+) -> BacktestReport {
+    let cost_model = TransactionCostModel {
+        commission_buy_pct: cfg.commission_pct,
+        commission_sell_pct: cfg.commission_pct,
+        slippage_pct: cfg.slippage_pct,
+        ..TransactionCostModel::default()
+    };
+
+    if oos_rows.is_empty() {
+        return finalize_report(
+            "oos_replay".to_string(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &HashMap::new(),
+            cfg.initial_capital_idr,
+            0.0,
+            0.0,
+            0,
+            0,
+            None,
+        );
     }
+
+    let mut preds_by_date: BTreeMap<String, Vec<&OosPredRow>> = BTreeMap::new();
+    let mut fold_ids_by_date: HashMap<String, i64> = HashMap::new();
+    for r in oos_rows {
+        preds_by_date.entry(r.date.clone()).or_default().push(r);
+        fold_ids_by_date.entry(r.date.clone()).or_insert(r.fold_id);
+    }
+
+    let min_date = preds_by_date.keys().next().cloned().unwrap_or_default();
+    let max_date = preds_by_date.keys().next_back().cloned().unwrap_or_default();
+
+    let mut date_set: BTreeSet<String> = preds_by_date.keys().cloned().collect();
+    let mut by_ticker_date: HashMap<String, HashMap<String, f64>> = HashMap::new();
+    for (tk, bars) in bars_by_ticker {
+        let pmap = by_ticker_date.entry(tk.clone()).or_default();
+        for b in bars {
+            pmap.insert(b.date.clone(), b.close);
+            if b.date >= min_date && b.date <= max_date {
+                date_set.insert(b.date.clone());
+            }
+        }
+    }
+
+    let mut cash_idr = cfg.initial_capital_idr;
+    let mut shares_held: HashMap<String, i64> = HashMap::new();
+    let mut avg_cost: HashMap<String, f64> = HashMap::new();
+    let mut last_price: HashMap<String, f64> = HashMap::new();
+    let mut trades = Vec::new();
+    let mut equity_vals = Vec::new();
+    let mut dates_vec = Vec::new();
+    let mut gross_profit = 0.0_f64;
+    let mut gross_loss = 0.0_f64;
+    let mut wins = 0usize;
+    let mut closed = 0usize;
+
+    for date in date_set {
+        for (tk, pmap) in &by_ticker_date {
+            if let Some(&px) = pmap.get(&date) {
+                if px > 0.0 {
+                    last_price.insert(tk.clone(), px);
+                }
+            }
+        }
+
+        if let Some(day_preds) = preds_by_date.get(&date) {
+            let mut pred_map: HashMap<&str, &OosPredRow> = HashMap::with_capacity(day_preds.len());
+            for p in day_preds {
+                pred_map.insert(p.ticker.as_str(), *p);
+            }
+
+            // Exit held positions on bearish / weak prediction
+            let held_tickers: Vec<String> = shares_held.keys().cloned().collect();
+            for tk in held_tickers {
+                if let Some(p) = pred_map.get(tk.as_str()) {
+                    let bearish = p.p_loss > p.p_profit
+                        || (p.p_profit < threshold * 0.85
+                            && p.alpha_z.map(|z| z <= 0.0).unwrap_or(true));
+                    if bearish {
+                        let held = *shares_held.get(&tk).unwrap_or(&0);
+                        let Some(&px) = last_price.get(&tk) else {
+                            continue;
+                        };
+                        if held >= 100 && px > 0.0 {
+                            let rounded_px_sen = round_idx_px_sen(px);
+                            if let Ok(cb) = cost_model.compute(Side::Sell, held, rounded_px_sen) {
+                                let proceeds = (cb.cash_impact_sen as f64) / (SEN_PER_IDR as f64);
+                                let exec_idr =
+                                    (cb.execution_price_sen as f64) / (SEN_PER_IDR as f64);
+                                let entry = *avg_cost.get(&tk).unwrap_or(&exec_idr);
+                                let pnl = proceeds - entry * (held as f64);
+                                cash_idr += proceeds;
+                                shares_held.remove(&tk);
+                                avg_cost.remove(&tk);
+                                closed += 1;
+                                if pnl > 0.0 {
+                                    gross_profit += pnl;
+                                    wins += 1;
+                                } else {
+                                    gross_loss += pnl.abs();
+                                }
+                                trades.push(BacktestTrade {
+                                    date: date.clone(),
+                                    ticker: tk,
+                                    side: "SELL".to_string(),
+                                    shares: held,
+                                    price_idr: exec_idr,
+                                    pnl_idr: Some(pnl),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Rank top-alpha / probability-threshold buy candidates
+            let mut candidates: Vec<(&OosPredRow, f64)> = day_preds
+                .iter()
+                .filter(|p| {
+                    !shares_held.contains_key(&p.ticker)
+                        && p.p_profit >= threshold
+                        && p.p_profit > p.p_loss
+                        && p.alpha_z.map(|z| z > 0.0).unwrap_or(true)
+                })
+                .map(|p| {
+                    let score = p.alpha_z.unwrap_or(p.p_profit - p.p_loss);
+                    (*p, score)
+                })
+                .collect();
+            candidates.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| a.0.ticker.cmp(&b.0.ticker))
+            });
+
+            let current_mv: f64 = shares_held
+                .iter()
+                .map(|(tk, &qty)| (*last_price.get(tk).unwrap_or(&0.0)) * (qty as f64))
+                .sum();
+            let current_equity = cash_idr + current_mv;
+
+            for (cand, _) in candidates {
+                if cash_idr < 10_000.0 {
+                    break;
+                }
+                let Some(&px) = last_price.get(&cand.ticker) else {
+                    continue;
+                };
+                if px <= 0.0 {
+                    continue;
+                }
+                let budget = (current_equity * cfg.position_pct).min(cash_idr);
+                let lots = (budget / (px * 100.0)).floor() as i64;
+                if lots <= 0 {
+                    continue;
+                }
+                let qty = lots * 100;
+                let rounded_px_sen = round_idx_px_sen(px);
+                if let Ok(cb) = cost_model.compute(Side::Buy, qty, rounded_px_sen) {
+                    let req = (-cb.cash_impact_sen as f64) / (SEN_PER_IDR as f64);
+                    if req <= cash_idr {
+                        cash_idr -= req;
+                        let exec_idr = (cb.execution_price_sen as f64) / (SEN_PER_IDR as f64);
+                        shares_held.insert(cand.ticker.clone(), qty);
+                        avg_cost.insert(cand.ticker.clone(), exec_idr);
+                        trades.push(BacktestTrade {
+                            date: date.clone(),
+                            ticker: cand.ticker.clone(),
+                            side: "BUY".to_string(),
+                            shares: qty,
+                            price_idr: exec_idr,
+                            pnl_idr: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mv: f64 = shares_held
+            .iter()
+            .map(|(tk, &qty)| (*last_price.get(tk).unwrap_or(&0.0)) * (qty as f64))
+            .sum();
+        equity_vals.push(cash_idr + mv);
+        dates_vec.push(date);
+    }
+
+    finalize_report(
+        "oos_replay".to_string(),
+        dates_vec,
+        equity_vals,
+        trades,
+        &by_ticker_date,
+        cfg.initial_capital_idr,
+        gross_profit,
+        gross_loss,
+        wins,
+        closed,
+        Some(&fold_ids_by_date),
+    )
+}
+
+fn col_str_opt(col: &dyn Array, i: usize) -> Result<Option<String>, BacktestError> {
+    if col.is_null(i) {
+        return Ok(None);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<StringArray>() {
+        Ok(Some(a.value(i).to_string()))
+    } else if let Some(a) = col.as_any().downcast_ref::<LargeStringArray>() {
+        Ok(Some(a.value(i).to_string()))
+    } else if let Some(a) = col.as_any().downcast_ref::<StringViewArray>() {
+        Ok(Some(a.value(i).to_string()))
+    } else {
+        Err(BacktestError::Schema(format!(
+            "expected string array, got {:?}",
+            col.data_type()
+        )))
+    }
+}
+
+fn col_date_str(col: &dyn Array, i: usize) -> Result<String, BacktestError> {
+    if let Some(s) = col
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .map(|a| a.value(i).to_string())
+        .or_else(|| {
+            col.as_any()
+                .downcast_ref::<LargeStringArray>()
+                .map(|a| a.value(i).to_string())
+        })
+        .or_else(|| {
+            col.as_any()
+                .downcast_ref::<StringViewArray>()
+                .map(|a| a.value(i).to_string())
+        })
+    {
+        return Ok(s);
+    }
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid epoch");
+    if let Some(a) = col.as_any().downcast_ref::<Date32Array>() {
+        let d = epoch + Duration::days(a.value(i) as i64);
+        return Ok(d.format("%Y-%m-%d").to_string());
+    }
+    if let Some(a) = col.as_any().downcast_ref::<Date64Array>() {
+        let d = epoch + Duration::milliseconds(a.value(i));
+        return Ok(d.format("%Y-%m-%d").to_string());
+    }
+    if let Some(a) = col.as_any().downcast_ref::<TimestampMillisecondArray>() {
+        let dt = DateTime::from_timestamp_millis(a.value(i))
+            .unwrap_or_else(|| DateTime::from_timestamp(0, 0).expect("epoch"));
+        return Ok(dt.format("%Y-%m-%d").to_string());
+    }
+    if let Some(a) = col.as_any().downcast_ref::<TimestampNanosecondArray>() {
+        let dt = DateTime::from_timestamp_nanos(a.value(i));
+        return Ok(dt.format("%Y-%m-%d").to_string());
+    }
+    if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
+        let v = a.value(i);
+        if v >= 19_000_000 {
+            let y = v / 10_000;
+            let m = (v / 100) % 100;
+            let d = v % 100;
+            return Ok(format!("{y:04}-{m:02}-{d:02}"));
+        }
+        let d = epoch + Duration::days(v);
+        return Ok(d.format("%Y-%m-%d").to_string());
+    }
+    if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
+        let v = a.value(i) as i64;
+        if v >= 19_000_000 {
+            let y = v / 10_000;
+            let m = (v / 100) % 100;
+            let d = v % 100;
+            return Ok(format!("{y:04}-{m:02}-{d:02}"));
+        }
+        let d = epoch + Duration::days(v);
+        return Ok(d.format("%Y-%m-%d").to_string());
+    }
+    Err(BacktestError::Schema(format!(
+        "unsupported date column dtype: {:?}",
+        col.data_type()
+    )))
+}
+
+fn col_f64_opt(col: &dyn Array, i: usize) -> Result<Option<f64>, BacktestError> {
+    if col.is_null(i) {
+        return Ok(None);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
+        let v = a.value(i);
+        Ok(if v.is_finite() { Some(v) } else { None })
+    } else if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
+        let v = a.value(i) as f64;
+        Ok(if v.is_finite() { Some(v) } else { None })
+    } else {
+        Err(BacktestError::Schema(format!(
+            "expected float array, got {:?}",
+            col.data_type()
+        )))
+    }
+}
+
+fn col_i64_opt(col: &dyn Array, i: usize) -> Result<Option<i64>, BacktestError> {
+    if col.is_null(i) {
+        return Ok(None);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
+        Ok(Some(a.value(i)))
+    } else if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
+        Ok(Some(a.value(i) as i64))
+    } else {
+        Err(BacktestError::Schema(format!(
+            "expected int array, got {:?}",
+            col.data_type()
+        )))
+    }
+}
+
+pub fn load_oos_parquet(path: &Path) -> Result<Vec<OosPredRow>, BacktestError> {
+    let file = File::open(path)?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
+    let mut rows = Vec::new();
+
+    for batch_res in reader {
+        let batch = batch_res?;
+        let date_col = batch
+            .column_by_name("date")
+            .ok_or_else(|| BacktestError::Schema("missing column 'date'".into()))?;
+        let ticker_col = batch
+            .column_by_name("ticker")
+            .ok_or_else(|| BacktestError::Schema("missing column 'ticker'".into()))?;
+        let p_loss_col = batch
+            .column_by_name("p_loss")
+            .ok_or_else(|| BacktestError::Schema("missing column 'p_loss'".into()))?;
+        let p_neutral_col = batch
+            .column_by_name("p_neutral")
+            .ok_or_else(|| BacktestError::Schema("missing column 'p_neutral'".into()))?;
+        let p_profit_col = batch
+            .column_by_name("p_profit")
+            .ok_or_else(|| BacktestError::Schema("missing column 'p_profit'".into()))?;
+        let fold_col = batch.column_by_name("fold_id");
+        let alpha_col = batch.column_by_name("alpha_z");
+
+        for i in 0..batch.num_rows() {
+            let date = col_date_str(date_col.as_ref(), i)?;
+            let ticker = col_str_opt(ticker_col.as_ref(), i)?
+                .ok_or_else(|| BacktestError::Schema("null ticker in oos parquet".into()))?;
+            let fold_id = match fold_col {
+                Some(c) => col_i64_opt(c.as_ref(), i)?.unwrap_or(0),
+                None => 0,
+            };
+            let p_loss = col_f64_opt(p_loss_col.as_ref(), i)?.unwrap_or(0.0);
+            let p_neutral = col_f64_opt(p_neutral_col.as_ref(), i)?.unwrap_or(0.0);
+            let p_profit = col_f64_opt(p_profit_col.as_ref(), i)?.unwrap_or(0.0);
+            let alpha_z = match alpha_col {
+                Some(c) => col_f64_opt(c.as_ref(), i)?,
+                None => None,
+            };
+            rows.push(OosPredRow {
+                date,
+                ticker,
+                fold_id,
+                p_loss,
+                p_neutral,
+                p_profit,
+                alpha_z,
+            });
+        }
+    }
+
+    rows.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.ticker.cmp(&b.ticker)));
+    Ok(rows)
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_svg_polyline(
+    pts: &[EquityPoint],
+    min_eq: f64,
+    max_eq: f64,
+    w: f64,
+    h: f64,
+    pad: f64,
+) -> String {
+    if pts.is_empty() {
+        return String::new();
+    }
+    let span_x = (w - 2.0 * pad).max(1.0);
+    let span_y = (h - 2.0 * pad).max(1.0);
+    let range_y = (max_eq - min_eq).max(1.0);
+    let n = pts.len().max(1);
+    let mut coords = Vec::with_capacity(pts.len());
+    for (i, p) in pts.iter().enumerate() {
+        let x = if n == 1 {
+            pad + span_x / 2.0
+        } else {
+            pad + (i as f64 / (n - 1) as f64) * span_x
+        };
+        let norm_y = ((p.equity_idr - min_eq) / range_y).clamp(0.0, 1.0);
+        let y = pad + (1.0 - norm_y) * span_y;
+        coords.push(format!("{x:.1},{y:.1}"));
+    }
+    coords.join(" ")
+}
+
+pub fn render_html_report(report: &BacktestReport, arena: &[ArenaEntry]) -> String {
+    let strategy_esc = escape_html(&report.strategy);
+    let m = &report.metrics;
+
+    let mut min_eq = f64::INFINITY;
+    let mut max_eq = f64::NEG_INFINITY;
+    for p in report.equity_curve.iter().chain(report.benchmark_curve.iter()) {
+        if p.equity_idr.is_finite() {
+            min_eq = min_eq.min(p.equity_idr);
+            max_eq = max_eq.max(p.equity_idr);
+        }
+    }
+    if !min_eq.is_finite() || !max_eq.is_finite() {
+        min_eq = 0.0;
+        max_eq = 100_000_000.0;
+    }
+
+    let svg_w = 960.0_f64;
+    let svg_h = 280.0_f64;
+    let pad = 28.0_f64;
+    let eq_line = render_svg_polyline(&report.equity_curve, min_eq, max_eq, svg_w, svg_h, pad);
+    let bm_line = render_svg_polyline(&report.benchmark_curve, min_eq, max_eq, svg_w, svg_h, pad);
+
+    let start_lbl = report
+        .equity_curve
+        .first()
+        .map(|p| escape_html(&p.date))
+        .unwrap_or_default();
+    let end_lbl = report
+        .equity_curve
+        .last()
+        .map(|p| escape_html(&p.date))
+        .unwrap_or_default();
+
+    let pf_str = m
+        .profit_factor
+        .map(|v| format!("{v:.2}"))
+        .unwrap_or_else(|| "N/A".to_string());
+
+    let mut arena_rows = String::new();
+    for a in arena {
+        let status_cls = if a.available { "pos" } else { "muted" };
+        let status_txt = if a.available { "READY" } else { "UNAVAILABLE" };
+        let ret_cls = if a.total_return_pct >= 0.0 { "pos" } else { "neg" };
+        arena_rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td class=\"{}\">{}</td><td class=\"{}\">{:.2}%</td><td>{:.2}%</td><td>{:.2}</td><td>{:.2}</td><td class=\"neg\">{:.2}%</td><td>{:.1}%</td><td>{}</td><td class=\"muted\">{}</td></tr>\n",
+            escape_html(&a.label),
+            escape_html(&a.track),
+            status_cls,
+            status_txt,
+            ret_cls,
+            a.total_return_pct,
+            a.cagr_pct,
+            a.sharpe,
+            a.sortino,
+            a.max_drawdown_pct,
+            a.win_rate,
+            a.n_trades,
+            escape_html(&a.notes),
+        ));
+    }
+
+    let mut fold_rows = String::new();
+    for f in &report.folds {
+        let ret_cls = if f.total_return_pct >= 0.0 { "pos" } else { "neg" };
+        fold_rows.push_str(&format!(
+            "<tr><td>Fold {}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"{}\">{:.2}%</td><td class=\"neg\">{:.2}%</td><td>{:.2}</td><td>{}</td><td>{:.1}%</td></tr>\n",
+            f.fold_id,
+            escape_html(&f.start_date),
+            escape_html(&f.end_date),
+            f.n_bars,
+            ret_cls,
+            f.total_return_pct,
+            f.max_drawdown_pct,
+            f.sharpe,
+            f.n_trades,
+            f.win_rate,
+        ));
+    }
+
+    let mut trade_rows = String::new();
+    for t in report.trades.iter().rev().take(150) {
+        let side_cls = if t.side == "BUY" { "pos" } else { "warn" };
+        let pnl_cell = match t.pnl_idr {
+            Some(v) => {
+                let c = if v >= 0.0 { "pos" } else { "neg" };
+                format!("<td class=\"{c}\">Rp {v:.0}</td>")
+            }
+            None => "<td class=\"muted\">-</td>".to_string(),
+        };
+        trade_rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td class=\"{}\">{}</td><td>{}</td><td>Rp {:.0}</td>{}</tr>\n",
+            escape_html(&t.date),
+            escape_html(&t.ticker),
+            side_cls,
+            escape_html(&t.side),
+            t.shares,
+            t.price_idr,
+            pnl_cell,
+        ));
+    }
+
+    let ret_cls = if m.total_return_pct >= 0.0 { "pos" } else { "neg" };
+
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Folium Backtest Report - {strategy_esc}</title>
+<style>
+  :root {{
+    --bg: #121212;
+    --panel: #181818;
+    --raised: #242424;
+    --border: #282828;
+    --border-strong: #535353;
+    --text: #FFFFFF;
+    --text-sec: #B3B3B3;
+    --muted: #727272;
+    --accent: #1DB954;
+    --accent-hover: #1ED760;
+    --neg: #E22134;
+    --warn: #E8B84B;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0; padding: 24px;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.45;
+  }}
+  h1, h2 {{ margin: 0 0 12px 0; font-weight: 600; }}
+  h1 {{ font-size: 1.5rem; }}
+  h2 {{ font-size: 1.1rem; color: var(--text-sec); margin-top: 24px; }}
+  .sub {{ color: var(--text-sec); font-size: 0.9rem; margin-bottom: 20px; }}
+  .grid {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 12px; margin-bottom: 20px;
+  }}
+  .card {{
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; padding: 14px;
+  }}
+  .kpi-label {{ color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; }}
+  .kpi-val {{ font-size: 1.35rem; font-weight: 700; margin-top: 4px; }}
+  .panel {{
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; padding: 16px; margin-bottom: 20px;
+  }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 0.88rem; }}
+  th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }}
+  th {{ color: var(--text-sec); font-weight: 600; background: var(--raised); }}
+  .pos {{ color: var(--accent); }}
+  .neg {{ color: var(--neg); }}
+  .warn {{ color: var(--warn); }}
+  .muted {{ color: var(--muted); }}
+  .legend {{ display: flex; gap: 16px; font-size: 0.85rem; color: var(--text-sec); margin-bottom: 8px; }}
+  .swatch {{ display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 6px; }}
+</style>
+</head>
+<body>
+  <h1>Folium Backtest &amp; Strategy Arena</h1>
+  <div class="sub">Strategy: <strong>{strategy_esc}</strong> &middot; Window: {start_lbl} to {end_lbl}</div>
+
+  <div class="grid">
+    <div class="card"><div class="kpi-label">Total Return</div><div class="kpi-val {ret_cls}">{:.2}%</div></div>
+    <div class="card"><div class="kpi-label">CAGR</div><div class="kpi-val">{:.2}%</div></div>
+    <div class="card"><div class="kpi-label">Sharpe Ratio</div><div class="kpi-val">{:.2}</div></div>
+    <div class="card"><div class="kpi-label">Sortino Ratio</div><div class="kpi-val">{:.2}</div></div>
+    <div class="card"><div class="kpi-label">Max Drawdown</div><div class="kpi-val neg">{:.2}%</div></div>
+    <div class="card"><div class="kpi-label">Win Rate</div><div class="kpi-val">{:.1}%</div></div>
+    <div class="card"><div class="kpi-label">Profit Factor</div><div class="kpi-val">{pf_str}</div></div>
+    <div class="card"><div class="kpi-label">Trades</div><div class="kpi-val">{}</div></div>
+  </div>
+
+  <div class="panel">
+    <h2>Equity vs Equal-Weight Benchmark</h2>
+    <div class="legend">
+      <span><span class="swatch" style="background:#1DB954;"></span>Strategy Equity</span>
+      <span><span class="swatch" style="background:#B3B3B3;"></span>Benchmark (Buy &amp; Hold)</span>
+    </div>
+    <svg viewBox="0 0 {svg_w} {svg_h}" width="100%" height="260" role="img" aria-label="Equity Curve">
+      <rect x="0" y="0" width="{svg_w}" height="{svg_h}" fill="#121212" rx="6" />
+      <line x1="{pad}" y1="{pad}" x2="{pad}" y2="{y_bot}" stroke="#282828" stroke-width="1" />
+      <line x1="{pad}" y1="{y_bot}" x2="{x_right}" y2="{y_bot}" stroke="#282828" stroke-width="1" />
+      <polyline fill="none" stroke="#B3B3B3" stroke-width="1.5" stroke-dasharray="5,4" points="{bm_line}" />
+      <polyline fill="none" stroke="#1DB954" stroke-width="2.2" points="{eq_line}" />
+      <text x="{pad}" y="{y_lbl}" fill="#727272" font-size="11">{start_lbl}</text>
+      <text x="{x_end_lbl}" y="{y_lbl}" fill="#727272" font-size="11" text-anchor="end">{end_lbl}</text>
+      <text x="{x_right}" y="18" fill="#B3B3B3" font-size="11" text-anchor="end">Range: Rp {min_eq:.0} - Rp {max_eq:.0}</text>
+    </svg>
+  </div>
+
+  <div class="panel">
+    <h2>Strategy Arena Comparison</h2>
+    <table>
+      <thead>
+        <tr><th>Strategy</th><th>Track</th><th>Status</th><th>Return</th><th>CAGR</th><th>Sharpe</th><th>Sortino</th><th>Max DD</th><th>Win Rate</th><th>Trades</th><th>Notes</th></tr>
+      </thead>
+      <tbody>{arena_rows}</tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>Walk-Forward Folds</h2>
+    <table>
+      <thead>
+        <tr><th>Fold</th><th>Start</th><th>End</th><th>Bars</th><th>Return</th><th>Max DD</th><th>Sharpe</th><th>Trades</th><th>Win Rate</th></tr>
+      </thead>
+      <tbody>{fold_rows}</tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>Recent Trades (up to 150)</h2>
+    <table>
+      <thead>
+        <tr><th>Date</th><th>Ticker</th><th>Side</th><th>Shares</th><th>Price</th><th>Realized P&amp;L</th></tr>
+      </thead>
+      <tbody>{trade_rows}</tbody>
+    </table>
+  </div>
+</body>
+</html>
+"##,
+        m.total_return_pct,
+        m.cagr_pct,
+        m.sharpe_ratio,
+        m.sortino_ratio,
+        m.max_drawdown_pct,
+        m.win_rate_pct,
+        m.n_trades,
+        y_bot = svg_h - pad,
+        x_right = svg_w - pad,
+        y_lbl = svg_h - 8.0,
+        x_end_lbl = svg_w - pad,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::arrow_writer::ArrowWriter;
+    use std::sync::Arc;
+    use tempfile::tempdir;
 
-    #[test]
-    fn momentum_backtest_conserves_finite_metrics() {
-        let bars: Vec<OhlcvBar> = (0..80)
+    fn sample_bars(ticker: &str, n: usize) -> Vec<OhlcvBar> {
+        (0..n)
             .map(|i| {
                 let px = 1000.0 + (i as f64) * 8.0 + ((i % 5) as f64) * 3.0;
                 OhlcvBar {
-                    date: format!("2026-01-{:02}", (i % 28) + 1),
-                    ticker: "TEST.JK".into(),
+                    date: format!("2026-{:02}-{:02}", 1 + (i / 28), (i % 28) + 1),
+                    ticker: ticker.into(),
                     open: px,
                     high: px * 1.01,
                     low: px * 0.99,
@@ -301,10 +1241,82 @@ mod tests {
                     log_return: None,
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn momentum_backtest_conserves_finite_metrics() {
+        let bars = sample_bars("TEST.JK", 80);
         let rep = run_momentum_backtest(&[("TEST.JK".into(), bars)], &BacktestConfig::default());
         assert!(rep.metrics.total_return_pct.is_finite());
         assert!(rep.metrics.sharpe_ratio.is_finite());
-        assert_eq!(rep.equity_curve.len(), 28); // unique dates
+        assert_eq!(rep.equity_curve.len(), 80);
+        assert_eq!(rep.benchmark_curve.len(), 80);
+        assert_eq!(rep.folds.len(), 4);
+    }
+
+    #[test]
+    fn oos_parquet_handles_string_view_and_float32() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("oos.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("date", DataType::Utf8View, false),
+            Field::new("ticker", DataType::Utf8View, false),
+            Field::new("fold_id", DataType::Int32, false),
+            Field::new("p_loss", DataType::Float32, false),
+            Field::new("p_neutral", DataType::Float32, false),
+            Field::new("p_profit", DataType::Float32, false),
+            Field::new("alpha_z", DataType::Float32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringViewArray::from(vec!["2026-01-02", "2026-01-03"])),
+                Arc::new(StringViewArray::from(vec!["BBCA.JK", "BBCA.JK"])),
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(Float32Array::from(vec![0.1, 0.5])),
+                Arc::new(Float32Array::from(vec![0.2, 0.2])),
+                Arc::new(Float32Array::from(vec![0.7, 0.3])),
+                Arc::new(Float32Array::from(vec![Some(1.4), Some(-0.6)])),
+            ],
+        )
+        .unwrap();
+        let f = File::create(&path).unwrap();
+        let mut w = ArrowWriter::try_new(f, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+
+        let rows = load_oos_parquet(&path).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].ticker, "BBCA.JK");
+        assert!((rows[0].p_profit - 0.7).abs() < 1e-5);
+        assert_eq!(rows[1].fold_id, 1);
+    }
+
+    #[test]
+    fn replay_oos_and_render_html_work() {
+        let mut bars_map = HashMap::new();
+        bars_map.insert("BBCA.JK".into(), sample_bars("BBCA.JK", 20));
+        let oos: Vec<OosPredRow> = (0..20)
+            .map(|i| OosPredRow {
+                date: format!("2026-01-{:02}", i + 1),
+                ticker: "BBCA.JK".into(),
+                fold_id: (i / 10) as i64,
+                p_loss: if i > 14 { 0.65 } else { 0.15 },
+                p_neutral: 0.20,
+                p_profit: if i > 14 { 0.15 } else { 0.65 },
+                alpha_z: Some(if i > 14 { -1.2 } else { 1.5 }),
+            })
+            .collect();
+        let mut rep = replay_oos_predictions(&bars_map, &oos, &BacktestConfig::default(), 0.45);
+        rep.strategy = "test<script>alert(1)</script>".into();
+        assert!(!rep.folds.is_empty());
+        assert_eq!(rep.benchmark_curve.len(), rep.equity_curve.len());
+
+        let html = render_html_report(&rep, &[]);
+        assert!(html.contains("#121212"));
+        assert!(html.contains("#1DB954"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     }
 }

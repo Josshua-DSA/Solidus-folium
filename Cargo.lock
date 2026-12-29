@@ -802,10 +802,14 @@ dependencies = [
 name = "folium-backtest"
 version = "0.1.0"
 dependencies = [
+ "arrow",
+ "chrono",
  "folium-domain",
  "folium-execution",
  "folium-features",
+ "parquet",
  "serde",
+ "tempfile",
  "thiserror",
 ]
 

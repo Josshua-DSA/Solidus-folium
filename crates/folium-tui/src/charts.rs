@@ -7,7 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::theme::SpotifyTheme;
@@ -68,6 +68,129 @@ pub fn gauge_bar_string(pct: f64, width: usize) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
+/// Render a high-contrast two-span gauge bar (`━` filled, `─` track) with distinct colors.
+pub fn gauge_bar_spans(
+    pct: f64,
+    width: usize,
+    filled_style: Style,
+    track_style: Style,
+) -> Vec<Span<'static>> {
+    let w = width.clamp(4, 40);
+    let filled = (((pct.clamp(0.0, 100.0) / 100.0) * (w as f64)).round() as usize).min(w);
+    let empty = w.saturating_sub(filled);
+    let mut spans = Vec::with_capacity(2);
+    if filled > 0 {
+        spans.push(Span::styled("━".repeat(filled), filled_style));
+    }
+    if empty > 0 {
+        spans.push(Span::styled("─".repeat(empty), track_style));
+    }
+    spans
+}
+
+/// Borderless half-block mini price area curve for the CMD spotlight card.
+pub fn render_mini_price_sparkline(
+    f: &mut Frame<'_>,
+    area: Rect,
+    bars: &[OhlcvBar],
+    theme: &SpotifyTheme,
+) {
+    if area.width < 4 || area.height == 0 {
+        return;
+    }
+    if bars.is_empty() {
+        f.render_widget(
+            Paragraph::new("  No local OHLCV bars for sparkline (PIT snapshot only)")
+                .style(theme.muted()),
+            area,
+        );
+        return;
+    }
+
+    let axis_w: u16 = if area.width >= 20 { 8 } else { 0 };
+    let plot_w = area.width.saturating_sub(axis_w).max(1) as usize;
+    let start = bars.len().saturating_sub(plot_w);
+    let slice = &bars[start..];
+
+    let mut min_px = f64::INFINITY;
+    let mut max_px = f64::NEG_INFINITY;
+    for b in slice {
+        if b.close.is_finite() {
+            min_px = min_px.min(b.close);
+            max_px = max_px.max(b.close);
+        }
+    }
+    if !min_px.is_finite() || !max_px.is_finite() {
+        return;
+    }
+    if (max_px - min_px).abs() < 1e-6 {
+        min_px = (min_px - 1.0).max(0.0);
+        max_px += 1.0;
+    }
+    let span = (max_px - min_px).max(1e-6);
+
+    let first_c = slice.first().map(|b| b.close).unwrap_or(0.0);
+    let last_c = slice.last().map(|b| b.close).unwrap_or(0.0);
+    let line_fg = if last_c >= first_c {
+        theme.accent
+    } else {
+        theme.negative
+    };
+    let line_style = Style::default().fg(line_fg).bg(theme.panel);
+    let sub_h = (area.height as usize) * 2;
+
+    let buf = f.buffer_mut();
+    fill_bg(buf, area, theme.panel);
+
+    let n = slice.len().max(1);
+    let x_offset = plot_w.saturating_sub(n);
+    for (i, b) in slice.iter().enumerate() {
+        if !b.close.is_finite() {
+            continue;
+        }
+        let norm = ((b.close - min_px) / span).clamp(0.0, 1.0);
+        let filled_sub = (norm * (sub_h.saturating_sub(1) as f64)).round() as usize + 1;
+        let top_sr = sub_h.saturating_sub(filled_sub.min(sub_h));
+        let cx = area.x + (x_offset + i) as u16;
+        if cx >= area.x + plot_w as u16 {
+            break;
+        }
+        for ry in 0..(area.height as usize) {
+            let sr_t = ry * 2;
+            let sr_b = sr_t + 1;
+            let t_on = sr_t >= top_sr;
+            let b_on = sr_b >= top_sr;
+            let cy = area.y + ry as u16;
+            if t_on && b_on {
+                set_cell(buf, cx, cy, '█', line_style);
+            } else if b_on {
+                set_cell(buf, cx, cy, '▄', line_style);
+            }
+        }
+    }
+
+    if axis_w > 0 {
+        let ax_x = area.x + plot_w as u16 + 1;
+        let top_lbl = format!("{:>7}", fmt_compact_idr(max_px));
+        let bot_lbl = format!("{:>7}", fmt_compact_idr(min_px));
+        let st = theme.muted();
+        for (i, ch) in top_lbl.chars().enumerate() {
+            let px = ax_x + i as u16;
+            if px < area.x + area.width {
+                set_cell(buf, px, area.y, ch, st);
+            }
+        }
+        if area.height >= 2 {
+            for (i, ch) in bot_lbl.chars().enumerate() {
+                let px = ax_x + i as u16;
+                if px < area.x + area.width {
+                    set_cell(buf, px, area.y + area.height - 1, ch, st);
+                }
+            }
+        }
+    }
+}
+
 /// Render half-block OHLC candlestick chart + bottom volume bars + SMA20 overlay + crosshair cursor.
 #[allow(clippy::too_many_arguments)]
 pub fn render_candlestick_chart(
@@ -80,11 +203,7 @@ pub fn render_candlestick_chart(
     theme: &SpotifyTheme,
     focused: bool,
 ) {
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(theme.border_style(focused))
-        .style(theme.panel_block());
+    let block = theme.panel_block_widget(title.trim(), focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -426,11 +545,7 @@ pub fn render_equity_drawdown_chart(
     theme: &SpotifyTheme,
     focused: bool,
 ) {
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(theme.border_style(focused))
-        .style(theme.panel_block());
+    let block = theme.panel_block_widget(title.trim(), focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -663,11 +778,7 @@ pub fn render_ksei_bar_chart(
     theme: &SpotifyTheme,
     focused: bool,
 ) {
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(theme.border_style(focused))
-        .style(theme.panel_block());
+    let block = theme.panel_block_widget(title.trim(), focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -814,13 +925,7 @@ pub fn render_ksei_bar_chart(
             for (ci, ch) in m_lbl.chars().take(slot_w).enumerate() {
                 let cx = inner.x + (base_col + ci) as u16;
                 if cx < inner.x + plot_w as u16 {
-                    set_cell(
-                        buf,
-                        cx,
-                        my,
-                        ch,
-                        Style::default().fg(theme.text_muted).bg(theme.panel),
-                    );
+                    set_cell(buf, cx, my, ch, theme.muted().bg(theme.panel));
                 }
             }
         }
@@ -964,6 +1069,28 @@ mod tests {
                 render_ksei_bar_chart(f, f.area(), " KSEI ", &ksei, &theme, false);
             })
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn sparkline_and_gauge_spans_handle_all_sizes() {
+        let theme = SpotifyTheme::new(false);
+        let spans = gauge_bar_spans(0.0, 12, theme.positive(), theme.track_style());
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].content.chars().count(), 12);
+        let half = gauge_bar_spans(50.0, 12, theme.warning(), theme.track_style());
+        assert_eq!(half.len(), 2);
+        assert_eq!(half[0].content.chars().count(), 6);
+        assert_eq!(half[1].content.chars().count(), 6);
+
+        let bars = sample_ohlcv(40);
+        for (w, h) in [(60, 4), (20, 2), (4, 1), (0, 0)] {
+            let backend = TestBackend::new(w, h);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| render_mini_price_sparkline(f, f.area(), &bars, &theme))
+                .unwrap();
+            term.draw(|f| render_mini_price_sparkline(f, f.area(), &[], &theme))
+                .unwrap();
         }
     }
 

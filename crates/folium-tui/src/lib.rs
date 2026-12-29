@@ -22,8 +22,8 @@ use folium_app::{
 };
 use folium_backtest::{render_html_report, ArenaEntry, BacktestConfig, BacktestReport};
 use folium_domain::{
-    sen_to_idr, FillRecord, KseiFlowDelta, MacroRegimeRow, ModelTrack, ModelVersion,
-    ScreenerPitRow, Side, SnapshotMeta,
+    sen_to_idr, FillRecord, FoliumConfig, KseiFlowDelta, MacroRegimeRow, ModelTrack, ModelVersion,
+    OhlcvBar, ScreenerPitRow, Side, SnapshotMeta, LOT_SIZE,
 };
 use folium_market_feed::jats_session_status;
 use ratatui::backend::{CrosstermBackend, TestBackend};
@@ -527,6 +527,77 @@ struct WatchlistEntry {
     is_live: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct IdxSizingPreview {
+    max_lots: i64,
+    notional_idr: f64,
+    risk_sl_idr: f64,
+    risk_nav_pct: f64,
+    tp_gain_idr: f64,
+    rt_fee_pct: f64,
+}
+
+fn compute_idx_sizing(
+    nav_idr: f64,
+    cash_idr: f64,
+    price_idr: f64,
+    sl_idr: f64,
+    tp_idr: f64,
+    cfg: &FoliumConfig,
+) -> IdxSizingPreview {
+    let buy_fee = cfg.commission_buy_pct + cfg.bei_levy_pct;
+    let rt_fee_pct =
+        (cfg.commission_buy_pct + cfg.commission_sell_pct + cfg.sell_tax_pct + 2.0 * cfg.bei_levy_pct)
+            * 100.0;
+    let cap = (nav_idr * cfg.risk.max_position_pct).min(cash_idr).max(0.0);
+    let lot_cost = price_idr * (LOT_SIZE as f64) * (1.0 + buy_fee);
+    let max_lots = if lot_cost.is_finite() && lot_cost > 0.0 && cap.is_finite() {
+        (cap / lot_cost).floor().max(0.0) as i64
+    } else {
+        0
+    };
+    let shares = (max_lots as f64) * (LOT_SIZE as f64);
+    let notional_idr = shares * price_idr.max(0.0);
+    let risk_sl_idr = (price_idr - sl_idr).max(0.0) * shares;
+    let risk_nav_pct = if nav_idr.is_finite() && nav_idr > 0.0 {
+        (risk_sl_idr / nav_idr) * 100.0
+    } else {
+        0.0
+    };
+    let tp_gain_idr = (tp_idr - price_idr).max(0.0) * shares;
+    IdxSizingPreview {
+        max_lots,
+        notional_idr,
+        risk_sl_idr,
+        risk_nav_pct,
+        tp_gain_idr,
+        rt_fee_pct,
+    }
+}
+
+fn compute_benchmark_alpha(rep: &BacktestReport) -> Option<(f64, f64)> {
+    if rep.benchmark_curve.len() < 2 {
+        return None;
+    }
+    let first = rep.benchmark_curve.first()?.equity_idr;
+    let last = rep.benchmark_curve.last()?.equity_idr;
+    if !first.is_finite() || !last.is_finite() || first <= 0.0 {
+        return None;
+    }
+    let bench_ret = (last / first - 1.0) * 100.0;
+    let alpha = rep.metrics.total_return_pct - bench_ret;
+    Some((bench_ret, alpha))
+}
+
+fn retail_ksei_tag(ksei: &[KseiFlowDelta]) -> (&'static str, Option<f64>) {
+    match ksei.last().and_then(|k| k.smart_vs_retail_d3m) {
+        Some(v) if v > 0.005 => ("ACCUM", Some(v)),
+        Some(v) if v < -0.005 => ("DISTRIB", Some(v)),
+        Some(v) => ("NEUTRAL", Some(v)),
+        None => ("NO DATA", None),
+    }
+}
+
 pub struct TuiState {
     pub screen: Screen,
     pub mode: TuiBackendMode,
@@ -535,6 +606,7 @@ pub struct TuiState {
     pub cmd_universe: CmdUniverse,
     pub filter_query: String,
     pub portfolio_cand_idx: usize,
+    pub portfolio_buy_only: bool,
     pub scan_mode: ScanMode,
     pub sort_key: SortKey,
     pub selected_idx: usize,
@@ -552,6 +624,7 @@ pub struct TuiState {
     pub macro_rows: Vec<MacroRegimeRow>,
     pub ksei_rows: Vec<KseiFlowDelta>,
     pub scan_ksei_rows: Vec<KseiFlowDelta>,
+    pub scan_live_ohlcv: Vec<OhlcvBar>,
     pub cmd_spotlight: Option<TickerInspectData>,
     pub cmd_spotlight_ksei: Vec<KseiFlowDelta>,
     pub inspect_data: Option<TickerInspectData>,
@@ -633,6 +706,7 @@ impl TuiState {
             cmd_universe: CmdUniverse::All,
             filter_query: String::new(),
             portfolio_cand_idx: 0,
+            portfolio_buy_only: true,
             scan_mode: ScanMode::PitResearch,
             sort_key,
             selected_idx: 0,
@@ -650,6 +724,7 @@ impl TuiState {
             macro_rows,
             ksei_rows,
             scan_ksei_rows,
+            scan_live_ohlcv: Vec::new(),
             cmd_spotlight,
             cmd_spotlight_ksei,
             inspect_data,
@@ -726,7 +801,45 @@ impl TuiState {
                 .get(self.selected_idx)
                 .map(|r| self.app.snapshot_ksei(&r.symbol, 12).unwrap_or_default())
                 .unwrap_or_default();
+            self.scan_live_ohlcv.clear();
+        } else {
+            let sigs = self.filtered_live_signals();
+            self.scan_live_ohlcv = sigs
+                .get(self.selected_idx)
+                .and_then(|s| self.app.inspect_ticker(&s.ticker, 60).ok())
+                .map(|d| d.ohlcv)
+                .unwrap_or_default();
         }
+    }
+
+    /// Sort live signals BUY-first (IDX long-only) and optionally restrict to BUY rows.
+    /// Returns `(candidates, showing_fallback_all)` when `portfolio_buy_only` finds 0 BUY signals.
+    pub fn filtered_portfolio_candidates(&self) -> (Vec<&ScannerSignal>, bool) {
+        let mut all: Vec<&ScannerSignal> = self.live_signals.iter().collect();
+        all.sort_by(|a, b| {
+            let rank = |s: &str| match s {
+                "BUY" => 0u8,
+                "HOLD" => 1u8,
+                _ => 2u8,
+            };
+            rank(&a.signal).cmp(&rank(&b.signal)).then_with(|| {
+                b.score_pct
+                    .partial_cmp(&a.score_pct)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+        if self.portfolio_buy_only {
+            let buys: Vec<&ScannerSignal> = all
+                .iter()
+                .copied()
+                .filter(|s| s.signal == "BUY")
+                .collect();
+            if !buys.is_empty() {
+                return (buys, false);
+            }
+            return (all, true);
+        }
+        (all, false)
     }
 
     pub fn filtered_screener_rows(&self) -> Vec<&ScreenerPitRow> {
@@ -787,7 +900,7 @@ impl TuiState {
                 }
             }
             Screen::Portfolio => {
-                let len = self.live_signals.len();
+                let len = self.filtered_portfolio_candidates().0.len();
                 if len > 0 {
                     self.portfolio_cand_idx = (self.portfolio_cand_idx as isize + delta)
                         .clamp(0, (len - 1) as isize) as usize;
@@ -844,6 +957,8 @@ impl TuiState {
     pub fn refresh_live_signals(&mut self) {
         self.live_signals = self.app.scan_signals(100).unwrap_or_default();
         self.selected_idx = 0;
+        self.portfolio_cand_idx = 0;
+        self.refresh_scan_ksei();
     }
 
     pub fn refresh_portfolio(&mut self) {
@@ -1329,6 +1444,15 @@ pub fn handle_key(state: &mut TuiState, code: KeyCode, mods: KeyModifiers) {
         KeyCode::Char('f') if state.screen == Screen::Cmd => {
             state.cycle_cmd_universe();
         }
+        KeyCode::Char('f') if state.screen == Screen::Portfolio => {
+            state.portfolio_buy_only = !state.portfolio_buy_only;
+            state.portfolio_cand_idx = 0;
+            state.status_line = if state.portfolio_buy_only {
+                "Portfolio candidates: BUY-ONLY (IDX long-only)".into()
+            } else {
+                "Portfolio candidates: ALL (BUY-first)".into()
+            };
+        }
         KeyCode::Down | KeyCode::Char('j') if state.screen == Screen::Portfolio => {
             state.jump_active_list(1);
         }
@@ -1336,9 +1460,13 @@ pub fn handle_key(state: &mut TuiState, code: KeyCode, mods: KeyModifiers) {
             state.jump_active_list(-1);
         }
         KeyCode::Enter if state.screen == Screen::Portfolio => {
-            if let Some(sig) = state.live_signals.get(state.portfolio_cand_idx) {
-                let sym = sig.ticker.clone();
-                state.refresh_ticker(sym);
+            let sym = state
+                .filtered_portfolio_candidates()
+                .0
+                .get(state.portfolio_cand_idx)
+                .map(|s| s.ticker.clone());
+            if let Some(tk) = sym {
+                state.refresh_ticker(tk);
                 state.screen = Screen::Inspect;
             }
         }
@@ -1667,7 +1795,13 @@ fn open_contextual_order_modal(state: &mut TuiState) {
                 .map(|p| p.positions.is_empty())
                 .unwrap_or(true)
             {
-                if let Some(sig) = state.live_signals.get(state.portfolio_cand_idx).cloned() {
+                let picked = state
+                    .filtered_portfolio_candidates()
+                    .0
+                    .get(state.portfolio_cand_idx)
+                    .copied()
+                    .cloned();
+                if let Some(sig) = picked {
                     let locked = sig.track.eq_ignore_ascii_case("research");
                     state.open_order_modal(sig.ticker, sig.price_idr, locked);
                     return;
@@ -2224,6 +2358,22 @@ fn draw_cmd_macro_card(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         ));
         lines.push(Line::from(r4));
 
+        let fx = m.usdidr_ret_20d.unwrap_or(0.0) * 100.0;
+        let eido = m.eido_ret_20d.unwrap_or(0.0) * 100.0;
+        let fx_txt = if fx > 1.0 {
+            "FX weak"
+        } else if fx < -1.0 {
+            "FX firm"
+        } else {
+            "FX steady"
+        };
+        let eido_txt = if eido > 1.0 {
+            "EIDO bid"
+        } else if eido < -1.0 {
+            "EIDO soft"
+        } else {
+            "EIDO flat"
+        };
         lines.push(Line::from(vec![
             Span::styled("10Y-2Y ", t.muted()),
             Span::styled(
@@ -2232,6 +2382,7 @@ fn draw_cmd_macro_card(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                     .unwrap_or_else(|| "--".into()),
                 t.label(),
             ),
+            Span::styled(format!(" · {fx_txt} / {eido_txt}"), t.muted()),
         ]));
     } else {
         lines.push(Line::from(Span::styled("No macro snapshot loaded", t.muted())));
@@ -2267,7 +2418,7 @@ fn draw_cmd_leaders_card(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let take_n = if area.height >= 10 { 3 } else { 2 };
+    let take_n = ((area.height.saturating_sub(4)) / 2).clamp(2, 6) as usize;
     let inner_w = area.width.saturating_sub(2) as usize;
     let mut lines = vec![t.section_divider("KSEI 3M INFLOW", inner_w)];
     for r in by_ksei.iter().take(take_n) {
@@ -2448,6 +2599,28 @@ fn draw_cmd_spotlight_card(
             ),
             t.label(),
         )));
+    }
+    if chunks[2].height >= 10 {
+        if let Some(k) = state.cmd_spotlight_ksei.last() {
+            let scale = if k.foreign_inst_pct.max(k.local_inst_pct).max(k.local_retail_pct) > 1.05 {
+                1.0
+            } else {
+                100.0
+            };
+            let own_w = info_w.saturating_sub(24).clamp(8, 22);
+            let mut kline = vec![Span::styled("KSEI ", t.muted())];
+            kline.extend(charts::ksei_ownership_bar_spans(k, own_w, t));
+            kline.push(Span::styled(
+                format!(
+                    " FI{:.0} LI{:.0} R{:.0}",
+                    k.foreign_inst_pct * scale,
+                    k.local_inst_pct * scale,
+                    k.local_retail_pct * scale
+                ),
+                t.muted(),
+            ));
+            info.push(Line::from(kline));
+        }
     }
     f.render_widget(Paragraph::new(info), chunks[2]);
 
@@ -2656,8 +2829,8 @@ fn draw_cmd(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             draw_cmd_leaders_card(f, r_chunks[2], state);
         }
     } else if let Some(r_rect) = right_rect {
-        // Standard 2-col (100..144)
-        let r_constraints = if r_rect.height >= 30 {
+        // Standard 2-col (100..144): keep Spotlight tall (>=16 rows at 120x36) to avoid clipping SHAP bars
+        let r_constraints = if r_rect.height >= 38 {
             vec![
                 Constraint::Min(10),
                 Constraint::Length(6),
@@ -2929,30 +3102,43 @@ fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                     az_line.extend(charts::confidence_pips_spans(sel.confidence_1_5.unwrap_or(0).clamp(0, 5) as u8, 5, t));
                     attr_lines.push(Line::from(az_line));
 
-                    attr_lines.push(t.section_divider("FUNDAMENTALS PIT", iw));
-                    attr_lines.push(Line::from(Span::styled(
-                        format!(
-                            "ROE {:>6}  Mgn {:>6}  EY {:>6}",
-                            sel.roe_ann.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
-                            sel.net_margin.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
+                    attr_lines.push(t.section_divider("4-PILLAR FACTORS", iw));
+                    let f_bar_w = iw.saturating_sub(15).clamp(6, 18);
+                    let qual_score = sel.roe_ann.map(|v| (v / 0.30) * 100.0);
+                    let qual_txt = sel.roe_ann.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into());
+                    let grow_score = sel.rev_yoy.map(|v| ((v + 0.20) / 0.60) * 100.0);
+                    let grow_txt = sel.rev_yoy.map(|v| format!("{:+.1}%", v * 100.0)).unwrap_or_else(|| "--".into());
+                    let (valu_score, valu_txt) = if sel.ey_quarantined {
+                        (None, "EY!".into())
+                    } else {
+                        (
+                            sel.earnings_yield_pit.map(|v| (v / 0.20) * 100.0),
                             sel.earnings_yield_pit.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
-                        ),
-                        t.label(),
-                    )));
+                        )
+                    };
+                    let flow_score = sel.smart_vs_retail_d3m.map(|v| ((v + 0.05) / 0.10) * 100.0);
+                    let flow_txt = sel.smart_vs_retail_d3m.map(|v| format!("{:+.2}%", v * 100.0)).unwrap_or_else(|| "--".into());
+                    attr_lines.push(charts::factor_pillar_line("QUAL", qual_score, &qual_txt, 4, f_bar_w, t));
+                    attr_lines.push(charts::factor_pillar_line("GROW", grow_score, &grow_txt, 4, f_bar_w, t));
+                    attr_lines.push(charts::factor_pillar_line("VALU", valu_score, &valu_txt, 4, f_bar_w, t));
+                    attr_lines.push(charts::factor_pillar_line("FLOW", flow_score, &flow_txt, 4, f_bar_w, t));
+
+                    let liq_tier = match sel.adv20_idr {
+                        Some(v) if v >= 5_000_000_000.0 => "LIQUID",
+                        Some(v) if v >= 1_000_000_000.0 => "MODERATE",
+                        Some(_) => "ILLIQUID",
+                        None => "--",
+                    };
+                    let fx_note = if sel.currency_switched {
+                        format!(" · FX {}", sel.detected_currency.as_deref().unwrap_or("switched"))
+                    } else {
+                        String::new()
+                    };
                     attr_lines.push(Line::from(Span::styled(
                         format!(
-                            "D/E {:>6}  OCF/NI {}  60D {}",
+                            "Liq {liq_tier} · D/E {} · OCF/NI {}{fx_note}",
                             sel.debt_to_equity.map(|v| format!("{v:.2}")).unwrap_or_else(|| "--".into()),
                             sel.ocf_to_net_income.map(|v| format!("{v:.2}x")).unwrap_or_else(|| "--".into()),
-                            sel.ret_60d.map(|v| format!("{:+.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
-                        ),
-                        t.label(),
-                    )));
-                    attr_lines.push(Line::from(Span::styled(
-                        format!(
-                            "Period {} · Avail {}",
-                            sel.period.as_deref().unwrap_or("--"),
-                            sel.avail_date.as_deref().unwrap_or("--"),
                         ),
                         t.muted(),
                     )));
@@ -2968,7 +3154,7 @@ fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                         let max_abs = pairs.iter().map(|(_, v)| v.abs()).fold(0.0_f64, f64::max).max(0.01);
                         let lbl_w = iw.saturating_sub(24).clamp(8, 18);
                         let half_w = iw.saturating_sub(lbl_w + 10).div_ceil(2).clamp(3, 12);
-                        for (name, val) in pairs.into_iter().take(3) {
+                        for (name, val) in pairs.into_iter().take(2) {
                             attr_lines.push(charts::shap_driver_line(&name, val, max_abs, lbl_w, half_w, t));
                         }
                     }
@@ -2989,7 +3175,37 @@ fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                         .wrap(Wrap { trim: false }),
                     r_chunks[0],
                 );
-                charts::render_ksei_bar_chart(f, r_chunks[1], "KSEI 12M FLOW DELTA", &state.scan_ksei_rows, t, false);
+                if r_chunks[1].height >= 10 {
+                    if let Some(k) = state.scan_ksei_rows.last() {
+                        let kc = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Length(1), Constraint::Min(6)])
+                            .split(r_chunks[1]);
+                        let scale = if k.foreign_inst_pct.max(k.local_inst_pct).max(k.local_retail_pct) > 1.05 {
+                            1.0
+                        } else {
+                            100.0
+                        };
+                        let ow = kc[0].width.saturating_sub(26).clamp(8, 22) as usize;
+                        let mut kl = vec![Span::styled(" OWN ", t.muted())];
+                        kl.extend(charts::ksei_ownership_bar_spans(k, ow, t));
+                        kl.push(Span::styled(
+                            format!(
+                                " FI{:.0} LI{:.0} R{:.0}",
+                                k.foreign_inst_pct * scale,
+                                k.local_inst_pct * scale,
+                                k.local_retail_pct * scale
+                            ),
+                            t.muted(),
+                        ));
+                        f.render_widget(Paragraph::new(Line::from(kl)), kc[0]);
+                        charts::render_ksei_bar_chart(f, kc[1], "KSEI 12M FLOW DELTA", &state.scan_ksei_rows, t, false);
+                    } else {
+                        charts::render_ksei_bar_chart(f, r_chunks[1], "KSEI 12M FLOW DELTA", &state.scan_ksei_rows, t, false);
+                    }
+                } else {
+                    charts::render_ksei_bar_chart(f, r_chunks[1], "KSEI 12M FLOW DELTA", &state.scan_ksei_rows, t, false);
+                }
             }
         }
         ScanMode::LiveOnnx => {
@@ -3000,18 +3216,49 @@ fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             let vp_rows = tbl_inner.height.saturating_sub(1) as usize;
             let (win_start, win_end) = visible_window(state.selected_idx, filtered.len(), vp_rows);
 
-            let header = Row::new([
-                Cell::from("Ticker"),
-                Cell::from("Sig"),
-                Cell::from(Line::from("Price").right_aligned()),
-                Cell::from(Line::from("Score").right_aligned()),
-                Cell::from(Line::from("P(W)").right_aligned()),
-                Cell::from(Line::from("SL").right_aligned()),
-                Cell::from(Line::from("TP").right_aligned()),
-                Cell::from(Line::from("R:R").right_aligned()),
-                Cell::from("Track"),
-            ])
-            .style(t.table_header());
+            let (header, widths): (Row<'_>, Vec<Constraint>) = if compact {
+                (
+                    Row::new([
+                        Cell::from("Ticker"),
+                        Cell::from("Sig"),
+                        Cell::from(Line::from("Price").right_aligned()),
+                        Cell::from(Line::from("Score").right_aligned()),
+                    ])
+                    .style(t.table_header()),
+                    vec![
+                        Constraint::Min(8),
+                        Constraint::Length(6),
+                        Constraint::Length(8),
+                        Constraint::Length(6),
+                    ],
+                )
+            } else {
+                (
+                    Row::new([
+                        Cell::from("Ticker"),
+                        Cell::from("Sig"),
+                        Cell::from(Line::from("Price").right_aligned()),
+                        Cell::from(Line::from("Score").right_aligned()),
+                        Cell::from(Line::from("P(W)").right_aligned()),
+                        Cell::from(Line::from("SL").right_aligned()),
+                        Cell::from(Line::from("TP").right_aligned()),
+                        Cell::from(Line::from("R:R").right_aligned()),
+                        Cell::from("Track"),
+                    ])
+                    .style(t.table_header()),
+                    vec![
+                        Constraint::Length(8),
+                        Constraint::Length(6),
+                        Constraint::Length(8),
+                        Constraint::Length(6),
+                        Constraint::Length(6),
+                        Constraint::Length(7),
+                        Constraint::Length(7),
+                        Constraint::Length(5),
+                        Constraint::Min(6),
+                    ],
+                )
+            };
 
             let rows: Vec<Row<'_>> = filtered[win_start..win_end]
                 .iter()
@@ -3035,50 +3282,60 @@ fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                         if selected { Span::styled("▎", t.positive()) } else { Span::raw(" ") },
                         Span::styled(strip_jk(&s.ticker).to_string(), t.header()),
                     ]);
-                    Row::new([
-                        Cell::from(tk_line),
-                        sig_cell,
-                        Cell::from(Line::from(fmt_idr_int(s.price_idr)).right_aligned()).style(t.label()),
-                        Cell::from(Line::from(format!("{:5.1}%", s.score_pct)).right_aligned()).style(t.header()),
-                        Cell::from(Line::from(s.p_profit.map(|v| format!("{:4.1}%", v * 100.0)).unwrap_or_else(|| "--".into())).right_aligned()).style(t.label()),
-                        Cell::from(Line::from(fmt_idr_int(s.stop_loss_idr)).right_aligned()).style(t.label()),
-                        Cell::from(Line::from(fmt_idr_int(s.take_profit_idr)).right_aligned()).style(t.positive()),
-                        Cell::from(Line::from(format!("{:.2}", s.rr_ratio)).right_aligned()).style(t.label()),
-                        Cell::from(short_str(&s.track, 8)).style(t.muted()),
-                    ])
-                    .style(row_style)
+                    let px_cell = Cell::from(Line::from(fmt_idr_int(s.price_idr)).right_aligned()).style(t.label());
+                    let sc_cell = Cell::from(Line::from(format!("{:5.1}%", s.score_pct)).right_aligned()).style(t.header());
+                    if compact {
+                        Row::new([Cell::from(tk_line), sig_cell, px_cell, sc_cell]).style(row_style)
+                    } else {
+                        Row::new([
+                            Cell::from(tk_line),
+                            sig_cell,
+                            px_cell,
+                            sc_cell,
+                            Cell::from(Line::from(s.p_profit.map(|v| format!("{:4.1}%", v * 100.0)).unwrap_or_else(|| "--".into())).right_aligned()).style(t.label()),
+                            Cell::from(Line::from(fmt_idr_int(s.stop_loss_idr)).right_aligned()).style(t.label()),
+                            Cell::from(Line::from(fmt_idr_int(s.take_profit_idr)).right_aligned()).style(t.positive()),
+                            Cell::from(Line::from(format!("{:.2}", s.rr_ratio)).right_aligned()).style(t.label()),
+                            Cell::from(short_str(&s.track, 8)).style(t.muted()),
+                        ])
+                        .style(row_style)
+                    }
                 })
                 .collect();
 
-            let table = Table::new(
-                rows,
-                [
-                    Constraint::Length(8),
-                    Constraint::Length(6),
-                    Constraint::Length(8),
-                    Constraint::Length(6),
-                    Constraint::Length(6),
-                    Constraint::Length(7),
-                    Constraint::Length(7),
-                    Constraint::Length(5),
-                    Constraint::Min(6),
-                ],
-            )
-            .column_spacing(1)
-            .header(header)
-            .block(tbl_block);
+            let table = Table::new(rows, widths)
+                .column_spacing(1)
+                .header(header)
+                .block(tbl_block);
             f.render_widget(table, tbl_rect);
 
             if let Some(r_rect) = right_rect {
                 let r_chunks = Layout::default()
                     .direction(Direction::Vertical)
                     .spacing(1)
-                    .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+                    .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
                     .split(r_rect);
+
+                let det_block = t.panel_card_widget("LIVE SIGNAL & SIZING");
+                let det_inner = det_block.inner(r_chunks[0]);
+                f.render_widget(det_block, r_chunks[0]);
 
                 let mut attr_lines = Vec::new();
                 let mut prob_lines = Vec::new();
                 if let Some(sig) = filtered.get(state.selected_idx).copied() {
+                    let (nav_idr, cash_idr) = state
+                        .portfolio
+                        .as_ref()
+                        .map(|p| (p.nav_idr, p.cash_idr))
+                        .unwrap_or((100_000_000.0, 100_000_000.0));
+                    let sz = compute_idx_sizing(
+                        nav_idr,
+                        cash_idr,
+                        sig.price_idr,
+                        sig.stop_loss_idr,
+                        sig.take_profit_idr,
+                        &state.app.config,
+                    );
                     let mut hdr = split_ticker_spans(&sig.ticker, t);
                     hdr.push(Span::raw("  "));
                     hdr.push(Span::styled(
@@ -3091,36 +3348,53 @@ fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                             t.provenance_research()
                         },
                     ));
+                    hdr.push(Span::styled(format!("  Rp {}", fmt_idr_int(sig.price_idr)), t.header()));
                     attr_lines.push(Line::from(hdr));
                     attr_lines.push(Line::from(vec![
-                        Span::styled("Model  : ", t.muted()),
-                        Span::styled(sig.model_id.as_deref().unwrap_or("momentum_fallback"), t.header()),
-                    ]));
-                    attr_lines.push(Line::from(vec![
-                        Span::styled("Track  : ", t.muted()),
-                        Span::styled(sig.track.clone(), t.label()),
-                    ]));
-                    attr_lines.push(Line::from(vec![
-                        Span::styled("Price  : ", t.muted()),
-                        Span::styled(format!("Rp {}", fmt_idr_int(sig.price_idr)), t.header()),
-                    ]));
-                    attr_lines.push(Line::from(vec![
-                        Span::styled("Stop   : ", t.muted()),
+                        Span::styled("Stop ", t.muted()),
                         Span::styled("▼", t.negative_glyph()),
-                        Span::styled(format!("Rp {}", fmt_idr_int(sig.stop_loss_idr)), t.label()),
+                        Span::styled(format!("{} ", fmt_idr_int(sig.stop_loss_idr)), t.label()),
+                        Span::styled("· Target ", t.muted()),
+                        Span::styled(format!("▲{} ", fmt_idr_int(sig.take_profit_idr)), t.positive()),
+                        Span::styled(format!("· R:R {:.2}x", sig.rr_ratio), t.warning()),
                     ]));
+                    let meter_w = det_inner.width.saturating_sub(8).clamp(8, 28) as usize;
+                    attr_lines.push(Line::from(charts::render_range_meter_spans(
+                        sig.stop_loss_idr,
+                        sig.price_idr,
+                        sig.take_profit_idr,
+                        meter_w,
+                        "SL",
+                        "TP",
+                        t,
+                    )));
+                    attr_lines.push(Line::from(Span::styled(
+                        format!(
+                            "Max {} lots · Risk {:.2}% NAV · BE +{:.2}%",
+                            sz.max_lots, sz.risk_nav_pct, sz.rt_fee_pct
+                        ),
+                        t.label(),
+                    )));
                     attr_lines.push(Line::from(vec![
-                        Span::styled("Target : ", t.muted()),
-                        Span::styled(format!("▲Rp {}", fmt_idr_int(sig.take_profit_idr)), t.positive()),
-                    ]));
-                    attr_lines.push(Line::from(vec![
-                        Span::styled("R:R    : ", t.muted()),
-                        Span::styled(format!("{:.2}x", sig.rr_ratio), t.warning()),
+                        Span::styled("Model ", t.muted()),
+                        Span::styled(sig.model_id.as_deref().unwrap_or("momentum_fallback"), t.header()),
+                        Span::styled(format!(" ({})", sig.track), t.muted()),
                     ]));
                     attr_lines.push(Line::from(Span::styled(
                         "[o] Open fail-closed order ticket",
-                        t.label(),
+                        t.muted(),
                     )));
+
+                    if det_inner.height >= 11 && !state.scan_live_ohlcv.is_empty() {
+                        let d_split = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Length(6), Constraint::Min(3)])
+                            .split(det_inner);
+                        f.render_widget(Paragraph::new(attr_lines).wrap(Wrap { trim: false }), d_split[0]);
+                        charts::render_mini_price_sparkline(f, d_split[1], &state.scan_live_ohlcv, t);
+                    } else {
+                        f.render_widget(Paragraph::new(attr_lines).wrap(Wrap { trim: false }), det_inner);
+                    }
 
                     if let (Some(pl), Some(pn), Some(pp)) = (sig.p_loss, sig.p_neutral, sig.p_profit) {
                         let bar_w = r_chunks[1].width.saturating_sub(4).clamp(12, 48) as usize;
@@ -3149,15 +3423,12 @@ fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                         "No live signals available. Check ihsg_trading.db or press [m] for PIT+Research.",
                         t.muted(),
                     )));
+                    f.render_widget(Paragraph::new(attr_lines).wrap(Wrap { trim: false }), det_inner);
                     prob_lines.push(Line::from(Span::styled(
                         "Press [m] to switch back to PIT+Research",
                         t.muted(),
                     )));
                 }
-                f.render_widget(
-                    Paragraph::new(attr_lines).block(t.panel_card_widget("LIVE SIGNAL DETAILS")).wrap(Wrap { trim: false }),
-                    r_chunks[0],
-                );
                 f.render_widget(
                     Paragraph::new(prob_lines).block(t.panel_card_widget("ONNX DISTRIBUTION")),
                     r_chunks[1],
@@ -3181,12 +3452,6 @@ fn draw_inspect(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         (cols[0], Some(cols[1]))
     };
 
-    let left_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .spacing(1)
-        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-        .split(left_rect);
-
     let (bars, sma20): (&[folium_domain::OhlcvBar], &[Option<f64>]) = match state.inspect_data {
         Some(ref d) => (&d.ohlcv, &d.sma_20_series),
         None => (&[], &[]),
@@ -3196,8 +3461,17 @@ fn draw_inspect(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         "INSPECT {} (OHLC+VOL+SMA20) [←/→] Crosshair",
         state.active_ticker
     );
-    charts::render_candlestick_chart(f, left_chunks[0], &candle_title, bars, sma20, state.crosshair_idx, t, true);
-    charts::render_ksei_bar_chart(f, left_chunks[1], "KSEI 12M FLOW DELTA", &state.ksei_rows, t, false);
+    if area.height < 16 {
+        charts::render_candlestick_chart(f, left_rect, &candle_title, bars, sma20, state.crosshair_idx, t, true);
+    } else {
+        let left_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .spacing(1)
+            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+            .split(left_rect);
+        charts::render_candlestick_chart(f, left_chunks[0], &candle_title, bars, sma20, state.crosshair_idx, t, true);
+        charts::render_ksei_bar_chart(f, left_chunks[1], "KSEI 12M FLOW DELTA", &state.ksei_rows, t, false);
+    }
 
     let Some(r_rect) = right_rect else {
         return;
@@ -3207,15 +3481,115 @@ fn draw_inspect(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .direction(Direction::Vertical)
         .spacing(1)
         .constraints([
+            Constraint::Length(5),
             Constraint::Length(7),
             Constraint::Length(5),
-            Constraint::Min(8),
+            Constraint::Min(7),
         ])
         .split(r_rect);
 
     let fmt_opt = |v: Option<f64>, dec: usize| -> String {
         v.map(|x| format!("{x:.dec$}")).unwrap_or_else(|| "--".into())
     };
+
+    // Retail 4-Pillar Verdict Card (strictly rule-coupled from real data)
+    let mut verdict_lines = Vec::new();
+    let (ksei_lbl, _ksei_v) = retail_ksei_tag(&state.ksei_rows);
+    if let Some(ref d) = state.inspect_data {
+        let last_close = d.ohlcv.last().map(|b| b.close);
+        let trend_line = match (last_close, d.technicals.sma_20) {
+            (Some(c), Some(s)) if s > 0.0 => {
+                let diff = ((c / s) - 1.0) * 100.0;
+                let above = diff >= 0.0;
+                Line::from(vec![
+                    Span::styled("TREND  ", t.muted()),
+                    Span::styled(
+                        if above { "ABOVE SMA20 " } else { "BELOW SMA20 " },
+                        if above { t.positive() } else { t.warning() },
+                    ),
+                    Span::styled(format!("({diff:+.1}%)"), t.label()),
+                ])
+            }
+            _ => Line::from(vec![
+                Span::styled("TREND  ", t.muted()),
+                Span::styled("NO SMA20 DATA", t.muted()),
+            ]),
+        };
+        verdict_lines.push(trend_line);
+
+        let rsi_tag = match d.technicals.rsi_14 {
+            Some(r) if r >= 70.0 => ("OVERBOUGHT", t.warning()),
+            Some(r) if r <= 30.0 => ("OVERSOLD", t.positive()),
+            Some(_) => ("NEUTRAL", t.label()),
+            None => ("--", t.muted()),
+        };
+        let atr_pct = match (d.technicals.atr_14, last_close) {
+            (Some(a), Some(c)) if c > 0.0 => format!(" · ATR {:.1}%/d", (a / c) * 100.0),
+            _ => String::new(),
+        };
+        verdict_lines.push(Line::from(vec![
+            Span::styled("MOMENT ", t.muted()),
+            Span::styled(format!("RSI {} ", fmt_opt(d.technicals.rsi_14, 1)), rsi_tag.1),
+            Span::styled(format!("({}){atr_pct}", rsi_tag.0), t.muted()),
+        ]));
+
+        let mut ksei_line = vec![
+            Span::styled("KSEI   ", t.muted()),
+            Span::styled(
+                format!("{ksei_lbl:<7} "),
+                if ksei_lbl == "ACCUM" {
+                    t.positive()
+                } else if ksei_lbl == "DISTRIB" {
+                    t.warning()
+                } else {
+                    t.muted()
+                },
+            ),
+        ];
+        if let Some(k) = state.ksei_rows.last() {
+            let scale = if k.foreign_inst_pct.max(k.local_inst_pct).max(k.local_retail_pct) > 1.05 {
+                1.0
+            } else {
+                100.0
+            };
+            let ow = right_chunks[0].width.saturating_sub(32).clamp(8, 16) as usize;
+            ksei_line.extend(charts::ksei_ownership_bar_spans(k, ow, t));
+            ksei_line.push(Span::styled(
+                format!(
+                    " FI{:.0} R{:.0}",
+                    k.foreign_inst_pct * scale,
+                    k.local_retail_pct * scale
+                ),
+                t.muted(),
+            ));
+        }
+        verdict_lines.push(Line::from(ksei_line));
+
+        let p_win = d
+            .ml_probs
+            .map(|p| format!("{:.1}%", p[2] * 100.0))
+            .unwrap_or_else(|| "--".into());
+        let az_str = d
+            .research_signal
+            .as_ref()
+            .and_then(|rs| rs.alpha_z)
+            .map(|v| format!("{v:+.2}"))
+            .unwrap_or_else(|| "--".into());
+        verdict_lines.push(Line::from(vec![
+            Span::styled("AI     ", t.muted()),
+            Span::styled(format!("P(Win) {p_win}"), t.header()),
+            Span::styled(format!(" · aZ {az_str}"), t.label()),
+        ]));
+    } else {
+        verdict_lines.push(Line::from(Span::styled(
+            "No local OHLCV bars. Press [/] for live symbol.",
+            t.muted(),
+        )));
+    }
+    f.render_widget(
+        Paragraph::new(verdict_lines).block(t.panel_card_widget("RETAIL 4-PILLAR VERDICT")),
+        right_chunks[0],
+    );
 
     let tech_lines = if let Some(ref d) = state.inspect_data {
         let tc = &d.technicals;
@@ -3224,7 +3598,7 @@ fn draw_inspect(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             Some(r) if r <= 30.0 => t.positive(),
             _ => t.label(),
         };
-        vec![
+        let mut lines = vec![
             Line::from(vec![
                 Span::styled("RSI(14)  ", t.muted()),
                 Span::styled(format!("{:<8}", fmt_opt(tc.rsi_14, 1)), rsi_st),
@@ -3252,7 +3626,20 @@ fn draw_inspect(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 Span::styled("  BB ", t.muted()),
                 Span::styled(format!("{}..{}", fmt_opt(tc.bb_lower, 0), fmt_opt(tc.bb_upper, 0)), t.label()),
             ]),
-        ]
+        ];
+        if let (Some(lo), Some(hi), Some(c)) = (tc.bb_lower, tc.bb_upper, d.ohlcv.last().map(|b| b.close)) {
+            let meter_w = right_chunks[1].width.saturating_sub(14).clamp(6, 24) as usize;
+            lines.push(Line::from(charts::render_range_meter_spans(
+                lo,
+                c,
+                hi,
+                meter_w,
+                "BBL",
+                "BBU",
+                t,
+            )));
+        }
+        lines
     } else {
         vec![Line::from(Span::styled(
             "No local OHLCV technicals. Press [/] for a live symbol or [r] to refresh.",
@@ -3261,14 +3648,14 @@ fn draw_inspect(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     };
     f.render_widget(
         Paragraph::new(tech_lines).block(t.panel_card_widget("TECHNICALS")).wrap(Wrap { trim: false }),
-        right_chunks[0],
+        right_chunks[1],
     );
 
     // Single-row stacked ONNX probability distribution
     let onnx_lines = if let Some(ref d) = state.inspect_data {
         if let Some(p) = d.ml_probs {
             let (pl, pn, pp) = (p[0] as f64, p[1] as f64, p[2] as f64);
-            let bar_w = right_chunks[1].width.saturating_sub(4).clamp(12, 48) as usize;
+            let bar_w = right_chunks[2].width.saturating_sub(4).clamp(12, 48) as usize;
             vec![
                 Line::from(vec![
                     Span::styled(format!("PROFIT {:4.1}%  ", pp * 100.0), t.positive()),
@@ -3295,12 +3682,12 @@ fn draw_inspect(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     };
     f.render_widget(
         Paragraph::new(onnx_lines).block(t.panel_card_widget("ONNX DISTRIBUTION")),
-        right_chunks[1],
+        right_chunks[2],
     );
 
     // Research SHAP Drivers & PIT Valuation
     let pit_row = state.screener_rows.iter().find(|r| r.symbol == state.active_ticker);
-    let iw = right_chunks[2].width.saturating_sub(2) as usize;
+    let iw = right_chunks[3].width.saturating_sub(2) as usize;
     let mut ev_lines = Vec::new();
     if let Some(ref d) = state.inspect_data {
         if let Some(ref rs) = d.research_signal {
@@ -3379,6 +3766,16 @@ fn draw_inspect(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 ),
                 if r.ey_quarantined || r.revenue_quarantined { t.warning() } else { t.label() },
             )));
+            if r.rev_yoy.is_some() || r.earn_yoy.is_some() {
+                ev_lines.push(Line::from(Span::styled(
+                    format!(
+                        "Rev YoY {} · Earn YoY {}",
+                        r.rev_yoy.map(|v| format!("{:+.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
+                        r.earn_yoy.map(|v| format!("{:+.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
+                    ),
+                    t.muted(),
+                )));
+            }
         } else {
             ev_lines.push(Line::from(Span::styled(
                 "No local or PIT fundamentals stored for ticker.",
@@ -3401,7 +3798,7 @@ fn draw_inspect(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         Paragraph::new(ev_lines)
             .block(t.panel_card_widget("RESEARCH DRIVERS & PIT VALUATION"))
             .wrap(Wrap { trim: false }),
-        right_chunks[2],
+        right_chunks[3],
     );
 }
 
@@ -3417,14 +3814,27 @@ fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         return;
     };
 
+    let compact = area.width < 84;
+    let show_fills = area.height >= 18;
+    let kpi_h: u16 = if area.height >= 24 { 4 } else { 3 };
+    let fills_h: u16 = if !show_fills {
+        0
+    } else if state.recent_fills.is_empty() {
+        3
+    } else if area.height >= 42 {
+        9
+    } else {
+        6
+    };
+
+    let mut v_constraints = vec![Constraint::Length(kpi_h), Constraint::Min(6)];
+    if show_fills {
+        v_constraints.push(Constraint::Length(fills_h));
+    }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .spacing(1)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(9),
-            Constraint::Length(8),
-        ])
+        .constraints(v_constraints)
         .split(area);
 
     let dd_spans = if sum.drawdown_pct.abs() < 0.005 {
@@ -3447,42 +3857,73 @@ fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     kpi_line.extend(signed_pct_spans(Some(sum.total_return_pct), 1.0, 2, false, t));
     kpi_line.push(Span::styled(" · DD ", t.muted()));
     kpi_line.extend(dd_spans);
-    kpi_line.push(Span::styled(" · ", t.track_style()));
-    kpi_line.push(Span::styled(" e ", t.keycap()));
-    kpi_line.push(Span::styled(" Export CSV", t.muted()));
+    if !compact {
+        kpi_line.push(Span::styled(" · ", t.track_style()));
+        kpi_line.push(Span::styled(" e ", t.keycap()));
+        kpi_line.push(Span::styled(" CSV", t.muted()));
+    }
+
+    let mut kpi_lines = vec![
+        Line::from(kpi_line),
+        Line::from(vec![
+            Span::styled("Realized ", t.muted()),
+            Span::styled(fmt_idr_compact(sum.realized_pnl_idr), t.label()),
+            Span::styled(" · Unreal ", t.muted()),
+            Span::styled(fmt_idr_compact(sum.unrealized_pnl_idr), t.label()),
+            Span::styled(" · Init ", t.muted()),
+            Span::styled(fmt_idr_compact(sum.initial_cash_idr), t.label()),
+            Span::styled(" · ", t.track_style()),
+            Span::styled(sum.mode.clone(), t.header()),
+        ]),
+    ];
+    if kpi_h >= 4 {
+        let cap_bar_w = chunks[0].width.saturating_sub(42).clamp(12, 36) as usize;
+        let deploy_pct = if sum.nav_idr > 0.0 {
+            (sum.market_value_idr / sum.nav_idr) * 100.0
+        } else {
+            0.0
+        };
+        let cash_pct = if sum.nav_idr > 0.0 {
+            (sum.cash_idr / sum.nav_idr) * 100.0
+        } else {
+            0.0
+        };
+        let mut cap_line = vec![Span::styled("Capital ", t.muted())];
+        cap_line.extend(charts::capital_bar_spans(
+            sum.market_value_idr,
+            sum.cash_idr,
+            0.0,
+            cap_bar_w,
+            t,
+        ));
+        cap_line.push(Span::styled(
+            format!("  Dep {deploy_pct:.0}% · Free {cash_pct:.0}%"),
+            t.label(),
+        ));
+        kpi_lines.push(Line::from(cap_line));
+    }
 
     f.render_widget(
-        Paragraph::new(vec![
-            Line::from(kpi_line),
-            Line::from(vec![
-                Span::styled("Realized ", t.muted()),
-                Span::styled(fmt_idr_compact(sum.realized_pnl_idr), t.label()),
-                Span::styled(" · Unrealized ", t.muted()),
-                Span::styled(fmt_idr_compact(sum.unrealized_pnl_idr), t.label()),
-                Span::styled(" · Initial ", t.muted()),
-                Span::styled(fmt_idr_compact(sum.initial_cash_idr), t.label()),
-                Span::styled(" · Mode ", t.muted()),
-                Span::styled(sum.mode.clone(), t.header()),
-            ]),
-        ])
-        .block(t.panel_card_widget("PORTFOLIO LEDGER")),
+        Paragraph::new(kpi_lines).block(t.panel_card_widget("PORTFOLIO LEDGER")),
         chunks[0],
     );
 
-    let compact = area.width < 84;
     let (left_rect, right_rect) = if compact {
         (chunks[1], None)
     } else {
         let mid = Layout::default()
             .direction(Direction::Horizontal)
             .spacing(1)
-            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
             .split(chunks[1]);
         (mid[0], Some(mid[1]))
     };
 
+    let (cands, fallback_all) = state.filtered_portfolio_candidates();
+    let cand_idx = state.portfolio_cand_idx.min(cands.len().saturating_sub(1));
+
     if sum.positions.is_empty() {
-        if state.live_signals.is_empty() {
+        if cands.is_empty() {
             let empty = vec![
                 Line::from(""),
                 Line::from(Span::styled("No open positions (100% RDN Cash).", t.header())),
@@ -3498,33 +3939,71 @@ fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 left_rect,
             );
         } else {
+            let mode_tag = if state.portfolio_buy_only {
+                if fallback_all {
+                    "0 BUY · ALL"
+                } else {
+                    "BUY-ONLY · [f] ALL"
+                }
+            } else {
+                "ALL · [f] BUY"
+            };
             let title = format!(
-                "100% CASH · LIVE ONNX CANDIDATES [{}/{}]",
-                state.portfolio_cand_idx + 1,
-                state.live_signals.len()
+                "LONG-ONLY IDX CANDIDATES [{}/{}] · {mode_tag}",
+                cand_idx + 1,
+                cands.len()
             );
             let tbl_block = t.panel_frame_widget(&title, true);
             let inner = tbl_block.inner(left_rect);
             let vp = inner.height.saturating_sub(1) as usize;
-            let (ws, we) = visible_window(state.portfolio_cand_idx, state.live_signals.len(), vp);
+            let (ws, we) = visible_window(cand_idx, cands.len(), vp);
 
-            let hdr = Row::new([
-                Cell::from("Ticker"),
-                Cell::from("Sig"),
-                Cell::from(Line::from("Price").right_aligned()),
-                Cell::from(Line::from("Score").right_aligned()),
-                Cell::from(Line::from("P(W)").right_aligned()),
-                Cell::from(Line::from("R:R").right_aligned()),
-                Cell::from("Act"),
-            ])
-            .style(t.table_header());
+            let (hdr, widths): (Row<'_>, Vec<Constraint>) = if compact {
+                (
+                    Row::new([
+                        Cell::from("Ticker"),
+                        Cell::from("Sig"),
+                        Cell::from(Line::from("Price").right_aligned()),
+                        Cell::from(Line::from("Score").right_aligned()),
+                    ])
+                    .style(t.table_header()),
+                    vec![
+                        Constraint::Min(8),
+                        Constraint::Length(6),
+                        Constraint::Length(8),
+                        Constraint::Length(6),
+                    ],
+                )
+            } else {
+                (
+                    Row::new([
+                        Cell::from("Ticker"),
+                        Cell::from("Sig"),
+                        Cell::from(Line::from("Price").right_aligned()),
+                        Cell::from(Line::from("Score").right_aligned()),
+                        Cell::from(Line::from("P(W)").right_aligned()),
+                        Cell::from(Line::from("R:R").right_aligned()),
+                        Cell::from("Act"),
+                    ])
+                    .style(t.table_header()),
+                    vec![
+                        Constraint::Length(8),
+                        Constraint::Length(6),
+                        Constraint::Length(8),
+                        Constraint::Length(6),
+                        Constraint::Length(6),
+                        Constraint::Length(5),
+                        Constraint::Min(4),
+                    ],
+                )
+            };
 
-            let rows: Vec<Row<'_>> = state.live_signals[ws..we]
+            let rows: Vec<Row<'_>> = cands[ws..we]
                 .iter()
                 .enumerate()
                 .map(|(off, s)| {
                     let idx = ws + off;
-                    let selected = idx == state.portfolio_cand_idx;
+                    let selected = idx == cand_idx;
                     let row_style = if selected {
                         t.row_selected()
                     } else if idx % 2 == 0 {
@@ -3538,99 +4017,319 @@ fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                         other => Cell::from(format!(" {other:<4} ")).style(t.warning()),
                     };
                     let tk = Line::from(vec![
-                        if selected { Span::styled("▎", t.positive()) } else { Span::raw(" ") },
+                        if selected {
+                            Span::styled("▎", t.positive())
+                        } else {
+                            Span::raw(" ")
+                        },
                         Span::styled(strip_jk(&s.ticker).to_string(), t.header()),
                     ]);
-                    Row::new([
-                        Cell::from(tk),
-                        sig_cell,
-                        Cell::from(Line::from(fmt_idr_int(s.price_idr)).right_aligned()).style(t.label()),
-                        Cell::from(Line::from(format!("{:5.1}%", s.score_pct)).right_aligned()).style(t.header()),
-                        Cell::from(Line::from(s.p_profit.map(|v| format!("{:4.1}%", v * 100.0)).unwrap_or_else(|| "--".into())).right_aligned()).style(t.label()),
-                        Cell::from(Line::from(format!("{:.2}", s.rr_ratio)).right_aligned()).style(t.label()),
-                        Cell::from(if selected { "[o]" } else { " " }).style(t.muted()),
-                    ])
-                    .style(row_style)
+                    let px_cell =
+                        Cell::from(Line::from(fmt_idr_int(s.price_idr)).right_aligned())
+                            .style(t.label());
+                    let sc_cell = Cell::from(
+                        Line::from(format!("{:5.1}%", s.score_pct)).right_aligned(),
+                    )
+                    .style(t.header());
+                    if compact {
+                        Row::new([Cell::from(tk), sig_cell, px_cell, sc_cell]).style(row_style)
+                    } else {
+                        Row::new([
+                            Cell::from(tk),
+                            sig_cell,
+                            px_cell,
+                            sc_cell,
+                            Cell::from(
+                                Line::from(
+                                    s.p_profit
+                                        .map(|v| format!("{:4.1}%", v * 100.0))
+                                        .unwrap_or_else(|| "--".into()),
+                                )
+                                .right_aligned(),
+                            )
+                            .style(t.label()),
+                            Cell::from(Line::from(format!("{:.2}", s.rr_ratio)).right_aligned())
+                                .style(t.label()),
+                            Cell::from(if selected { "[o]" } else { " " }).style(t.muted()),
+                        ])
+                        .style(row_style)
+                    }
                 })
                 .collect();
 
-            let tbl = Table::new(
-                rows,
-                [
-                    Constraint::Length(8),
-                    Constraint::Length(6),
-                    Constraint::Length(8),
-                    Constraint::Length(6),
-                    Constraint::Length(6),
-                    Constraint::Length(5),
-                    Constraint::Min(4),
-                ],
-            )
-            .column_spacing(1)
-            .header(hdr)
-            .block(tbl_block);
+            let tbl = Table::new(rows, widths)
+                .column_spacing(1)
+                .header(hdr)
+                .block(tbl_block);
             f.render_widget(tbl, left_rect);
         }
     } else {
-        let header = Row::new([
-            Cell::from("Ticker"),
-            Cell::from(Line::from("Lots").right_aligned()),
-            Cell::from(Line::from("Avg").right_aligned()),
-            Cell::from(Line::from("Last").right_aligned()),
-            Cell::from(Line::from("Mkt Val").right_aligned()),
-            Cell::from(Line::from("Unreal%").right_aligned()),
-            Cell::from(Line::from("Wt%").right_aligned()),
-            Cell::from("Sector"),
-        ])
-        .style(t.table_header());
+        let (header, widths): (Row<'_>, Vec<Constraint>) = if compact {
+            (
+                Row::new([
+                    Cell::from("Ticker"),
+                    Cell::from(Line::from("Lots").right_aligned()),
+                    Cell::from(Line::from("Last").right_aligned()),
+                    Cell::from(Line::from("Wt%").right_aligned()),
+                ])
+                .style(t.table_header()),
+                vec![
+                    Constraint::Min(8),
+                    Constraint::Length(5),
+                    Constraint::Length(8),
+                    Constraint::Length(6),
+                ],
+            )
+        } else {
+            (
+                Row::new([
+                    Cell::from("Ticker"),
+                    Cell::from(Line::from("Lots").right_aligned()),
+                    Cell::from(Line::from("Avg").right_aligned()),
+                    Cell::from(Line::from("Last").right_aligned()),
+                    Cell::from(Line::from("Mkt Val").right_aligned()),
+                    Cell::from(Line::from("Unreal%").right_aligned()),
+                    Cell::from(Line::from("Wt%").right_aligned()),
+                    Cell::from("Sector"),
+                ])
+                .style(t.table_header()),
+                vec![
+                    Constraint::Length(7),
+                    Constraint::Length(5),
+                    Constraint::Length(8),
+                    Constraint::Length(8),
+                    Constraint::Length(11),
+                    Constraint::Length(8),
+                    Constraint::Length(6),
+                    Constraint::Min(8),
+                ],
+            )
+        };
         let rows: Vec<Row<'_>> = sum
             .positions
             .iter()
             .enumerate()
             .map(|(idx, p)| {
-                Row::new([
-                    Cell::from(strip_jk(&p.ticker).to_string()).style(t.header()),
-                    Cell::from(Line::from(format!("{}", p.lots)).right_aligned()).style(t.label()),
-                    Cell::from(Line::from(fmt_idr_int(p.avg_price_idr)).right_aligned()).style(t.label()),
-                    Cell::from(Line::from(fmt_idr_int(p.last_price_idr)).right_aligned()).style(t.label()),
-                    Cell::from(Line::from(fmt_idr_compact(p.market_value_idr)).right_aligned()).style(t.label()),
-                    signed_pct_cell(Some(p.unrealized_pnl_pct), 1.0, 7, t),
-                    Cell::from(Line::from(format!("{:.1}%", p.weight_pct)).right_aligned()).style(t.label()),
-                    Cell::from(short_str(&p.sector, 14)).style(t.muted()),
-                ])
-                .style(if idx % 2 == 0 { t.row_even() } else { t.row_odd() })
+                let row_st = if idx % 2 == 0 { t.row_even() } else { t.row_odd() };
+                if compact {
+                    Row::new([
+                        Cell::from(strip_jk(&p.ticker).to_string()).style(t.header()),
+                        Cell::from(Line::from(format!("{}", p.lots)).right_aligned())
+                            .style(t.label()),
+                        Cell::from(Line::from(fmt_idr_int(p.last_price_idr)).right_aligned())
+                            .style(t.label()),
+                        Cell::from(Line::from(format!("{:.1}%", p.weight_pct)).right_aligned())
+                            .style(t.label()),
+                    ])
+                    .style(row_st)
+                } else {
+                    Row::new([
+                        Cell::from(strip_jk(&p.ticker).to_string()).style(t.header()),
+                        Cell::from(Line::from(format!("{}", p.lots)).right_aligned())
+                            .style(t.label()),
+                        Cell::from(Line::from(fmt_idr_int(p.avg_price_idr)).right_aligned())
+                            .style(t.label()),
+                        Cell::from(Line::from(fmt_idr_int(p.last_price_idr)).right_aligned())
+                            .style(t.label()),
+                        Cell::from(Line::from(fmt_idr_compact(p.market_value_idr)).right_aligned())
+                            .style(t.label()),
+                        signed_pct_cell(Some(p.unrealized_pnl_pct), 1.0, 7, t),
+                        Cell::from(Line::from(format!("{:.1}%", p.weight_pct)).right_aligned())
+                            .style(t.label()),
+                        Cell::from(short_str(&p.sector, 14)).style(t.muted()),
+                    ])
+                    .style(row_st)
+                }
             })
             .collect();
         let hold_title = format!("HOLDINGS [{}]", sum.positions.len());
-        let tbl = Table::new(
-            rows,
-            [
-                Constraint::Length(7),
-                Constraint::Length(5),
-                Constraint::Length(8),
-                Constraint::Length(8),
-                Constraint::Length(11),
-                Constraint::Length(8),
-                Constraint::Length(6),
-                Constraint::Min(8),
-            ],
-        )
-        .column_spacing(1)
-        .header(header)
-        .block(t.panel_frame_widget(&hold_title, true));
+        let tbl = Table::new(rows, widths)
+            .column_spacing(1)
+            .header(header)
+            .block(t.panel_frame_widget(&hold_title, true));
         f.render_widget(tbl, left_rect);
     }
 
     if let Some(r_rect) = right_rect {
-        let max_sec_pct = (state.app.config.risk.max_sector_pct * 100.0).max(1.0);
-        let max_pos_pct = state.app.config.risk.max_position_pct * 100.0;
+        let r_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .spacing(1)
+            .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+            .split(r_rect);
+
+        let cfg = &state.app.config;
+        let max_pos_pct = cfg.risk.max_position_pct * 100.0;
+        let rt_fee_pct = (cfg.commission_buy_pct
+            + cfg.commission_sell_pct
+            + cfg.sell_tax_pct
+            + 2.0 * cfg.bei_levy_pct)
+            * 100.0;
+        let iw = r_chunks[0].width.saturating_sub(2) as usize;
+        let meter_w = iw.saturating_sub(8).clamp(8, 28);
+
+        // Right Top: Trade Sizer & Risk Preview
+        let mut sz_lines = Vec::new();
+        if sum.positions.is_empty() {
+            if let Some(sig) = cands.get(cand_idx).copied() {
+                let sz = compute_idx_sizing(
+                    sum.nav_idr,
+                    sum.cash_idr,
+                    sig.price_idr,
+                    sig.stop_loss_idr,
+                    sig.take_profit_idr,
+                    cfg,
+                );
+                let mut hdr = split_ticker_spans(&sig.ticker, t);
+                hdr.push(Span::raw("  "));
+                hdr.push(Span::styled(
+                    format!(" {} ", sig.signal),
+                    if sig.signal == "BUY" {
+                        t.badge_positive()
+                    } else if sig.signal == "SELL" {
+                        t.badge_negative()
+                    } else {
+                        t.provenance_research()
+                    },
+                ));
+                hdr.push(Span::styled(
+                    format!("  Rp {}", fmt_idr_int(sig.price_idr)),
+                    t.header(),
+                ));
+                sz_lines.push(Line::from(hdr));
+
+                if sz.max_lots == 0 {
+                    sz_lines.push(Line::from(Span::styled(
+                        "Max Lots: 0 lots (cap/cash too low for 1 lot + fee)",
+                        t.warning(),
+                    )));
+                } else {
+                    sz_lines.push(Line::from(vec![
+                        Span::styled("Max Lots  ", t.muted()),
+                        Span::styled(
+                            format!("{} lot", sz.max_lots),
+                            t.header(),
+                        ),
+                        Span::styled(
+                            format!(" ({} sh · {})", sz.max_lots * LOT_SIZE, fmt_idr_compact(sz.notional_idr)),
+                            t.label(),
+                        ),
+                    ]));
+                }
+                sz_lines.push(Line::from(vec![
+                    Span::styled("Risk->SL  ", t.muted()),
+                    Span::styled("▼", t.negative_glyph()),
+                    Span::styled(
+                        format!("{} ({:.2}% NAV)", fmt_idr_compact(sz.risk_sl_idr), sz.risk_nav_pct),
+                        t.label(),
+                    ),
+                ]));
+                sz_lines.push(Line::from(vec![
+                    Span::styled("Target TP ", t.muted()),
+                    Span::styled(
+                        format!("▲{} · R:R {:.2}x", fmt_idr_compact(sz.tp_gain_idr), sig.rr_ratio),
+                        t.positive(),
+                    ),
+                ]));
+                sz_lines.push(Line::from(Span::styled(
+                    format!("BEI Breakeven +{:.2}% (cap {max_pos_pct:.0}% NAV)", sz.rt_fee_pct),
+                    t.muted(),
+                )));
+                sz_lines.push(Line::from(charts::render_range_meter_spans(
+                    sig.stop_loss_idr,
+                    sig.price_idr,
+                    sig.take_profit_idr,
+                    meter_w,
+                    "SL",
+                    "TP",
+                    t,
+                )));
+                sz_lines.push(Line::from(Span::styled(
+                    format!(
+                        "SL Rp {} · TP Rp {} · [o] Ticket",
+                        fmt_idr_int(sig.stop_loss_idr),
+                        fmt_idr_int(sig.take_profit_idr)
+                    ),
+                    t.muted(),
+                )));
+            } else {
+                sz_lines.push(Line::from(Span::styled(
+                    "No candidate selected. Press [2] SCAN or [o] for manual ticket.",
+                    t.muted(),
+                )));
+            }
+        } else if let Some(top_pos) = sum
+            .positions
+            .iter()
+            .max_by(|a, b| a.market_value_idr.partial_cmp(&b.market_value_idr).unwrap_or(std::cmp::Ordering::Equal))
+        {
+            let mut hdr = split_ticker_spans(&top_pos.ticker, t);
+            hdr.push(Span::styled(
+                format!("  {} lots · Top Holding", top_pos.lots),
+                t.muted(),
+            ));
+            sz_lines.push(Line::from(hdr));
+            sz_lines.push(Line::from(vec![
+                Span::styled("Basis     ", t.muted()),
+                Span::styled(fmt_idr_compact(top_pos.cost_basis_idr), t.label()),
+                Span::styled(" -> ", t.muted()),
+                Span::styled(fmt_idr_compact(top_pos.market_value_idr), t.header()),
+            ]));
+            let mut upl = vec![Span::styled("Unreal    ", t.muted())];
+            let pos_up = top_pos.unrealized_pnl_idr >= 0.0;
+            if !pos_up {
+                upl.push(Span::styled("▼", t.negative_glyph()));
+            }
+            upl.push(Span::styled(
+                format!("{} ", fmt_idr_compact(top_pos.unrealized_pnl_idr)),
+                if pos_up { t.positive() } else { t.label() },
+            ));
+            upl.extend(signed_pct_spans(Some(top_pos.unrealized_pnl_pct), 1.0, 2, false, t));
+            sz_lines.push(Line::from(upl));
+            let wt_util = (top_pos.weight_pct / max_pos_pct.max(1.0)) * 100.0;
+            let wt_st = if wt_util >= 100.0 {
+                t.negative_glyph()
+            } else if wt_util >= 80.0 {
+                t.warning()
+            } else {
+                t.positive()
+            };
+            let mut wt_line = vec![
+                Span::styled("Weight    ", t.muted()),
+                Span::styled(format!("{:.1}%/{:.0}% ", top_pos.weight_pct, max_pos_pct), t.label()),
+            ];
+            wt_line.extend(charts::gauge_bar_spans(
+                wt_util,
+                iw.saturating_sub(24).clamp(6, 16),
+                wt_st,
+                t.track_style(),
+            ));
+            sz_lines.push(Line::from(wt_line));
+            let est_exit_fee = top_pos.market_value_idr
+                * (cfg.commission_sell_pct + cfg.sell_tax_pct + cfg.bei_levy_pct);
+            sz_lines.push(Line::from(Span::styled(
+                format!(
+                    "Est Exit Fee {} · RT Drag +{rt_fee_pct:.2}%",
+                    fmt_idr_compact(est_exit_fee)
+                ),
+                t.muted(),
+            )));
+        }
+        f.render_widget(
+            Paragraph::new(sz_lines)
+                .block(t.panel_card_widget("TRADE SIZER & RISK PREVIEW"))
+                .wrap(Wrap { trim: false }),
+            r_chunks[0],
+        );
+
+        // Right Bottom: Guardrails, Sector Exposure & Drift Alerts
+        let max_sec_pct = (cfg.risk.max_sector_pct * 100.0).max(1.0);
         let mut by_sector: BTreeMap<String, f64> = BTreeMap::new();
         for p in &sum.positions {
             *by_sector.entry(p.sector.clone()).or_insert(0.0) += p.weight_pct;
         }
         let rs = &state.risk_status;
-        let iw = r_rect.width.saturating_sub(2) as usize;
-        let gauge_w = iw.saturating_sub(22).clamp(6, 16);
+        let iw_b = r_chunks[1].width.saturating_sub(2) as usize;
+        let gauge_w = iw_b.saturating_sub(23).clamp(6, 16);
 
         let mut ks_line = vec![Span::styled("Kill-Switch ", t.muted())];
         if rs.kill_switch_active {
@@ -3674,11 +4373,14 @@ fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         dl_line.extend(charts::gauge_bar_spans(dl_util, gauge_w, dl_st, t.track_style()));
         sec_lines.push(Line::from(dl_line));
 
-        sec_lines.push(t.section_divider(&format!("SECTOR EXPOSURE (CAP {:.0}%)", max_sec_pct), iw));
+        sec_lines.push(t.section_divider(&format!("SECTORS (CAP {:.0}%)", max_sec_pct), iw_b));
         if by_sector.is_empty() {
-            sec_lines.push(Line::from(Span::styled("100% RDN Cash · 0% sector risk", t.muted())));
+            sec_lines.push(Line::from(Span::styled(
+                "100% RDN Cash · 0% sector risk",
+                t.muted(),
+            )));
         } else {
-            for (sec, wt) in by_sector.into_iter().take(4) {
+            for (sec, wt) in by_sector.into_iter().take(2) {
                 let util = (wt / max_sec_pct) * 100.0;
                 let bar_st = if util >= 100.0 {
                     t.negative_glyph()
@@ -3696,38 +4398,50 @@ fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             }
         }
 
-        sec_lines.push(t.section_divider("ACCOUNT GUARDRAILS & IDX FEES", iw));
-        sec_lines.push(Line::from(Span::styled(
-            format!("Max Pos {max_pos_pct:.0}% · Max Sec {max_sec_pct:.0}% · DD Stop -{dd_lim:.0}%"),
-            t.label(),
-        )));
-        sec_lines.push(Line::from(Span::styled(
-            format!(
-                "Buy {:.2}% · Sell {:.2}% · Tax {:.2}% · BEI {:.3}%",
-                state.app.config.commission_buy_pct * 100.0,
-                state.app.config.commission_sell_pct * 100.0,
-                state.app.config.sell_tax_pct * 100.0,
-                state.app.config.bei_levy_pct * 100.0
-            ),
-            t.muted(),
-        )));
+        sec_lines.push(t.section_divider("DRIFT ALERTS", iw_b));
+        if sum.drift_alerts.is_empty() {
+            sec_lines.push(Line::from(Span::styled(
+                "0 drift alerts · within policy",
+                t.positive(),
+            )));
+        } else {
+            for al in sum.drift_alerts.iter().take(2) {
+                let sev_st = if al.severity.eq_ignore_ascii_case("CRITICAL")
+                    || al.severity.eq_ignore_ascii_case("HIGH")
+                {
+                    t.badge_negative()
+                } else {
+                    t.warning()
+                };
+                sec_lines.push(Line::from(vec![
+                    Span::styled(format!(" {} ", short_str(&al.severity, 6)), sev_st),
+                    Span::styled(
+                        format!(" {}: {}", short_str(&al.code, 10), short_str(&al.message.replace('—', "-"), iw_b.saturating_sub(20).max(8))),
+                        t.label(),
+                    ),
+                ]));
+            }
+        }
 
         f.render_widget(
-            Paragraph::new(sec_lines).block(t.panel_card_widget("RISK & ACCOUNT GUARDRAILS")),
-            r_rect,
+            Paragraph::new(sec_lines)
+                .block(t.panel_card_widget("GUARDRAILS, SECTORS & DRIFT"))
+                .wrap(Wrap { trim: false }),
+            r_chunks[1],
         );
     }
 
+    if !show_fills {
+        return;
+    }
+
     if state.recent_fills.is_empty() {
-        let empty_fills = vec![
-            Line::from(""),
-            Line::from(Span::styled(
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
                 "No executed fills yet. Select a candidate above and press [o] to preview an order.",
                 t.muted(),
-            )),
-        ];
-        f.render_widget(
-            Paragraph::new(empty_fills).block(t.panel_card_widget("RECENT FILLS [0]")),
+            )))
+            .block(t.panel_card_widget("RECENT FILLS [0]")),
             chunks[2],
         );
     } else {
@@ -3787,29 +4501,111 @@ fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
 fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let t = &state.theme;
-    let arena_h = if area.height >= 40 { 9 } else { 7 };
+    let show_folds = area.height >= 18;
+    let show_verdict = area.width >= 110;
+    let arena_h = if area.height >= 42 {
+        10
+    } else if show_folds {
+        8
+    } else {
+        6
+    };
+    let folds_h = if !show_folds {
+        0
+    } else if area.height >= 42 {
+        10
+    } else {
+        7
+    };
+
+    let mut v_constraints = vec![Constraint::Length(arena_h), Constraint::Min(6)];
+    if show_folds {
+        v_constraints.push(Constraint::Length(folds_h));
+    }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .spacing(1)
-        .constraints([
-            Constraint::Length(arena_h),
-            Constraint::Min(9),
-            Constraint::Length(8),
-        ])
+        .constraints(v_constraints)
         .split(area);
 
-    let arena_hdr = Row::new([
-        Cell::from("Strategy"),
-        Cell::from("Track"),
-        Cell::from("Status"),
-        Cell::from(Line::from("Return").right_aligned()),
-        Cell::from(Line::from("CAGR").right_aligned()),
-        Cell::from(Line::from("Sharpe").right_aligned()),
-        Cell::from(Line::from("MaxDD").right_aligned()),
-        Cell::from(Line::from("Win%").right_aligned()),
-        Cell::from(Line::from("Trades").right_aligned()),
-    ])
-    .style(t.table_header());
+    let (arena_rect, verdict_rect) = if show_verdict {
+        let top = Layout::default()
+            .direction(Direction::Horizontal)
+            .spacing(1)
+            .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
+            .split(chunks[0]);
+        (top[0], Some(top[1]))
+    } else {
+        (chunks[0], None)
+    };
+
+    let arena_wide = arena_rect.width >= 96;
+    let arena_compact = arena_rect.width < 64;
+    let (arena_hdr, arena_widths): (Row<'_>, Vec<Constraint>) = if arena_compact {
+        (
+            Row::new([
+                Cell::from("Strategy"),
+                Cell::from(Line::from("Ret").right_aligned()),
+                Cell::from(Line::from("MaxDD").right_aligned()),
+                Cell::from(Line::from("Trd").right_aligned()),
+            ])
+            .style(t.table_header()),
+            vec![
+                Constraint::Min(12),
+                Constraint::Length(8),
+                Constraint::Length(8),
+                Constraint::Length(5),
+            ],
+        )
+    } else if arena_wide {
+        (
+            Row::new([
+                Cell::from("Strategy"),
+                Cell::from("Track"),
+                Cell::from("Status"),
+                Cell::from(Line::from("Return").right_aligned()),
+                Cell::from(Line::from("CAGR").right_aligned()),
+                Cell::from(Line::from("Sharpe").right_aligned()),
+                Cell::from(Line::from("MaxDD").right_aligned()),
+                Cell::from(Line::from("Win%").right_aligned()),
+                Cell::from(Line::from("Trades").right_aligned()),
+            ])
+            .style(t.table_header()),
+            vec![
+                Constraint::Length(31),
+                Constraint::Length(10),
+                Constraint::Length(6),
+                Constraint::Length(9),
+                Constraint::Length(8),
+                Constraint::Length(6),
+                Constraint::Length(9),
+                Constraint::Length(6),
+                Constraint::Min(6),
+            ],
+        )
+    } else {
+        (
+            Row::new([
+                Cell::from("Strategy"),
+                Cell::from("Trk"),
+                Cell::from(Line::from("Return").right_aligned()),
+                Cell::from(Line::from("Shrp").right_aligned()),
+                Cell::from(Line::from("MaxDD").right_aligned()),
+                Cell::from(Line::from("Win%").right_aligned()),
+                Cell::from(Line::from("Trd").right_aligned()),
+            ])
+            .style(t.table_header()),
+            vec![
+                Constraint::Min(18),
+                Constraint::Length(4),
+                Constraint::Length(8),
+                Constraint::Length(5),
+                Constraint::Length(8),
+                Constraint::Length(6),
+                Constraint::Length(6),
+            ],
+        )
+    };
 
     let arena_rows: Vec<Row<'_>> = state
         .arena_entries
@@ -3832,65 +4628,221 @@ fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 t.label()
             };
             let dd_cell = if a.max_drawdown_pct.abs() < 0.005 {
-                Cell::from(Line::from(format!("{:.2}%", a.max_drawdown_pct)).right_aligned()).style(t.label())
+                Cell::from(Line::from(format!("{:.1}%", a.max_drawdown_pct)).right_aligned())
+                    .style(t.label())
             } else {
                 Cell::from(
                     Line::from(vec![
                         Span::styled("▼", t.negative_glyph()),
-                        Span::styled(format!("{:.2}%", a.max_drawdown_pct), t.label()),
+                        Span::styled(format!("{:.1}%", a.max_drawdown_pct), t.label()),
                     ])
                     .right_aligned(),
                 )
             };
+            let max_lbl = if arena_wide {
+                29
+            } else if arena_compact {
+                14
+            } else {
+                21
+            };
             let lbl_line = Line::from(vec![
-                if selected { Span::styled("▎", t.positive()) } else { Span::raw(" ") },
-                Span::styled(short_str(&a.label, 31), t.header()),
+                if selected {
+                    Span::styled("▎", t.positive())
+                } else {
+                    Span::raw(" ")
+                },
+                Span::styled(short_str(&a.label, max_lbl), t.header()),
             ]);
-            Row::new([
-                Cell::from(lbl_line),
-                Cell::from(a.track.to_uppercase()).style(track_st),
-                Cell::from(if a.available { "READY" } else { "N/A" }).style(if a.available { t.label() } else { t.muted() }),
-                signed_pct_cell(Some(a.total_return_pct), 1.0, 8, t),
-                Cell::from(Line::from(format!("{:+.2}%", a.cagr_pct)).right_aligned()).style(t.label()),
-                Cell::from(Line::from(format!("{:.2}", a.sharpe)).right_aligned()).style(t.label()),
-                dd_cell,
-                Cell::from(Line::from(format!("{:.1}%", a.win_rate)).right_aligned()).style(t.label()),
-                Cell::from(Line::from(fmt_idr_int(a.n_trades as f64)).right_aligned()).style(t.muted()),
-            ])
-            .style(row_style)
+            if arena_compact {
+                Row::new([
+                    Cell::from(lbl_line),
+                    signed_pct_cell(Some(a.total_return_pct), 1.0, 7, t),
+                    dd_cell,
+                    Cell::from(Line::from(fmt_idr_int(a.n_trades as f64)).right_aligned())
+                        .style(t.muted()),
+                ])
+                .style(row_style)
+            } else if arena_wide {
+                Row::new([
+                    Cell::from(lbl_line),
+                    Cell::from(a.track.to_uppercase()).style(track_st),
+                    Cell::from(if a.available { "READY" } else { "N/A" })
+                        .style(if a.available { t.label() } else { t.muted() }),
+                    signed_pct_cell(Some(a.total_return_pct), 1.0, 8, t),
+                    Cell::from(Line::from(format!("{:+.1}%", a.cagr_pct)).right_aligned())
+                        .style(t.label()),
+                    Cell::from(Line::from(format!("{:.2}", a.sharpe)).right_aligned())
+                        .style(t.label()),
+                    dd_cell,
+                    Cell::from(Line::from(format!("{:.1}%", a.win_rate)).right_aligned())
+                        .style(t.label()),
+                    Cell::from(Line::from(fmt_idr_int(a.n_trades as f64)).right_aligned())
+                        .style(t.muted()),
+                ])
+                .style(row_style)
+            } else {
+                let trk_short = match a.track.as_str() {
+                    "production" => "PROD",
+                    "research" => "RES",
+                    _ => "BASE",
+                };
+                Row::new([
+                    Cell::from(lbl_line),
+                    Cell::from(trk_short).style(track_st),
+                    signed_pct_cell(Some(a.total_return_pct), 1.0, 7, t),
+                    Cell::from(Line::from(format!("{:.2}", a.sharpe)).right_aligned())
+                        .style(t.label()),
+                    dd_cell,
+                    Cell::from(Line::from(format!("{:.1}%", a.win_rate)).right_aligned())
+                        .style(t.label()),
+                    Cell::from(Line::from(fmt_idr_int(a.n_trades as f64)).right_aligned())
+                        .style(t.muted()),
+                ])
+                .style(row_style)
+            }
         })
         .collect();
 
-    let arena_tbl = Table::new(
-        arena_rows,
-        [
-            Constraint::Length(33),
-            Constraint::Length(10),
-            Constraint::Length(6),
-            Constraint::Length(9),
-            Constraint::Length(8),
-            Constraint::Length(6),
-            Constraint::Length(9),
-            Constraint::Length(6),
-            Constraint::Min(7),
-        ],
-    )
-    .column_spacing(1)
-    .header(arena_hdr)
-    .block(t.panel_frame_widget("WALK-FORWARD ARENA", true));
-    f.render_widget(arena_tbl, chunks[0]);
+    let arena_tbl = Table::new(arena_rows, arena_widths)
+        .column_spacing(1)
+        .header(arena_hdr)
+        .block(t.panel_frame_widget("WALK-FORWARD ARENA", true));
+    f.render_widget(arena_tbl, arena_rect);
+
+    if let Some(v_rect) = verdict_rect {
+        let mut lines = Vec::new();
+        if let Some(sel) = state.arena_entries.get(state.arena_selected_idx) {
+            let (badge_txt, badge_st) = if sel.track == "research" {
+                (" RESEARCH ONLY ", t.provenance_research())
+            } else if sel.track == "production" {
+                (" PRODUCTION ", t.badge_positive())
+            } else {
+                (" BASELINE ", t.badge_muted())
+            };
+            lines.push(Line::from(vec![
+                Span::styled(badge_txt, badge_st),
+                Span::styled(format!("  {}", short_str(&sel.label, 22)), t.header()),
+            ]));
+            if let Some(ref rep) = state.backtest_report {
+                let start_eq = rep
+                    .equity_curve
+                    .first()
+                    .map(|p| p.equity_idr)
+                    .unwrap_or(100_000_000.0);
+                let end_eq = rep
+                    .equity_curve
+                    .last()
+                    .map(|p| p.equity_idr)
+                    .unwrap_or(start_eq);
+                let net_pnl = end_eq - start_eq;
+                let peak_eq = rep
+                    .equity_curve
+                    .iter()
+                    .map(|p| p.equity_idr)
+                    .fold(start_eq, f64::max);
+                let worst_dd_rp = peak_eq * (rep.metrics.max_drawdown_pct.abs() / 100.0);
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{} -> {} ", fmt_idr_compact(start_eq), fmt_idr_compact(end_eq)),
+                        t.header(),
+                    ),
+                    Span::styled(
+                        format!("({}{})", if net_pnl >= 0.0 { "+" } else { "" }, fmt_idr_compact(net_pnl)),
+                        if net_pnl >= 0.0 { t.positive() } else { t.label() },
+                    ),
+                ]));
+
+                if let Some((bm_ret, alpha)) = compute_benchmark_alpha(rep) {
+                    let mut al_line = vec![Span::styled("Bench (EW) ", t.muted())];
+                    al_line.extend(signed_pct_spans(Some(bm_ret), 1.0, 1, false, t));
+                    al_line.push(Span::styled(" · Alpha ", t.muted()));
+                    al_line.extend(signed_pct_spans(Some(alpha), 1.0, 1, false, t));
+                    lines.push(Line::from(al_line));
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        "Bench (EW) -- · Alpha --",
+                        t.muted(),
+                    )));
+                }
+
+                let pos_folds = rep.folds.iter().filter(|fl| fl.total_return_pct > 0.0).count();
+                lines.push(Line::from(vec![
+                    Span::styled("Worst DD ", t.muted()),
+                    Span::styled("▼", t.negative_glyph()),
+                    Span::styled(
+                        format!(
+                            "{:.1}% (~{}) · {}/{} pos",
+                            rep.metrics.max_drawdown_pct,
+                            fmt_idr_compact(worst_dd_rp),
+                            pos_folds,
+                            rep.folds.len()
+                        ),
+                        t.label(),
+                    ),
+                ]));
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "Sortino {:.2} · PF {} · J {:.2}",
+                        rep.metrics.sortino_ratio,
+                        rep.metrics
+                            .profit_factor
+                            .map(|v| format!("{v:.2}"))
+                            .unwrap_or_else(|| "--".into()),
+                        rep.metrics.j_value
+                    ),
+                    t.muted(),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "Press [r] to run curve & compute Rp outcome",
+                    t.muted(),
+                )));
+            }
+            if sel.n_trades == 0 {
+                let max_d = state.market_date_range.1.as_deref().unwrap_or("--");
+                let reason = if !sel.notes.trim().is_empty() {
+                    short_str(&sel.notes.replace('—', "-"), v_rect.width.saturating_sub(4) as usize)
+                } else if sel.track == "research" {
+                    format!("0 trades: live DB ends {max_d} before replay")
+                } else {
+                    "0 trades: no overlapping signals triggered".into()
+                };
+                lines.push(Line::from(Span::styled(reason, t.warning())));
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Press [r] to run arena strategies.",
+                t.muted(),
+            )));
+        }
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(t.panel_card_widget("STRATEGY VERDICT"))
+                .wrap(Wrap { trim: false }),
+            v_rect,
+        );
+    }
 
     if let Some(ref rep) = state.backtest_report {
         let m = &rep.metrics;
         let chart_title = format!(
-            "EQUITY vs BENCHMARK ({}) · Ret {:+.2}% · Sharpe {:.2} · MaxDD {:.2}% · Trades {}",
+            "EQUITY vs BENCH (EW) ({}) · Ret {:+.2}% · Sharpe {:.2} · MaxDD {:.2}% · Trades {}",
             rep.strategy.to_uppercase(),
             m.total_return_pct,
             m.sharpe_ratio,
             m.max_drawdown_pct,
             fmt_idr_int(m.n_trades as f64)
         );
-        charts::render_equity_drawdown_chart(f, chunks[1], &chart_title, &rep.equity_curve, &rep.benchmark_curve, t, false);
+        charts::render_equity_drawdown_chart(
+            f,
+            chunks[1],
+            &chart_title,
+            &rep.equity_curve,
+            &rep.benchmark_curve,
+            t,
+            false,
+        );
     } else {
         f.render_widget(
             Paragraph::new(" No backtest curve loaded. Press [r] to run selected strategy.")
@@ -3900,12 +4852,16 @@ fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         );
     }
 
-    let wide_bt = area.width >= 135;
-    let (folds_rect, info_rect) = if wide_bt {
+    if !show_folds {
+        return;
+    }
+
+    let split_folds = area.width >= 120;
+    let (folds_rect, bars_rect) = if split_folds {
         let b = Layout::default()
             .direction(Direction::Horizontal)
             .spacing(1)
-            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
             .split(chunks[2]);
         (b[0], Some(b[1]))
     } else {
@@ -3913,66 +4869,143 @@ fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     };
 
     if let Some(ref rep) = state.backtest_report {
-        let fold_hdr = Row::new([
-            Cell::from("Fold"),
-            Cell::from("Start"),
-            Cell::from("End"),
-            Cell::from(Line::from("Bars").right_aligned()),
-            Cell::from(Line::from("Return").right_aligned()),
-            Cell::from(Line::from("MaxDD").right_aligned()),
-            Cell::from(Line::from("Sharpe").right_aligned()),
-            Cell::from(Line::from("Trades").right_aligned()),
-            Cell::from(Line::from("Win%").right_aligned()),
-        ])
-        .style(t.table_header());
+        let (fold_hdr, fold_widths): (Row<'_>, Vec<Constraint>) = if split_folds {
+            (
+                Row::new([
+                    Cell::from("Fold"),
+                    Cell::from("Start"),
+                    Cell::from("End"),
+                    Cell::from(Line::from("Return").right_aligned()),
+                    Cell::from(Line::from("MaxDD").right_aligned()),
+                    Cell::from(Line::from("Shrp").right_aligned()),
+                    Cell::from(Line::from("Trd").right_aligned()),
+                ])
+                .style(t.table_header()),
+                vec![
+                    Constraint::Length(6),
+                    Constraint::Length(10),
+                    Constraint::Length(10),
+                    Constraint::Length(8),
+                    Constraint::Length(8),
+                    Constraint::Length(6),
+                    Constraint::Min(4),
+                ],
+            )
+        } else {
+            (
+                Row::new([
+                    Cell::from("Fold"),
+                    Cell::from("Start"),
+                    Cell::from("End"),
+                    Cell::from(Line::from("Bars").right_aligned()),
+                    Cell::from(Line::from("Return").right_aligned()),
+                    Cell::from(Line::from("MaxDD").right_aligned()),
+                    Cell::from(Line::from("Sharpe").right_aligned()),
+                    Cell::from(Line::from("Trades").right_aligned()),
+                ])
+                .style(t.table_header()),
+                vec![
+                    Constraint::Length(6),
+                    Constraint::Length(10),
+                    Constraint::Length(10),
+                    Constraint::Length(5),
+                    Constraint::Length(8),
+                    Constraint::Length(8),
+                    Constraint::Length(6),
+                    Constraint::Min(5),
+                ],
+            )
+        };
         let fold_rows: Vec<Row<'_>> = rep
             .folds
             .iter()
             .enumerate()
             .map(|(idx, fl)| {
                 let dd_cell = if fl.max_drawdown_pct.abs() < 0.005 {
-                    Cell::from(Line::from(format!("{:.2}%", fl.max_drawdown_pct)).right_aligned()).style(t.label())
+                    Cell::from(Line::from(format!("{:.1}%", fl.max_drawdown_pct)).right_aligned())
+                        .style(t.label())
                 } else {
                     Cell::from(
                         Line::from(vec![
                             Span::styled("▼", t.negative_glyph()),
-                            Span::styled(format!("{:.2}%", fl.max_drawdown_pct), t.label()),
+                            Span::styled(format!("{:.1}%", fl.max_drawdown_pct), t.label()),
                         ])
                         .right_aligned(),
                     )
                 };
-                Row::new([
-                    Cell::from(format!("Fold {}", fl.fold_id)).style(t.header()),
-                    Cell::from(fl.start_date.clone()).style(t.label()),
-                    Cell::from(fl.end_date.clone()).style(t.label()),
-                    Cell::from(Line::from(format!("{}", fl.n_bars)).right_aligned()).style(t.muted()),
-                    signed_pct_cell(Some(fl.total_return_pct), 1.0, 8, t),
-                    dd_cell,
-                    Cell::from(Line::from(format!("{:.2}", fl.sharpe)).right_aligned()).style(t.label()),
-                    Cell::from(Line::from(format!("{}", fl.n_trades)).right_aligned()).style(t.label()),
-                    Cell::from(Line::from(format!("{:.1}%", fl.win_rate)).right_aligned()).style(t.label()),
-                ])
-                .style(if idx % 2 == 0 { t.row_even() } else { t.row_odd() })
+                let row_st = if idx % 2 == 0 { t.row_even() } else { t.row_odd() };
+                if split_folds {
+                    Row::new([
+                        Cell::from(format!("F{}", fl.fold_id)).style(t.header()),
+                        Cell::from(fl.start_date.clone()).style(t.label()),
+                        Cell::from(fl.end_date.clone()).style(t.label()),
+                        signed_pct_cell(Some(fl.total_return_pct), 1.0, 7, t),
+                        dd_cell,
+                        Cell::from(Line::from(format!("{:.2}", fl.sharpe)).right_aligned())
+                            .style(t.label()),
+                        Cell::from(Line::from(format!("{}", fl.n_trades)).right_aligned())
+                            .style(t.label()),
+                    ])
+                    .style(row_st)
+                } else {
+                    Row::new([
+                        Cell::from(format!("F{}", fl.fold_id)).style(t.header()),
+                        Cell::from(fl.start_date.clone()).style(t.label()),
+                        Cell::from(fl.end_date.clone()).style(t.label()),
+                        Cell::from(Line::from(format!("{}", fl.n_bars)).right_aligned())
+                            .style(t.muted()),
+                        signed_pct_cell(Some(fl.total_return_pct), 1.0, 7, t),
+                        dd_cell,
+                        Cell::from(Line::from(format!("{:.2}", fl.sharpe)).right_aligned())
+                            .style(t.label()),
+                        Cell::from(Line::from(format!("{}", fl.n_trades)).right_aligned())
+                            .style(t.label()),
+                    ])
+                    .style(row_st)
+                }
             })
             .collect();
-        let fold_tbl = Table::new(
-            fold_rows,
-            [
-                Constraint::Length(7),
-                Constraint::Length(11),
-                Constraint::Length(11),
-                Constraint::Length(5),
-                Constraint::Length(9),
-                Constraint::Length(9),
-                Constraint::Length(7),
-                Constraint::Length(7),
-                Constraint::Min(6),
-            ],
-        )
-        .column_spacing(1)
-        .header(fold_hdr)
-        .block(t.panel_card_widget("WALK-FORWARD FOLDS"));
+        let fold_tbl = Table::new(fold_rows, fold_widths)
+            .column_spacing(1)
+            .header(fold_hdr)
+            .block(t.panel_card_widget("WALK-FORWARD FOLDS"));
         f.render_widget(fold_tbl, folds_rect);
+
+        if let Some(b_rect) = bars_rect {
+            let max_abs = rep
+                .folds
+                .iter()
+                .map(|fl| fl.total_return_pct.abs())
+                .fold(0.0_f64, f64::max)
+                .max(1.0);
+            let iw = b_rect.width.saturating_sub(2) as usize;
+            let lbl_w = 6;
+            let half_w = iw.saturating_sub(lbl_w + 11).div_ceil(2).clamp(3, 14);
+            let max_rows = b_rect.height.saturating_sub(1) as usize;
+            let bar_lines: Vec<Line<'_>> = if rep.folds.is_empty() {
+                vec![Line::from(Span::styled("No walk-forward folds yet.", t.muted()))]
+            } else {
+                rep.folds
+                    .iter()
+                    .take(max_rows)
+                    .map(|fl| {
+                        charts::signed_bar_line(
+                            &format!("Fold {}", fl.fold_id),
+                            fl.total_return_pct,
+                            max_abs,
+                            "%",
+                            lbl_w,
+                            half_w,
+                            t,
+                        )
+                    })
+                    .collect()
+            };
+            f.render_widget(
+                Paragraph::new(bar_lines).block(t.panel_card_widget("FOLD RETURN BARS")),
+                b_rect,
+            );
+        }
     } else {
         f.render_widget(
             Paragraph::new(" No walk-forward folds yet. Press [r] to run selected strategy.")
@@ -3980,84 +5013,191 @@ fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 .block(t.panel_card_widget("WALK-FORWARD FOLDS")),
             folds_rect,
         );
-    }
-
-    if let Some(i_rect) = info_rect {
-        let mut lines = Vec::new();
-        if let Some(sel) = state.arena_entries.get(state.arena_selected_idx) {
-            lines.push(Line::from(vec![
-                Span::styled(sel.label.clone(), t.header()),
-                Span::raw("  "),
-                Span::styled(
-                    format!(" {} ", sel.track.to_uppercase()),
-                    if sel.track == "research" { t.provenance_research() } else { t.badge_muted() },
-                ),
-            ]));
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "Sortino {:.2} · Profit Factor {:.2} · Trades {}",
-                    sel.sortino,
-                    sel.profit_factor,
-                    fmt_idr_int(sel.n_trades as f64)
-                ),
-                t.label(),
-            )));
-            let note_txt = if sel.notes.is_empty() {
-                if sel.n_trades == 0 {
-                    "No overlapping price bars or signals triggered.".to_string()
-                } else {
-                    "Press [r] to replay or [e] to export Spotify Dark HTML report.".to_string()
-                }
-            } else {
-                sel.notes.replace('—', "-")
-            };
-            lines.push(Line::from(Span::styled(note_txt, t.muted())));
-        } else {
-            lines.push(Line::from(Span::styled(
-                "Press [r] to run arena strategies.",
-                t.muted(),
-            )));
+        if let Some(b_rect) = bars_rect {
+            f.render_widget(
+                Paragraph::new(" Press [r] to compute fold distribution.")
+                    .style(t.muted())
+                    .block(t.panel_card_widget("FOLD RETURN BARS")),
+                b_rect,
+            );
         }
-        f.render_widget(
-            Paragraph::new(lines)
-                .block(t.panel_card_widget("STRATEGY BREAKDOWN"))
-                .wrap(Wrap { trim: false }),
-            i_rect,
-        );
     }
 }
 
 fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let t = &state.theme;
-    let wide = area.width >= 145;
-    let left_pct = if wide { 52 } else { 58 };
-    let right_pct = 100 - left_pct;
+    let banner_h: u16 = if area.height >= 18 { 3 } else { 2 };
+    let top_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .spacing(1)
+        .constraints([Constraint::Length(banner_h), Constraint::Min(6)])
+        .split(area);
+
+    let rs = &state.risk_status;
+    let dd_lim = rs.max_drawdown_stop.abs().max(0.01);
+    let dl_lim = rs.daily_loss_limit.abs().max(0.01);
+    let dd_rem = (dd_lim - rs.drawdown_pct.abs()).max(0.0);
+    let dl_rem = (dl_lim - rs.daily_pnl_pct.min(0.0).abs()).max(0.0);
+    let min_d = state.market_date_range.0.as_deref().unwrap_or("--");
+    let max_d = state.market_date_range.1.as_deref().unwrap_or("--");
+    let snap_as_of = state.snapshot_meta.data_as_of.as_deref().unwrap_or("N/A");
+    let prod_id = state
+        .models
+        .iter()
+        .find(|m| m.track == ModelTrack::Production && m.stage == "production")
+        .map(|m| m.version_id.as_str())
+        .unwrap_or("momentum_fallback");
+    let res_id = state
+        .snapshot_meta
+        .active_research_model_id
+        .as_deref()
+        .unwrap_or("none");
+
+    let mut ks_hdr = vec![
+        Span::styled("Live ", t.muted()),
+        Span::styled(
+            format!("..{max_d} ({} sym)", state.health_cache.ticker_count),
+            t.label(),
+        ),
+        Span::styled(" · Snap ", t.muted()),
+        Span::styled(
+            snap_as_of.to_string(),
+            if state.snapshot_meta.available {
+                t.positive()
+            } else {
+                t.warning()
+            },
+        ),
+        Span::styled(" · ", t.track_style()),
+    ];
+    if rs.kill_switch_active {
+        ks_hdr.push(Span::styled(" LOCKED ", t.badge_negative()));
+    } else {
+        ks_hdr.extend(t.armed_badge_spans());
+    }
+    let mut banner_lines = vec![Line::from(ks_hdr)];
+    if banner_h >= 3 {
+        banner_lines.push(Line::from(vec![
+            Span::styled("Prod ", t.muted()),
+            Span::styled(short_str(prod_id, 22), t.positive()),
+            Span::styled(" · Res ", t.muted()),
+            Span::styled(short_str(res_id, 24), t.warning()),
+            Span::styled(
+                format!(" · Headroom DD {dd_rem:.1}% / Day {dl_rem:.1}%"),
+                t.label(),
+            ),
+        ]));
+    }
+    f.render_widget(
+        Paragraph::new(banner_lines).block(t.panel_card_widget("RETAIL READINESS")),
+        top_chunks[0],
+    );
+
+    let body_area = top_chunks[1];
+    let compact = area.width < 84;
+    if compact {
+        let reg_title = format!(
+            "MODELS [{}/{}]",
+            if state.models.is_empty() {
+                0
+            } else {
+                state.system_selected_idx + 1
+            },
+            state.models.len()
+        );
+        let reg_block = t.panel_frame_widget(&reg_title, true);
+        let reg_inner = reg_block.inner(body_area);
+        let vp_models = reg_inner.height.saturating_sub(1) as usize;
+        let (m_start, m_end) =
+            visible_window(state.system_selected_idx, state.models.len(), vp_models);
+        let hdr = Row::new([
+            Cell::from("Version"),
+            Cell::from("Trk"),
+            Cell::from("Stg"),
+            Cell::from(Line::from("AUC").right_aligned()),
+        ])
+        .style(t.table_header());
+        let rows: Vec<Row<'_>> = state.models[m_start..m_end]
+            .iter()
+            .enumerate()
+            .map(|(off, m)| {
+                let idx = m_start + off;
+                let selected = idx == state.system_selected_idx;
+                let row_st = if selected {
+                    t.row_selected()
+                } else if idx % 2 == 0 {
+                    t.row_even()
+                } else {
+                    t.row_odd()
+                };
+                let trk = if m.track == ModelTrack::Production {
+                    "PRD"
+                } else {
+                    "RES"
+                };
+                Row::new([
+                    Cell::from(short_str(&m.version_id, 14)).style(t.header()),
+                    Cell::from(trk).style(if m.track == ModelTrack::Production {
+                        t.label()
+                    } else {
+                        t.warning()
+                    }),
+                    Cell::from(short_str(&m.stage, 6)).style(t.muted()),
+                    Cell::from(
+                        Line::from(
+                            m.oos_auc_ovr
+                                .map(|v| format!("{v:.3}"))
+                                .unwrap_or_else(|| "--".into()),
+                        )
+                        .right_aligned(),
+                    )
+                    .style(t.label()),
+                ])
+                .style(row_st)
+            })
+            .collect();
+        let tbl = Table::new(
+            rows,
+            [
+                Constraint::Min(12),
+                Constraint::Length(4),
+                Constraint::Length(6),
+                Constraint::Length(5),
+            ],
+        )
+        .column_spacing(1)
+        .header(hdr)
+        .block(reg_block);
+        f.render_widget(tbl, body_area);
+        return;
+    }
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .spacing(1)
-        .constraints([
-            Constraint::Percentage(left_pct),
-            Constraint::Percentage(right_pct),
-        ])
-        .split(area);
+        .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
+        .split(body_area);
 
     let left_chunks = Layout::default()
         .direction(Direction::Vertical)
         .spacing(1)
-        .constraints([Constraint::Length(9), Constraint::Min(8)])
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
         .split(cols[0]);
 
     let right_chunks = Layout::default()
         .direction(Direction::Vertical)
         .spacing(1)
-        .constraints([Constraint::Min(11), Constraint::Min(10)])
+        .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
         .split(cols[1]);
 
     // Left Top: Model Registry
     let reg_title = format!(
         "MODEL REGISTRY [{}/{}]",
-        if state.models.is_empty() { 0 } else { state.system_selected_idx + 1 },
+        if state.models.is_empty() {
+            0
+        } else {
+            state.system_selected_idx + 1
+        },
         state.models.len()
     );
     let reg_block = t.panel_frame_widget(&reg_title, true);
@@ -4068,9 +5208,8 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let header = Row::new([
         Cell::from("Version ID"),
         Cell::from("Type"),
-        Cell::from("Track"),
+        Cell::from("Trk"),
         Cell::from("Stage"),
-        Cell::from(Line::from("Op").right_aligned()),
         Cell::from(Line::from("AUC").right_aligned()),
         Cell::from(Line::from("F1").right_aligned()),
     ])
@@ -4088,24 +5227,52 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             } else {
                 t.row_odd()
             };
-            let track_st = if m.track == ModelTrack::Production { t.label() } else { t.warning() };
+            let track_st = if m.track == ModelTrack::Production {
+                t.label()
+            } else {
+                t.warning()
+            };
             let stage_st = match m.stage.as_str() {
                 "production" => t.positive(),
                 "archived" | "rejected" => t.muted(),
                 _ => t.warning(),
             };
             let vid = Line::from(vec![
-                if selected { Span::styled("▎", t.positive()) } else { Span::raw(" ") },
+                if selected {
+                    Span::styled("▎", t.positive())
+                } else {
+                    Span::raw(" ")
+                },
                 Span::styled(short_str(&m.version_id, 24), t.header()),
             ]);
             Row::new([
                 Cell::from(vid),
                 Cell::from(short_str(&m.model_type, 8)).style(t.label()),
-                Cell::from(if m.track == ModelTrack::Production { "PROD" } else { "RES" }).style(track_st),
+                Cell::from(if m.track == ModelTrack::Production {
+                    "PROD"
+                } else {
+                    "RES"
+                })
+                .style(track_st),
                 Cell::from(short_str(&m.stage, 10)).style(stage_st),
-                Cell::from(Line::from(format!("{}", m.opset_version)).right_aligned()).style(t.muted()),
-                Cell::from(Line::from(m.oos_auc_ovr.map(|v| format!("{v:.3}")).unwrap_or_else(|| "--".into())).right_aligned()).style(t.label()),
-                Cell::from(Line::from(m.oos_f1_macro.map(|v| format!("{v:.3}")).unwrap_or_else(|| "--".into())).right_aligned()).style(t.label()),
+                Cell::from(
+                    Line::from(
+                        m.oos_auc_ovr
+                            .map(|v| format!("{v:.3}"))
+                            .unwrap_or_else(|| "--".into()),
+                    )
+                    .right_aligned(),
+                )
+                .style(t.label()),
+                Cell::from(
+                    Line::from(
+                        m.oos_f1_macro
+                            .map(|v| format!("{v:.3}"))
+                            .unwrap_or_else(|| "--".into()),
+                    )
+                    .right_aligned(),
+                )
+                .style(t.label()),
             ])
             .style(row_style)
         })
@@ -4117,7 +5284,6 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             Constraint::Length(8),
             Constraint::Length(4),
             Constraint::Length(10),
-            Constraint::Length(2),
             Constraint::Length(5),
             Constraint::Length(5),
         ],
@@ -4128,12 +5294,16 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     f.render_widget(tbl, left_chunks[0]);
 
     // Left Bottom: Risk Audit Log
-    let rs = &state.risk_status;
     if rs.recent_events.is_empty() {
         f.render_widget(
-            Paragraph::new(" No risk audit events yet. Press [K] to test Kill-Switch.")
-                .style(t.muted())
-                .block(t.panel_card_widget("RISK AUDIT LOG [0]")),
+            Paragraph::new(vec![
+                Line::from(Span::styled("No risk audit events recorded.", t.label())),
+                Line::from(Span::styled(
+                    "Press [K] to test Kill-Switch lockout & recovery audit.",
+                    t.muted(),
+                )),
+            ])
+            .block(t.panel_card_widget("RISK AUDIT LOG [0]")),
             left_chunks[1],
         );
     } else {
@@ -4165,7 +5335,11 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                     Cell::from(short_str(&ev_short, 14)).style(t.header()),
                     Cell::from(format_audit_details(&ev.details_json)).style(t.label()),
                 ])
-                .style(if idx % 2 == 0 { t.row_even() } else { t.row_odd() })
+                .style(if idx % 2 == 0 {
+                    t.row_even()
+                } else {
+                    t.row_odd()
+                })
             })
             .collect();
         let ev_tbl = Table::new(
@@ -4174,7 +5348,7 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 Constraint::Length(14),
                 Constraint::Length(7),
                 Constraint::Length(14),
-                Constraint::Min(18),
+                Constraint::Min(14),
             ],
         )
         .column_spacing(1)
@@ -4183,7 +5357,8 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         f.render_widget(ev_tbl, left_chunks[1]);
     }
 
-    // Right Top: Selected Model Details (full untruncated IDs & SHAs)
+    // Right Top: Selected Model Scorecard with AUC edge diverging bars vs 0.50 random baseline
+    let iw_r = right_chunks[0].width.saturating_sub(2) as usize;
     let mut det_lines = Vec::new();
     if let Some(m) = state.models.get(state.system_selected_idx) {
         det_lines.push(Line::from(Span::styled(m.version_id.clone(), t.header())));
@@ -4195,35 +5370,57 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             },
             Span::raw(" "),
             Span::styled(format!(" {} ", m.stage.to_uppercase()), t.badge_muted()),
-            Span::styled(format!("  {} · opset {}", m.runtime_format, m.opset_version), t.muted()),
+            Span::styled(
+                format!("  {} · op{}", m.runtime_format, m.opset_version),
+                t.muted(),
+            ),
         ]));
+        let edge_txt = m
+            .oos_auc_ovr
+            .map(|a| format!("{a:.3} ({:+.3} vs rand)", a - 0.5))
+            .unwrap_or_else(|| "--".into());
         det_lines.push(Line::from(vec![
-            Span::styled("OOS AUC ", t.muted()),
-            Span::styled(m.oos_auc_ovr.map(|v| format!("{v:.4}")).unwrap_or_else(|| "--".into()), t.header()),
+            Span::styled("AUC ", t.muted()),
+            Span::styled(edge_txt, t.header()),
             Span::styled(" · F1 ", t.muted()),
-            Span::styled(m.oos_f1_macro.map(|v| format!("{v:.4}")).unwrap_or_else(|| "--".into()), t.label()),
+            Span::styled(
+                m.oos_f1_macro
+                    .map(|v| format!("{v:.3}"))
+                    .unwrap_or_else(|| "--".into()),
+                t.label(),
+            ),
             Span::styled(" · LL ", t.muted()),
-            Span::styled(m.oos_log_loss.map(|v| format!("{v:.4}")).unwrap_or_else(|| "--".into()), t.label()),
+            Span::styled(
+                m.oos_log_loss
+                    .map(|v| format!("{v:.3}"))
+                    .unwrap_or_else(|| "--".into()),
+                t.label(),
+            ),
         ]));
-        det_lines.push(Line::from(vec![
-            Span::styled("Schema  ", t.muted()),
-            Span::styled(m.feature_schema_hash.chars().take(16).collect::<String>(), t.label()),
-            Span::styled(" · Art ", t.muted()),
-            Span::styled(m.artifact_sha256.chars().take(12).collect::<String>(), t.label()),
-        ]));
-        det_lines.push(Line::from(vec![
-            Span::styled("Manif   ", t.muted()),
-            Span::styled(m.manifest_sha256.chars().take(12).collect::<String>(), t.label()),
-            Span::styled(" · Created ", t.muted()),
-            Span::styled(m.created_at.chars().take(10).collect::<String>(), t.muted()),
-        ]));
-        det_lines.push(Line::from(vec![
-            Span::styled("Bundle  ", t.muted()),
-            Span::styled(m.bundle_dir.clone(), t.muted()),
-        ]));
-        if !m.description.is_empty() {
-            det_lines.push(Line::from(Span::styled(m.description.clone(), t.label())));
+
+        det_lines.push(t.section_divider("MODEL AUC EDGE (VS 0.50)", iw_r));
+        let max_edge = state
+            .models
+            .iter()
+            .filter_map(|mm| mm.oos_auc_ovr.map(|a| (a - 0.5).abs()))
+            .fold(0.0_f64, f64::max)
+            .max(0.10);
+        let lbl_w = iw_r.saturating_sub(24).clamp(8, 16);
+        let half_w = iw_r.saturating_sub(lbl_w + 10).div_ceil(2).clamp(3, 10);
+        for mm in state.models.iter().take(4) {
+            if let Some(auc) = mm.oos_auc_ovr {
+                det_lines.push(charts::signed_bar_line(
+                    &mm.version_id,
+                    auc - 0.5,
+                    max_edge,
+                    "",
+                    lbl_w,
+                    half_w,
+                    t,
+                ));
+            }
         }
+
         if m.track == ModelTrack::Research {
             det_lines.push(Line::from(vec![
                 Span::styled(" 403 RESEARCH LOCKED ", t.provenance_research()),
@@ -4237,6 +5434,15 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 Span::styled(" Archive", t.label()),
             ]));
         }
+        det_lines.push(Line::from(Span::styled(
+            format!(
+                "Schema {} · Art {} · {}",
+                m.feature_schema_hash.chars().take(8).collect::<String>(),
+                m.artifact_sha256.chars().take(8).collect::<String>(),
+                m.created_at.chars().take(10).collect::<String>()
+            ),
+            t.muted(),
+        )));
     } else {
         det_lines.push(Line::from(Span::styled(
             "No models registered in folium_state.db.",
@@ -4245,45 +5451,34 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     }
     f.render_widget(
         Paragraph::new(det_lines)
-            .block(t.panel_card_widget("SELECTED MODEL DETAILS"))
+            .block(t.panel_card_widget("SELECTED MODEL SCORECARD"))
             .wrap(Wrap { trim: false }),
         right_chunks[0],
     );
 
-    // Right Bottom: Snapshot & Parity Diagnostics (full untruncated active_research_model_id + survivorship note)
-    let gauge_w = right_chunks[1].width.saturating_sub(24).clamp(6, 16) as usize;
-    let dd_lim = rs.max_drawdown_stop.abs().max(0.01);
-    let dd_util = (rs.drawdown_pct.abs() / dd_lim) * 100.0;
-    let dd_st = if dd_util >= 80.0 { t.negative_glyph() } else if dd_util >= 50.0 { t.warning() } else { t.positive() };
-    let dl_lim = rs.daily_loss_limit.abs().max(0.01);
-    let dl_util = (rs.daily_pnl_pct.min(0.0).abs() / dl_lim) * 100.0;
-    let dl_st = if dl_util >= 80.0 { t.negative_glyph() } else if dl_util >= 50.0 { t.warning() } else { t.positive() };
-
-    let mut ks_line = vec![Span::styled("Kill-Switch ", t.muted())];
-    if rs.kill_switch_active {
-        ks_line.push(Span::styled(" LOCKED ", t.badge_negative()));
+    // Right Bottom: Data Coverage & Survivorship Diagnostics
+    let iw_c = right_chunks[1].width.saturating_sub(2) as usize;
+    let gauge_w = iw_c.saturating_sub(24).clamp(6, 16);
+    let cov_pct = ((state.health_cache.ticker_count as f64) / 500.0 * 100.0).min(100.0);
+    let cov_st = if cov_pct >= 60.0 {
+        t.positive()
+    } else if cov_pct >= 20.0 {
+        t.warning()
     } else {
-        ks_line.extend(t.armed_badge_spans());
-    }
-    ks_line.push(Span::styled("  ", t.muted()));
-    ks_line.push(Span::styled(" K ", t.keycap()));
-    ks_line.push(Span::styled(" Toggle", t.muted()));
-
-    let mut dd_line = vec![
-        Span::styled("Drawdown    ", t.muted()),
-        Span::styled(format!("{:+5.2}%/-{:.0}% ", rs.drawdown_pct, dd_lim), t.label()),
+        t.negative_glyph()
+    };
+    let mut cov_line = vec![
+        Span::styled("IDX500 Live ", t.muted()),
+        Span::styled(format!("{:>3}/500 ", state.health_cache.ticker_count), t.header()),
     ];
-    dd_line.extend(charts::gauge_bar_spans(dd_util, gauge_w, dd_st, t.track_style()));
-    let mut dl_line = vec![
-        Span::styled("Daily PnL   ", t.muted()),
-        Span::styled(format!("{:+5.2}%/-{:.0}% ", rs.daily_pnl_pct, dl_lim), t.label()),
-    ];
-    dl_line.extend(charts::gauge_bar_spans(dl_util, gauge_w, dl_st, t.track_style()));
+    cov_line.extend(charts::gauge_bar_spans(cov_pct, gauge_w, cov_st, t.track_style()));
 
-    let min_d = state.market_date_range.0.as_deref().unwrap_or("--");
-    let max_d = state.market_date_range.1.as_deref().unwrap_or("--");
-    let snap_as_of = state.snapshot_meta.data_as_of.as_deref().unwrap_or("N/A");
-    let res_id = state.snapshot_meta.active_research_model_id.as_deref().unwrap_or("none");
+    let built_short = state
+        .snapshot_meta
+        .built_at_utc
+        .as_deref()
+        .map(|s| s.chars().take(16).collect::<String>().replace('T', " "))
+        .unwrap_or_else(|| "--".into());
     let surv = state
         .snapshot_meta
         .idx_survivorship_note
@@ -4291,21 +5486,28 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .unwrap_or("No survivorship metadata recorded.");
 
     let gov_lines = vec![
-        Line::from(ks_line),
-        Line::from(dd_line),
-        Line::from(dl_line),
+        Line::from(cov_line),
         Line::from(Span::styled(
             format!(
-                "Market {} rows / {} live ({min_d}..{max_d})",
-                fmt_idr_int(state.health_cache.price_rows as f64),
-                state.health_cache.ticker_count
+                "Market {} rows ({min_d}..{max_d})",
+                fmt_idr_int(state.health_cache.price_rows as f64)
             ),
             t.label(),
         )),
         Line::from(vec![
-            Span::styled("Snapshot as-of ", t.muted()),
-            Span::styled(snap_as_of.to_string(), if state.snapshot_meta.available { t.positive() } else { t.warning() }),
-            Span::styled(" · Model: ", t.muted()),
+            Span::styled("Snapshot ", t.muted()),
+            Span::styled(
+                snap_as_of.to_string(),
+                if state.snapshot_meta.available {
+                    t.positive()
+                } else {
+                    t.warning()
+                },
+            ),
+            Span::styled(format!(" · Built {built_short}"), t.muted()),
+        ]),
+        Line::from(vec![
+            Span::styled("Res Model ", t.muted()),
             Span::styled(res_id.to_string(), t.header()),
         ]),
         Line::from(Span::styled(surv.replace('—', "-"), t.muted())),
@@ -4313,7 +5515,7 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
     f.render_widget(
         Paragraph::new(gov_lines)
-            .block(t.panel_card_widget("SNAPSHOT & PARITY DIAGNOSTICS"))
+            .block(t.panel_card_widget("DATA COVERAGE & SURVIVORSHIP"))
             .wrap(Wrap { trim: false }),
         right_chunks[1],
     );
@@ -4353,7 +5555,7 @@ fn draw_footer(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         Screen::Cmd => &[("j/k", "Nav"), ("f", "Univ"), ("s", "Sort"), ("/", "Filter"), ("o", "Order"), ("Tab", "View")],
         Screen::Scan => &[("j/k", "Nav"), ("m", "Mode"), ("s", "Sort"), ("f", "IDX500"), ("o", "Order")],
         Screen::Inspect => &[("←/→", "Cross"), ("c", "Clear"), ("r", "Refr"), ("/", "Sym"), ("o", "Order")],
-        Screen::Portfolio => &[("j/k", "Cand"), ("o", "Order"), ("e", "CSV"), ("K", "Kill")],
+        Screen::Portfolio => &[("j/k", "Cand"), ("f", "BuyOnly"), ("o", "Order"), ("e", "CSV"), ("K", "Kill")],
         Screen::Backtest => &[("j/k", "Arena"), ("r", "Run"), ("e", "HTML"), ("Tab", "View")],
         Screen::System => &[("j/k", "Model"), ("p", "Prom"), ("a", "Arch"), ("K", "Kill")],
     };
@@ -4537,7 +5739,7 @@ fn draw_help_modal(f: &mut Frame<'_>, root: Rect, state: &TuiState) {
         Line::from(Span::styled("[1] CMD       [j/k] Watchlist  [f] ALL/LIVE/IDX500  [s] Sort  [Enter] Inspect", t.label())),
         Line::from(Span::styled("[2] SCAN      [m] PIT+RES / Live ONNX  [s] Sort  [f] IDX500/All  [o] Order", t.label())),
         Line::from(Span::styled("[3] INSPECT   [←/→] OHLC Crosshair  [c] Clear  [r] Refresh", t.label())),
-        Line::from(Span::styled("[4] PORTFOLIO [j/k] Candidate  [o] Order  [e] Export Ledger CSV", t.label())),
+        Line::from(Span::styled("[4] PORTFOLIO [j/k] Candidate  [f] BUY-ONLY/ALL  [o] Order  [e] Export CSV", t.label())),
         Line::from(Span::styled("[5] BACKTEST  [j/k] Arena  [r] Run  [e] Export HTML Report", t.label())),
         Line::from(Span::styled("[6] SYSTEM    [j/k] Models  [p] Promote  [a] Archive  [K] Kill-Switch", t.label())),
         Line::from(""),
@@ -4857,5 +6059,128 @@ mod tests {
             .path()
             .join("artifacts/exports/folium_backtest_report.html")
             .is_file());
+    }
+
+    #[test]
+    fn retail_sizing_alpha_and_portfolio_buy_only_work() {
+        let dir = tempdir().unwrap();
+        let app = make_test_app(dir.path());
+        let cfg = &app.config;
+
+        // IDX integer lot rounding includes buy commission + BEI levy
+        let sz = compute_idx_sizing(100_000_000.0, 100_000_000.0, 1000.0, 950.0, 1120.0, cfg);
+        let buy_fee = cfg.commission_buy_pct + cfg.bei_levy_pct;
+        let cap = 100_000_000.0 * cfg.risk.max_position_pct;
+        let expected_lots = (cap / (1000.0 * 100.0 * (1.0 + buy_fee))).floor() as i64;
+        assert_eq!(sz.max_lots, expected_lots);
+        assert!(sz.max_lots > 0);
+        assert!((sz.notional_idr - (sz.max_lots as f64) * 100.0 * 1000.0).abs() < 1e-6);
+        assert!((sz.risk_sl_idr - (sz.max_lots as f64) * 100.0 * 50.0).abs() < 1e-6);
+        assert!(sz.rt_fee_pct > 0.0);
+
+        // Unaffordable 0-lot guard when cash cannot cover 1 lot + fee
+        let sz_zero = compute_idx_sizing(100_000_000.0, 50_000.0, 1000.0, 950.0, 1100.0, cfg);
+        assert_eq!(sz_zero.max_lots, 0);
+        assert_eq!(sz_zero.notional_idr, 0.0);
+        assert_eq!(sz_zero.risk_sl_idr, 0.0);
+
+        // Benchmark (EW) return & alpha strictly from benchmark_curve
+        let make_rep = |bm: Vec<folium_backtest::EquityPoint>, ret: f64| BacktestReport {
+            strategy: "test".into(),
+            metrics: folium_backtest::BacktestMetrics {
+                total_return_pct: ret,
+                cagr_pct: 0.0,
+                sharpe_ratio: 0.0,
+                sortino_ratio: 0.0,
+                max_drawdown_pct: 0.0,
+                profit_factor: None,
+                win_rate_pct: 0.0,
+                j_value: 0.0,
+                n_trades: 0,
+            },
+            equity_curve: Vec::new(),
+            trades: Vec::new(),
+            folds: Vec::new(),
+            benchmark_curve: bm,
+        };
+        let empty_rep = make_rep(Vec::new(), 5.0);
+        assert!(compute_benchmark_alpha(&empty_rep).is_none());
+        let one_pt = make_rep(
+            vec![folium_backtest::EquityPoint {
+                date: "2026-01-01".into(),
+                equity_idr: 100_000_000.0,
+                drawdown_pct: 0.0,
+            }],
+            5.0,
+        );
+        assert!(compute_benchmark_alpha(&one_pt).is_none());
+        let two_pt = make_rep(
+            vec![
+                folium_backtest::EquityPoint {
+                    date: "2026-01-01".into(),
+                    equity_idr: 100_000_000.0,
+                    drawdown_pct: 0.0,
+                },
+                folium_backtest::EquityPoint {
+                    date: "2026-06-01".into(),
+                    equity_idr: 108_000_000.0,
+                    drawdown_pct: 0.0,
+                },
+            ],
+            12.5,
+        );
+        let (bm_ret, alpha) = compute_benchmark_alpha(&two_pt).unwrap();
+        assert!((bm_ret - 8.0).abs() < 1e-6);
+        assert!((alpha - 4.5).abs() < 1e-6);
+
+        // Long-only BUY-first sorting, fallback when 0 BUY exist, and [f] toggle
+        let mut state = TuiState::new(app, TuiBackendMode::Local);
+        let mk_sig = |tk: &str, sig: &str, sc: f64| ScannerSignal {
+            ticker: tk.into(),
+            signal: sig.into(),
+            score_pct: sc,
+            price_idr: 1000.0,
+            stop_loss_idr: 950.0,
+            take_profit_idr: 1120.0,
+            rr_ratio: 2.4,
+            p_loss: Some(0.2),
+            p_neutral: Some(0.3),
+            p_profit: Some(0.5),
+            model_id: Some("m1".into()),
+            track: "production".into(),
+        };
+        state.live_signals = vec![
+            mk_sig("SELL.JK", "SELL", 95.0),
+            mk_sig("HOLD.JK", "HOLD", 70.0),
+            mk_sig("BUY2.JK", "BUY", 65.0),
+            mk_sig("BUY1.JK", "BUY", 82.0),
+        ];
+        assert!(state.portfolio_buy_only);
+        let (buys, fb) = state.filtered_portfolio_candidates();
+        assert!(!fb);
+        assert_eq!(buys.len(), 2);
+        assert_eq!(buys[0].ticker, "BUY1.JK");
+        assert_eq!(buys[1].ticker, "BUY2.JK");
+
+        state.screen = Screen::Portfolio;
+        handle_key(&mut state, KeyCode::Char('f'), KeyModifiers::NONE);
+        assert!(!state.portfolio_buy_only);
+        let (all, fb2) = state.filtered_portfolio_candidates();
+        assert!(!fb2);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].signal, "BUY");
+        assert_eq!(all[2].signal, "HOLD");
+        assert_eq!(all[3].signal, "SELL");
+
+        // Fallback to all sorted when 0 BUY signals exist
+        state.portfolio_buy_only = true;
+        state.live_signals = vec![
+            mk_sig("SELL.JK", "SELL", 90.0),
+            mk_sig("HOLD.JK", "HOLD", 60.0),
+        ];
+        let (fb_list, fb3) = state.filtered_portfolio_candidates();
+        assert!(fb3);
+        assert_eq!(fb_list.len(), 2);
+        assert_eq!(fb_list[0].signal, "HOLD");
     }
 }

@@ -209,6 +209,54 @@ pub fn gauge_bar_spans(
     spans
 }
 
+/// Largest-remainder segment allocator guaranteeing returned counts sum to exact `width`.
+/// When `min_one_idx` points to a positive-weight segment that rounded to 0, steals 1 cell from the largest donor (>1).
+fn allocate_segments(weights: &[f64], width: usize, min_one_idx: Option<usize>) -> Vec<usize> {
+    if weights.is_empty() || width == 0 {
+        return vec![0; weights.len()];
+    }
+    let clean: Vec<f64> = weights
+        .iter()
+        .map(|&v| if v.is_finite() { v.max(0.0) } else { 0.0 })
+        .collect();
+    let total: f64 = clean.iter().sum();
+    if total <= 1e-9 {
+        return vec![0; weights.len()];
+    }
+
+    let raw: Vec<f64> = clean.iter().map(|&v| (v / total) * (width as f64)).collect();
+    let mut counts: Vec<usize> = raw.iter().map(|&r| r.floor() as usize).collect();
+    let assigned: usize = counts.iter().sum();
+    let mut rem = width.saturating_sub(assigned);
+    let mut fracs: Vec<(usize, f64)> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| (i, r - r.floor()))
+        .collect();
+    fracs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut k = 0usize;
+    while rem > 0 {
+        counts[fracs[k % weights.len()].0] += 1;
+        rem -= 1;
+        k += 1;
+    }
+
+    if let Some(idx) = min_one_idx {
+        if idx < weights.len() && clean[idx] > 1e-9 && counts[idx] == 0 && width >= 2 {
+            if let Some((donor, _)) = counts
+                .iter()
+                .enumerate()
+                .filter(|&(j, &c)| j != idx && c > 1)
+                .max_by_key(|&(_, &c)| c)
+            {
+                counts[donor] -= 1;
+                counts[idx] += 1;
+            }
+        }
+    }
+    counts
+}
+
 /// Single-row 3-segment stacked probability bar (`PROFIT | NEUTRAL | LOSS`) summing to exact `width`.
 pub fn stacked_prob_bar_spans(
     profit: f64,
@@ -218,32 +266,9 @@ pub fn stacked_prob_bar_spans(
     theme: &SpotifyTheme,
 ) -> Vec<Span<'static>> {
     let w = width.clamp(6, 60);
-    let p = if profit.is_finite() { profit.max(0.0) } else { 0.0 };
-    let n = if neutral.is_finite() { neutral.max(0.0) } else { 0.0 };
-    let l = if loss.is_finite() { loss.max(0.0) } else { 0.0 };
-    let total = p + n + l;
-    if total <= 1e-9 {
+    let counts = allocate_segments(&[profit, neutral, loss], w, None);
+    if counts.iter().sum::<usize>() == 0 {
         return vec![Span::styled("─".repeat(w), theme.track_style())];
-    }
-
-    let raw = [(p / total) * (w as f64), (n / total) * (w as f64), (l / total) * (w as f64)];
-    let mut counts = [
-        raw[0].floor() as usize,
-        raw[1].floor() as usize,
-        raw[2].floor() as usize,
-    ];
-    let mut rem = w.saturating_sub(counts[0] + counts[1] + counts[2]);
-    let mut fracs = [
-        (0usize, raw[0] - raw[0].floor()),
-        (1usize, raw[1] - raw[1].floor()),
-        (2usize, raw[2] - raw[2].floor()),
-    ];
-    fracs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut k = 0usize;
-    while rem > 0 {
-        counts[fracs[k % 3].0] += 1;
-        rem -= 1;
-        k += 1;
     }
 
     let styles = [
@@ -253,6 +278,235 @@ pub fn stacked_prob_bar_spans(
     ];
     let glyphs = if theme.no_color {
         ['█', '▒', '░']
+    } else {
+        ['━', '━', '━']
+    };
+    let mut out = Vec::with_capacity(3);
+    for idx in 0..3 {
+        if counts[idx] > 0 {
+            out.push(Span::styled(glyphs[idx].to_string().repeat(counts[idx]), styles[idx]));
+        }
+    }
+    out
+}
+
+/// Inline range meter (`SL ━━━━●──── TP` or `BBL ━━━●── BBU`) highlighting extreme positions.
+pub fn render_range_meter_spans(
+    low: f64,
+    current: f64,
+    high: f64,
+    width: usize,
+    left_label: &str,
+    right_label: &str,
+    theme: &SpotifyTheme,
+) -> Vec<Span<'static>> {
+    let w = width.clamp(5, 40);
+    let (norm, pos) = if !low.is_finite() || !current.is_finite() || !high.is_finite() || high <= low {
+        (0.5_f64, w / 2)
+    } else {
+        let n = ((current - low) / (high - low)).clamp(0.0, 1.0);
+        let p = ((n * (w.saturating_sub(1) as f64)).round() as usize).min(w - 1);
+        (n, p)
+    };
+    let at_extreme = !(0.1..=0.9).contains(&norm);
+    let left_st = if at_extreme {
+        theme.track_style()
+    } else {
+        Style::default().fg(theme.accent)
+    };
+    let marker_st = if at_extreme {
+        theme.warning()
+    } else {
+        Style::default().fg(theme.accent_hover)
+    };
+
+    let mut spans = Vec::with_capacity(5);
+    spans.push(Span::styled(format!("{left_label} "), theme.muted()));
+    if pos > 0 {
+        spans.push(Span::styled("━".repeat(pos), left_st));
+    }
+    spans.push(Span::styled("●", marker_st));
+    let right_len = w.saturating_sub(pos + 1);
+    if right_len > 0 {
+        spans.push(Span::styled("─".repeat(right_len), theme.track_style()));
+    }
+    spans.push(Span::styled(format!(" {right_label}"), theme.muted()));
+    spans
+}
+
+/// Stacked KSEI ownership cohort bar (`Foreign Inst | Local Inst | Local Retail | Other`).
+pub fn ksei_ownership_bar_spans(
+    ksei: &KseiFlowDelta,
+    width: usize,
+    theme: &SpotifyTheme,
+) -> Vec<Span<'static>> {
+    let w = width.clamp(8, 48);
+    let fi = if ksei.foreign_inst_pct.is_finite() {
+        ksei.foreign_inst_pct.max(0.0)
+    } else {
+        0.0
+    };
+    let li = if ksei.local_inst_pct.is_finite() {
+        ksei.local_inst_pct.max(0.0)
+    } else {
+        0.0
+    };
+    let lr = if ksei.local_retail_pct.is_finite() {
+        ksei.local_retail_pct.max(0.0)
+    } else {
+        0.0
+    };
+    if fi + li + lr <= 1e-9 {
+        return vec![Span::styled("─".repeat(w), theme.track_style())];
+    }
+    let scale = if fi.max(li).max(lr) > 1.05 { 100.0 } else { 1.0 };
+    let other = (scale - (fi + li + lr)).max(0.0);
+    let counts = allocate_segments(&[fi, li, lr, other], w, None);
+    let styles = [
+        Style::default().fg(theme.accent),
+        Style::default().fg(theme.warning),
+        theme.muted(),
+        theme.track_style(),
+    ];
+    let glyphs = if theme.no_color {
+        ['█', '▓', '▒', '░']
+    } else {
+        ['━', '━', '━', '━']
+    };
+    let mut out = Vec::with_capacity(4);
+    for idx in 0..4 {
+        if counts[idx] > 0 {
+            out.push(Span::styled(glyphs[idx].to_string().repeat(counts[idx]), styles[idx]));
+        }
+    }
+    out
+}
+
+/// Compact factor pillar progress line (`QUAL ━━━━━━━── 18.4%`).
+pub fn factor_pillar_line(
+    label: &str,
+    pct_score: Option<f64>,
+    raw_value: &str,
+    label_w: usize,
+    bar_w: usize,
+    theme: &SpotifyTheme,
+) -> Line<'static> {
+    let lw = label_w.clamp(3, 16);
+    let bw = bar_w.clamp(4, 30);
+    let lbl: String = if label.chars().count() > lw {
+        label.chars().take(lw).collect()
+    } else {
+        format!("{label:<lw$}")
+    };
+    let (score, bar_st, val_st) = match pct_score.filter(|v| v.is_finite()) {
+        Some(s) => {
+            let c = s.clamp(0.0, 100.0);
+            let st = if c >= 65.0 {
+                theme.positive()
+            } else if c >= 35.0 {
+                theme.warning()
+            } else {
+                theme.negative_glyph()
+            };
+            (c, st, theme.label())
+        }
+        None => (0.0, theme.track_style(), theme.muted()),
+    };
+    let mut spans = vec![Span::styled(format!("{lbl} "), theme.muted())];
+    spans.extend(gauge_bar_spans(score, bw, bar_st, theme.track_style()));
+    spans.push(Span::styled(format!(" {raw_value}"), val_st));
+    Line::from(spans)
+}
+
+/// Zero-centered diverging bar line for fold returns (`unit = "%"`) or AUC edge vs 0.50 (`unit = ""`).
+pub fn signed_bar_line(
+    label: &str,
+    value: f64,
+    max_abs: f64,
+    unit: &str,
+    label_w: usize,
+    half_bar_w: usize,
+    theme: &SpotifyTheme,
+) -> Line<'static> {
+    let lw = label_w.clamp(4, 24);
+    let hw = half_bar_w.clamp(2, 16);
+    let trunc_name: String = if label.chars().count() > lw {
+        let mut s: String = label.chars().take(lw.saturating_sub(1)).collect();
+        s.push('.');
+        s
+    } else {
+        label.to_string()
+    };
+    let lbl = format!("{trunc_name:<lw$} ");
+
+    let val = if value.is_finite() { value } else { 0.0 };
+    let denom = if max_abs.is_finite() && max_abs > 1e-9 {
+        max_abs
+    } else {
+        1.0
+    };
+    let len = (((val.abs() / denom) * (hw as f64)).round() as usize)
+        .min(hw)
+        .max(usize::from(val.abs() > 1e-9));
+    let val_txt = if unit == "%" {
+        format!(" {val:+.1}%")
+    } else {
+        format!(" {val:+.3}{unit}")
+    };
+
+    let mut spans = vec![Span::styled(lbl, theme.label())];
+    if val >= 0.0 {
+        spans.push(Span::raw(" ".repeat(hw)));
+        spans.push(Span::styled("│", theme.track_style()));
+        spans.push(Span::styled("━".repeat(len), Style::default().fg(theme.accent)));
+        spans.push(Span::raw(" ".repeat(hw.saturating_sub(len))));
+        spans.push(Span::styled(val_txt, theme.positive()));
+    } else {
+        spans.push(Span::raw(" ".repeat(hw.saturating_sub(len))));
+        spans.push(Span::styled("━".repeat(len), theme.negative_glyph()));
+        spans.push(Span::styled("│", theme.track_style()));
+        spans.push(Span::raw(" ".repeat(hw)));
+        spans.push(Span::styled(val_txt, theme.label()));
+    }
+    Line::from(spans)
+}
+
+/// Stacked capital allocation bar (`Net Deployed | Risk-at-Stop | Free Cash`) preserving thin non-zero stop risk.
+pub fn capital_bar_spans(
+    deployed_equity: f64,
+    free_cash: f64,
+    risk_at_stop: f64,
+    width: usize,
+    theme: &SpotifyTheme,
+) -> Vec<Span<'static>> {
+    let w = width.clamp(8, 48);
+    let dep = if deployed_equity.is_finite() {
+        deployed_equity.max(0.0)
+    } else {
+        0.0
+    };
+    let cash = if free_cash.is_finite() {
+        free_cash.max(0.0)
+    } else {
+        0.0
+    };
+    let risk = if risk_at_stop.is_finite() {
+        risk_at_stop.max(0.0)
+    } else {
+        0.0
+    };
+    let net_dep = (dep - risk).max(0.0);
+    if net_dep + risk + cash <= 1e-9 {
+        return vec![Span::styled("─".repeat(w), theme.track_style())];
+    }
+    let counts = allocate_segments(&[net_dep, risk, cash], w, Some(1));
+    let styles = [
+        Style::default().fg(theme.accent),
+        theme.negative_glyph(),
+        theme.track_style(),
+    ];
+    let glyphs = if theme.no_color {
+        ['█', '▓', '░']
     } else {
         ['━', '━', '━']
     };
@@ -1276,6 +1530,80 @@ mod tests {
         let spark = micro_spark_string(&[1.0, 2.0, 3.0, 4.0, 5.0], 5);
         assert_eq!(spark.chars().count(), 5);
         assert_eq!(micro_spark_string(&[], 4).len(), 4);
+    }
+
+    #[test]
+    fn micro_graphics_segments_edge_cases_and_no_color() {
+        let theme = SpotifyTheme::new(false);
+        let no_color = SpotifyTheme::new(true);
+
+        // KSEI ownership bar sums to exact width (both 0..1 and 0..100 inputs + NO_COLOR glyphs)
+        let ksei = KseiFlowDelta {
+            symbol: "BBCA.JK".into(),
+            code: "BBCA".into(),
+            date: "2026-01-01".into(),
+            avail_date: "2026-01-05".into(),
+            sector: Some("Financials".into()),
+            foreign_pct: 0.45,
+            foreign_inst_pct: 0.40,
+            local_inst_pct: 0.30,
+            local_retail_pct: 0.20,
+            foreign_d1m: None,
+            foreign_d3m: None,
+            foreign_inst_d1m: None,
+            local_retail_d1m: None,
+            smart_vs_retail_d3m: Some(0.01),
+        };
+        for w in [8, 17, 24, 48] {
+            let spans = ksei_ownership_bar_spans(&ksei, w, &theme);
+            assert_eq!(spans.iter().map(|s| s.content.chars().count()).sum::<usize>(), w);
+        }
+        let ksei_nc = ksei_ownership_bar_spans(&ksei, 20, &no_color);
+        let nc_txt: String = ksei_nc.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(nc_txt.chars().count(), 20);
+        assert!(nc_txt.contains('█') && nc_txt.contains('▓') && nc_txt.contains('▒'));
+
+        let ksei_zero = KseiFlowDelta {
+            foreign_inst_pct: 0.0,
+            local_inst_pct: 0.0,
+            local_retail_pct: 0.0,
+            ..ksei.clone()
+        };
+        assert_eq!(ksei_ownership_bar_spans(&ksei_zero, 12, &theme).len(), 1);
+
+        // Capital bar preserves 1-cell thin non-zero stop-risk via min_one_idx=Some(1)
+        let cap = capital_bar_spans(50_000_000.0, 50_000_000.0, 100_000.0, 20, &theme);
+        assert_eq!(cap.iter().map(|s| s.content.chars().count()).sum::<usize>(), 20);
+        assert_eq!(cap.len(), 3);
+        let cap_nc = capital_bar_spans(50_000_000.0, 50_000_000.0, 100_000.0, 20, &no_color);
+        let cap_nc_txt: String = cap_nc.iter().map(|s| s.content.as_ref()).collect();
+        assert!(cap_nc_txt.contains('▓'), "thin risk segment dropped in NO_COLOR");
+        assert_eq!(capital_bar_spans(0.0, 0.0, 0.0, 10, &theme).len(), 1);
+
+        // Range meter handles normal, extreme, flat, NaN, and tiny widths
+        let rm = render_range_meter_spans(8000.0, 8500.0, 9000.0, 11, "SL", "TP", &theme);
+        let rm_txt: String = rm.iter().map(|s| s.content.as_ref()).collect();
+        assert!(rm_txt.starts_with("SL ") && rm_txt.ends_with(" TP") && rm_txt.contains('●'));
+        let rm_flat = render_range_meter_spans(9000.0, 9000.0, 9000.0, 3, "L", "H", &theme);
+        assert!(rm_flat.iter().map(|s| s.content.as_ref()).collect::<String>().contains('●'));
+        let rm_nan = render_range_meter_spans(f64::NAN, 100.0, 200.0, 9, "L", "H", &theme);
+        assert!(rm_nan.iter().map(|s| s.content.as_ref()).collect::<String>().contains('●'));
+
+        // Factor pillar handles Some and None
+        let fp_ok = factor_pillar_line("QUAL", Some(82.0), "18.4%", 4, 8, &theme);
+        assert!(fp_ok.to_string().contains("QUAL") && fp_ok.to_string().contains("18.4%"));
+        let fp_none = factor_pillar_line("GROW", None, "--", 4, 8, &theme);
+        assert!(fp_none.to_string().contains("GROW") && fp_none.to_string().contains("--"));
+
+        // Signed bar handles percent and AUC edge formatting + NaN
+        let sb_pos = signed_bar_line("Fold 1", 4.2, 8.0, "%", 8, 6, &theme);
+        assert!(sb_pos.to_string().contains("+4.2%"));
+        let sb_neg = signed_bar_line("Fold 2", -3.1, 8.0, "%", 8, 6, &theme);
+        assert!(sb_neg.to_string().contains("-3.1%"));
+        let sb_auc = signed_bar_line("lgbm_v1", 0.142, 0.25, "", 10, 6, &theme);
+        assert!(sb_auc.to_string().contains("+0.142"));
+        let sb_nan = signed_bar_line("nan", f64::NAN, 0.0, "", 6, 4, &theme);
+        assert!(sb_nan.to_string().contains("+0.000"));
     }
 
     #[test]

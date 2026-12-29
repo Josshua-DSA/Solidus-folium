@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -192,6 +195,210 @@ fn sort_screener_rows(rows: &mut [ScreenerPitRow], key: SortKey) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdUniverse {
+    All,
+    LiveOnly,
+    Idx500,
+}
+
+impl CmdUniverse {
+    pub fn next(self) -> Self {
+        match self {
+            CmdUniverse::All => CmdUniverse::LiveOnly,
+            CmdUniverse::LiveOnly => CmdUniverse::Idx500,
+            CmdUniverse::Idx500 => CmdUniverse::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CmdUniverse::All => "ALL",
+            CmdUniverse::LiveOnly => "LIVE",
+            CmdUniverse::Idx500 => "IDX500",
+        }
+    }
+}
+
+fn strip_jk(symbol: &str) -> &str {
+    symbol.strip_suffix(".JK").unwrap_or(symbol)
+}
+
+fn split_ticker_spans(symbol: &str, theme: &SpotifyTheme) -> Vec<Span<'static>> {
+    if let Some(base) = symbol.strip_suffix(".JK") {
+        vec![
+            Span::styled(base.to_string(), theme.header()),
+            Span::styled(".JK", theme.muted()),
+        ]
+    } else {
+        vec![Span::styled(symbol.to_string(), theme.header())]
+    }
+}
+
+/// AA-safe dual-encoded percentage cell (red glyph `▼` + #B3B3B3 text for negative, neutral at 0%).
+fn signed_pct_cell(val: Option<f64>, scale: f64, width: usize, theme: &SpotifyTheme) -> Cell<'static> {
+    let Some(raw) = val else {
+        return Cell::from(Line::from(format!("{:>width$}", "--")).right_aligned()).style(theme.muted());
+    };
+    if !raw.is_finite() {
+        return Cell::from(Line::from(format!("{:>width$}", "--")).right_aligned()).style(theme.muted());
+    }
+    let pct = raw * scale;
+    if pct.abs() < 0.05 {
+        return Cell::from(Line::from(format!("{:>width$}", format!("{pct:+.1}%"))).right_aligned())
+            .style(theme.label());
+    }
+    if pct > 0.0 {
+        Cell::from(
+            Line::from(vec![
+                Span::styled("▲", theme.positive()),
+                Span::styled(format!("{pct:+.1}%"), theme.positive()),
+            ])
+            .right_aligned(),
+        )
+    } else {
+        Cell::from(
+            Line::from(vec![
+                Span::styled("▼", theme.negative_glyph()),
+                Span::styled(format!("{pct:+.1}%"), theme.label()),
+            ])
+            .right_aligned(),
+        )
+    }
+}
+
+/// AA-safe dual-encoded percentage spans (supports `invert` for USD/IDR).
+fn signed_pct_spans(
+    val: Option<f64>,
+    scale: f64,
+    decimals: usize,
+    invert: bool,
+    theme: &SpotifyTheme,
+) -> Vec<Span<'static>> {
+    let Some(raw) = val else {
+        return vec![Span::styled("--", theme.muted())];
+    };
+    if !raw.is_finite() {
+        return vec![Span::styled("--", theme.muted())];
+    }
+    let pct = if (raw * scale).abs() < 0.005 { 0.0 } else { raw * scale };
+    if pct.abs() < 0.005 {
+        return vec![Span::styled(format!("{pct:+.decimals$}%"), theme.label())];
+    }
+    let good = if invert { pct < 0.0 } else { pct > 0.0 };
+    if good {
+        vec![Span::styled(
+            format!("{}{pct:+.decimals$}%", if pct > 0.0 { "▲" } else { "▼" }),
+            theme.positive(),
+        )]
+    } else {
+        vec![
+            Span::styled(if pct > 0.0 { "▲" } else { "▼" }, theme.negative_glyph()),
+            Span::styled(format!("{pct:+.decimals$}%"), theme.label()),
+        ]
+    }
+}
+
+fn parse_driver_pairs(raw: Option<&str>) -> Vec<(String, f64)> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(s) {
+        match val {
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    match item {
+                        serde_json::Value::String(txt) => {
+                            if let Some((k, v)) = txt.split_once(':') {
+                                if let Ok(num) = v.trim().parse::<f64>() {
+                                    if num.is_finite() {
+                                        out.push((k.trim().to_string(), num));
+                                    }
+                                }
+                            }
+                        }
+                        serde_json::Value::Object(map) => {
+                            let name = map
+                                .get("feature")
+                                .or_else(|| map.get("name"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("driver");
+                            let num = map
+                                .get("value")
+                                .or_else(|| map.get("shap"))
+                                .or_else(|| map.get("impact"))
+                                .and_then(|x| x.as_f64())
+                                .unwrap_or(0.0);
+                            if num.is_finite() {
+                                out.push((name.to_string(), num));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return out;
+            }
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    if let Some(num) = v.as_f64() {
+                        if num.is_finite() {
+                            out.push((k, num));
+                        }
+                    }
+                }
+                return out;
+            }
+            _ => {}
+        }
+    }
+    for part in s.split([',', ';', '|']) {
+        if let Some((k, v)) = part.split_once(':') {
+            if let Ok(num) = v.trim().parse::<f64>() {
+                if num.is_finite() {
+                    out.push((k.trim().to_string(), num));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Shared tab layout hitboxes used identically by `draw_topbar` and `handle_mouse`.
+fn tab_hitboxes(width: u16, has_ks: bool) -> Vec<(Screen, u16, u16)> {
+    let mut x: usize = 10; // "◆ FOLIUM  "
+    if has_ks {
+        x += 14; // " KILL-SWITCH  "
+    }
+    x += if width < 84 { 4 } else { 9 }; // mode indicator + spacing
+    let tabs: &[(Screen, &str)] = if width < 84 {
+        &[
+            (Screen::Cmd, " 1 "),
+            (Screen::Scan, " 2 "),
+            (Screen::Inspect, " 3 "),
+            (Screen::Portfolio, " 4 "),
+            (Screen::Backtest, " 5 "),
+            (Screen::System, " 6 "),
+        ]
+    } else {
+        &[
+            (Screen::Cmd, " 1 CMD "),
+            (Screen::Scan, " 2 SCAN "),
+            (Screen::Inspect, " 3 INSPECT "),
+            (Screen::Portfolio, " 4 PORT "),
+            (Screen::Backtest, " 5 BT "),
+            (Screen::System, " 6 SYS "),
+        ]
+    };
+    let mut out = Vec::with_capacity(tabs.len());
+    for &(scr, lbl) in tabs {
+        let len = lbl.len();
+        out.push((scr, x as u16, (x + len) as u16));
+        x += len + 1;
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Cmd,
     Scan,
@@ -221,6 +428,28 @@ impl Screen {
             Screen::Portfolio => 4,
             Screen::Backtest => 5,
             Screen::System => 6,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Screen::Cmd => Screen::Scan,
+            Screen::Scan => Screen::Inspect,
+            Screen::Inspect => Screen::Portfolio,
+            Screen::Portfolio => Screen::Backtest,
+            Screen::Backtest => Screen::System,
+            Screen::System => Screen::Cmd,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Screen::Cmd => Screen::System,
+            Screen::Scan => Screen::Cmd,
+            Screen::Inspect => Screen::Scan,
+            Screen::Portfolio => Screen::Inspect,
+            Screen::Backtest => Screen::Portfolio,
+            Screen::System => Screen::Backtest,
         }
     }
 }
@@ -303,6 +532,9 @@ pub struct TuiState {
     pub mode: TuiBackendMode,
     pub active_ticker: String,
     pub cmd_selected_idx: usize,
+    pub cmd_universe: CmdUniverse,
+    pub filter_query: String,
+    pub portfolio_cand_idx: usize,
     pub scan_mode: ScanMode,
     pub sort_key: SortKey,
     pub selected_idx: usize,
@@ -398,6 +630,9 @@ impl TuiState {
             mode,
             active_ticker: active_ticker.clone(),
             cmd_selected_idx,
+            cmd_universe: CmdUniverse::All,
+            filter_query: String::new(),
+            portfolio_cand_idx: 0,
             scan_mode: ScanMode::PitResearch,
             sort_key,
             selected_idx: 0,
@@ -486,11 +721,99 @@ impl TuiState {
 
     pub fn refresh_scan_ksei(&mut self) {
         if self.scan_mode == ScanMode::PitResearch {
-            self.scan_ksei_rows = self
-                .screener_rows
+            let rows = self.filtered_screener_rows();
+            self.scan_ksei_rows = rows
                 .get(self.selected_idx)
                 .map(|r| self.app.snapshot_ksei(&r.symbol, 12).unwrap_or_default())
                 .unwrap_or_default();
+        }
+    }
+
+    pub fn filtered_screener_rows(&self) -> Vec<&ScreenerPitRow> {
+        let q = self.filter_query.trim().to_uppercase();
+        self.screener_rows
+            .iter()
+            .filter(|r| {
+                if q.is_empty() {
+                    true
+                } else {
+                    r.symbol.to_uppercase().contains(&q)
+                        || r.sector
+                            .as_deref()
+                            .map(|s| s.to_uppercase().contains(&q))
+                            .unwrap_or(false)
+                }
+            })
+            .collect()
+    }
+
+    pub fn filtered_live_signals(&self) -> Vec<&ScannerSignal> {
+        let q = self.filter_query.trim().to_uppercase();
+        self.live_signals
+            .iter()
+            .filter(|s| q.is_empty() || s.ticker.to_uppercase().contains(&q))
+            .collect()
+    }
+
+    pub fn cycle_cmd_universe(&mut self) {
+        self.cmd_universe = self.cmd_universe.next();
+        self.cmd_selected_idx = 0;
+        self.refresh_cmd_spotlight();
+        self.status_line = format!("CMD universe: {}", self.cmd_universe.label());
+    }
+
+    pub fn jump_active_list(&mut self, delta: isize) {
+        match self.screen {
+            Screen::Cmd => {
+                let len = self.cmd_watchlist().len();
+                if len > 0 {
+                    let next = (self.cmd_selected_idx as isize + delta)
+                        .clamp(0, (len - 1) as isize) as usize;
+                    if next != self.cmd_selected_idx {
+                        self.cmd_selected_idx = next;
+                        self.refresh_cmd_spotlight();
+                    }
+                }
+            }
+            Screen::Scan => {
+                let len = self.scan_row_len();
+                if len > 0 {
+                    let next = (self.selected_idx as isize + delta)
+                        .clamp(0, (len - 1) as isize) as usize;
+                    if next != self.selected_idx {
+                        self.selected_idx = next;
+                        self.refresh_scan_ksei();
+                    }
+                }
+            }
+            Screen::Portfolio => {
+                let len = self.live_signals.len();
+                if len > 0 {
+                    self.portfolio_cand_idx = (self.portfolio_cand_idx as isize + delta)
+                        .clamp(0, (len - 1) as isize) as usize;
+                }
+            }
+            Screen::Backtest => {
+                let len = self.arena_entries.len();
+                if len > 0 {
+                    self.arena_selected_idx = (self.arena_selected_idx as isize + delta)
+                        .clamp(0, (len - 1) as isize) as usize;
+                }
+            }
+            Screen::System => {
+                let len = self.models.len();
+                if len > 0 {
+                    self.system_selected_idx = (self.system_selected_idx as isize + delta)
+                        .clamp(0, (len - 1) as isize) as usize;
+                }
+            }
+            Screen::Inspect => {
+                let len = self.inspect_data.as_ref().map(|d| d.ohlcv.len()).unwrap_or(0);
+                if len > 0 {
+                    let cur = self.crosshair_idx.unwrap_or(len - 1) as isize;
+                    self.crosshair_idx = Some((cur + delta).clamp(0, (len - 1) as isize) as usize);
+                }
+            }
         }
     }
 
@@ -574,7 +897,18 @@ impl TuiState {
                     self.inspect_data = self.app.inspect_ticker(&self.active_ticker, 120).ok();
                 }
             }
-            Screen::Portfolio => self.refresh_portfolio(),
+            Screen::Portfolio => {
+                self.refresh_portfolio();
+                if self
+                    .portfolio
+                    .as_ref()
+                    .map(|p| p.positions.is_empty())
+                    .unwrap_or(true)
+                    && self.live_signals.is_empty()
+                {
+                    self.refresh_live_signals();
+                }
+            }
             Screen::Backtest => self.ensure_backtest(),
             Screen::System => {
                 self.refresh_models();
@@ -585,10 +919,24 @@ impl TuiState {
     }
 
     fn cmd_watchlist(&self) -> Vec<WatchlistEntry> {
+        let q = self.filter_query.trim().to_uppercase();
         if !self.screener_rows.is_empty() {
             return self
                 .screener_rows
                 .iter()
+                .filter(|r| match self.cmd_universe {
+                    CmdUniverse::All => true,
+                    CmdUniverse::LiveOnly => self.live_ticker_set.contains(&r.symbol),
+                    CmdUniverse::Idx500 => r.in_idx500,
+                })
+                .filter(|r| {
+                    q.is_empty()
+                        || r.symbol.to_uppercase().contains(&q)
+                        || r.sector
+                            .as_deref()
+                            .map(|s| s.to_uppercase().contains(&q))
+                            .unwrap_or(false)
+                })
                 .map(|r| WatchlistEntry {
                     symbol: r.symbol.clone(),
                     sector: r.sector.clone(),
@@ -607,6 +955,7 @@ impl TuiState {
         tickers.sort();
         tickers
             .into_iter()
+            .filter(|sym| q.is_empty() || sym.to_uppercase().contains(&q))
             .map(|sym| {
                 let close_idr = latest.get(&sym).map(|b| b.close).unwrap_or(0.0);
                 WatchlistEntry {
@@ -626,8 +975,8 @@ impl TuiState {
 
     fn scan_row_len(&self) -> usize {
         match self.scan_mode {
-            ScanMode::PitResearch => self.screener_rows.len(),
-            ScanMode::LiveOnnx => self.live_signals.len(),
+            ScanMode::PitResearch => self.filtered_screener_rows().len(),
+            ScanMode::LiveOnnx => self.filtered_live_signals().len(),
         }
     }
 
@@ -658,7 +1007,7 @@ struct TerminalGuard;
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
     }
 }
 
@@ -735,13 +1084,13 @@ pub async fn run_tui(app: Arc<FoliumApp>, opts: TuiLaunchOptions) -> anyhow::Res
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
         orig_hook(info);
     }));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let _guard = TerminalGuard;
 
     let backend = CrosstermBackend::new(stdout);
@@ -749,16 +1098,42 @@ pub async fn run_tui(app: Arc<FoliumApp>, opts: TuiLaunchOptions) -> anyhow::Res
     let mut state = TuiState::new(app, mode);
 
     while !state.should_quit {
+        let size = terminal.size()?;
         terminal.draw(|f| draw_ui(f, &state))?;
         if event::poll(Duration::from_millis(250))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
                     handle_key(&mut state, key.code, key.modifiers);
                 }
+                Event::Mouse(mouse) => {
+                    handle_mouse(&mut state, mouse, size.width);
+                }
+                _ => {}
             }
         }
     }
     Ok(())
+}
+
+pub fn handle_mouse(state: &mut TuiState, mouse: MouseEvent, width: u16) {
+    if state.help_open || state.modal.open {
+        return;
+    }
+    match mouse.kind {
+        MouseEventKind::Down(_) if mouse.row == 0 => {
+            let has_ks = state.app.is_kill_switch_active();
+            for (scr, x0, x1) in tab_hitboxes(width, has_ks) {
+                if mouse.column >= x0 && mouse.column < x1 {
+                    state.screen = scr;
+                    state.ensure_screen_data(scr);
+                    return;
+                }
+            }
+        }
+        MouseEventKind::ScrollDown => state.jump_active_list(1),
+        MouseEventKind::ScrollUp => state.jump_active_list(-1),
+        _ => {}
+    }
 }
 
 fn write_export_file(
@@ -799,18 +1174,74 @@ pub fn handle_key(state: &mut TuiState, code: KeyCode, mods: KeyModifiers) {
             KeyCode::Esc => {
                 state.prompt_mode = false;
                 state.prompt_input.clear();
+                if matches!(state.screen, Screen::Cmd | Screen::Scan) {
+                    state.filter_query.clear();
+                    state.cmd_selected_idx = 0;
+                    state.selected_idx = 0;
+                    state.refresh_cmd_spotlight();
+                    state.refresh_scan_ksei();
+                }
             }
             KeyCode::Enter => {
-                let tk = state.prompt_input.clone();
+                let raw = state.prompt_input.trim().to_string();
                 state.prompt_mode = false;
                 state.prompt_input.clear();
-                state.refresh_ticker(tk);
-                state.screen = Screen::Inspect;
+                if matches!(state.screen, Screen::Cmd | Screen::Scan) {
+                    if raw.is_empty() {
+                        state.filter_query.clear();
+                    } else if state.screen == Screen::Cmd {
+                        let wl = state.cmd_watchlist();
+                        if let Some(top) = wl.first() {
+                            if raw.len() >= 4
+                                && top
+                                    .symbol
+                                    .to_uppercase()
+                                    .starts_with(&raw.to_uppercase())
+                            {
+                                state.refresh_ticker(top.symbol.clone());
+                                state.screen = Screen::Inspect;
+                            } else {
+                                state.status_line =
+                                    format!("Filter: '{}' ({} rows)", state.filter_query, wl.len());
+                            }
+                        } else {
+                            state.refresh_ticker(raw);
+                            state.screen = Screen::Inspect;
+                        }
+                    } else {
+                        let len = state.scan_row_len();
+                        if len == 0 {
+                            state.refresh_ticker(raw);
+                            state.screen = Screen::Inspect;
+                        } else {
+                            state.status_line = format!("Filter: '{}' ({len} rows)", state.filter_query);
+                        }
+                    }
+                } else if !raw.is_empty() {
+                    state.refresh_ticker(raw);
+                    state.screen = Screen::Inspect;
+                }
             }
             KeyCode::Backspace => {
                 state.prompt_input.pop();
+                if matches!(state.screen, Screen::Cmd | Screen::Scan) {
+                    state.filter_query = state.prompt_input.clone();
+                    state.cmd_selected_idx = 0;
+                    state.selected_idx = 0;
+                    state.refresh_cmd_spotlight();
+                    state.refresh_scan_ksei();
+                }
             }
-            KeyCode::Char(c) => state.prompt_input.push(c),
+            KeyCode::Char(c) => {
+                state.prompt_input.push(c);
+                if matches!(state.screen, Screen::Cmd | Screen::Scan) {
+                    state.filter_query = state.prompt_input.clone();
+                    state.cmd_selected_idx = 0;
+                    state.selected_idx = 0;
+                    state.refresh_cmd_spotlight();
+                    state.refresh_scan_ksei();
+                }
+            }
             _ => {}
         }
         return;
@@ -821,9 +1252,46 @@ pub fn handle_key(state: &mut TuiState, code: KeyCode, mods: KeyModifiers) {
         return;
     }
 
+    // Ctrl+u / Ctrl+d page jumps
+    if mods.contains(KeyModifiers::CONTROL) {
+        match code {
+            KeyCode::Char('u') => {
+                state.jump_active_list(-10);
+                return;
+            }
+            KeyCode::Char('d') => {
+                state.jump_active_list(10);
+                return;
+            }
+            _ => {}
+        }
+    }
+
     match code {
         KeyCode::Char('q') => state.should_quit = true,
         KeyCode::Char('?') => state.help_open = true,
+        KeyCode::Esc if !state.filter_query.is_empty() => {
+            state.filter_query.clear();
+            state.cmd_selected_idx = 0;
+            state.selected_idx = 0;
+            state.refresh_cmd_spotlight();
+            state.refresh_scan_ksei();
+            state.status_line = "Filter cleared".into();
+        }
+        KeyCode::Tab => {
+            let next = state.screen.next();
+            state.screen = next;
+            state.ensure_screen_data(next);
+        }
+        KeyCode::BackTab => {
+            let prev = state.screen.prev();
+            state.screen = prev;
+            state.ensure_screen_data(prev);
+        }
+        KeyCode::PageDown => state.jump_active_list(10),
+        KeyCode::PageUp => state.jump_active_list(-10),
+        KeyCode::Home | KeyCode::Char('g') => state.jump_active_list(-100_000),
+        KeyCode::End | KeyCode::Char('G') => state.jump_active_list(100_000),
         KeyCode::Char('1') => {
             state.screen = Screen::Cmd;
             state.ensure_screen_data(Screen::Cmd);
@@ -851,9 +1319,29 @@ pub fn handle_key(state: &mut TuiState, code: KeyCode, mods: KeyModifiers) {
         KeyCode::Char('T') => state.show_tape = !state.show_tape,
         KeyCode::Char('/') => {
             state.prompt_mode = true;
-            state.prompt_input.clear();
+            state.prompt_input = if matches!(state.screen, Screen::Cmd | Screen::Scan) {
+                state.filter_query.clone()
+            } else {
+                String::new()
+            };
         }
         KeyCode::Char('o') => open_contextual_order_modal(state),
+        KeyCode::Char('f') if state.screen == Screen::Cmd => {
+            state.cycle_cmd_universe();
+        }
+        KeyCode::Down | KeyCode::Char('j') if state.screen == Screen::Portfolio => {
+            state.jump_active_list(1);
+        }
+        KeyCode::Up | KeyCode::Char('k') if state.screen == Screen::Portfolio => {
+            state.jump_active_list(-1);
+        }
+        KeyCode::Enter if state.screen == Screen::Portfolio => {
+            if let Some(sig) = state.live_signals.get(state.portfolio_cand_idx) {
+                let sym = sig.ticker.clone();
+                state.refresh_ticker(sym);
+                state.screen = Screen::Inspect;
+            }
+        }
 
         // [1] CMD watchlist navigation & sort
         KeyCode::Down | KeyCode::Char('j') if state.screen == Screen::Cmd => {
@@ -941,11 +1429,11 @@ pub fn handle_key(state: &mut TuiState, code: KeyCode, mods: KeyModifiers) {
         KeyCode::Enter if state.screen == Screen::Scan => {
             let sym = match state.scan_mode {
                 ScanMode::PitResearch => state
-                    .screener_rows
+                    .filtered_screener_rows()
                     .get(state.selected_idx)
                     .map(|r| r.symbol.clone()),
                 ScanMode::LiveOnnx => state
-                    .live_signals
+                    .filtered_live_signals()
                     .get(state.selected_idx)
                     .map(|s| s.ticker.clone()),
             };
@@ -1153,7 +1641,8 @@ fn open_contextual_order_modal(state: &mut TuiState) {
     match state.screen {
         Screen::Scan => match state.scan_mode {
             ScanMode::PitResearch => {
-                if let Some(row) = state.screener_rows.get(state.selected_idx).cloned() {
+                let rows = state.filtered_screener_rows();
+                if let Some(row) = rows.get(state.selected_idx).copied().cloned() {
                     state.open_order_modal(row.symbol, row.close_idr, true);
                 } else {
                     let px = latest_price_or(&state.app, &state.active_ticker);
@@ -1161,7 +1650,8 @@ fn open_contextual_order_modal(state: &mut TuiState) {
                 }
             }
             ScanMode::LiveOnnx => {
-                if let Some(sig) = state.live_signals.get(state.selected_idx).cloned() {
+                let sigs = state.filtered_live_signals();
+                if let Some(sig) = sigs.get(state.selected_idx).copied().cloned() {
                     let locked = sig.track.eq_ignore_ascii_case("research");
                     state.open_order_modal(sig.ticker, sig.price_idr, locked);
                 } else {
@@ -1170,6 +1660,22 @@ fn open_contextual_order_modal(state: &mut TuiState) {
                 }
             }
         },
+        Screen::Portfolio => {
+            if state
+                .portfolio
+                .as_ref()
+                .map(|p| p.positions.is_empty())
+                .unwrap_or(true)
+            {
+                if let Some(sig) = state.live_signals.get(state.portfolio_cand_idx).cloned() {
+                    let locked = sig.track.eq_ignore_ascii_case("research");
+                    state.open_order_modal(sig.ticker, sig.price_idr, locked);
+                    return;
+                }
+            }
+            let px = latest_price_or(&state.app, &state.active_ticker);
+            state.open_order_modal(state.active_ticker.clone(), px, false);
+        }
         Screen::Cmd => {
             let wl = state.cmd_watchlist();
             if let Some(w) = wl.get(state.cmd_selected_idx) {
@@ -1364,7 +1870,8 @@ pub fn draw_ui(f: &mut Frame<'_>, state: &TuiState) {
     }
     f.render_widget(Block::default().style(t.base()), root_area);
 
-    let constraints = if state.show_tape && root_area.height >= 6 {
+    let show_tape = state.show_tape && root_area.height >= 18;
+    let constraints = if show_tape {
         vec![
             Constraint::Length(1),
             Constraint::Length(1),
@@ -1385,17 +1892,28 @@ pub fn draw_ui(f: &mut Frame<'_>, state: &TuiState) {
         .split(root_area);
 
     draw_topbar(f, chunks[0], state);
-    if state.show_tape && chunks[1].height > 0 {
+    if show_tape && chunks[1].height > 0 {
         draw_tape(f, chunks[1], state);
     }
 
+    let body_area = if root_area.width >= 130 {
+        Rect::new(
+            chunks[2].x + 1,
+            chunks[2].y,
+            chunks[2].width.saturating_sub(2),
+            chunks[2].height,
+        )
+    } else {
+        chunks[2]
+    };
+
     match state.screen {
-        Screen::Cmd => draw_cmd(f, chunks[2], state),
-        Screen::Scan => draw_scan(f, chunks[2], state),
-        Screen::Inspect => draw_inspect(f, chunks[2], state),
-        Screen::Portfolio => draw_portfolio(f, chunks[2], state),
-        Screen::Backtest => draw_backtest(f, chunks[2], state),
-        Screen::System => draw_system(f, chunks[2], state),
+        Screen::Cmd => draw_cmd(f, body_area, state),
+        Screen::Scan => draw_scan(f, body_area, state),
+        Screen::Inspect => draw_inspect(f, body_area, state),
+        Screen::Portfolio => draw_portfolio(f, body_area, state),
+        Screen::Backtest => draw_backtest(f, body_area, state),
+        Screen::System => draw_system(f, body_area, state),
     }
 
     draw_footer(f, chunks[3], state);
@@ -1411,76 +1929,95 @@ pub fn draw_ui(f: &mut Frame<'_>, state: &TuiState) {
 fn draw_topbar(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let t = &state.theme;
     let (jats_label, jats_open, clock) = jats_session_status(Utc::now());
-    let mode_lbl = match state.mode {
-        TuiBackendMode::Daemon => " DAEMON ",
-        TuiBackendMode::Local => " LOCAL ",
-    };
+    let compact = area.width < 84;
+    let has_ks = state.app.is_kill_switch_active();
 
     let mut left_spans = vec![
-        Span::styled(" FOLIUM ", t.brand_pill()),
-        Span::raw(" "),
-        Span::styled(
-            mode_lbl,
-            if state.mode == TuiBackendMode::Daemon {
-                t.badge_positive()
-            } else {
-                t.badge_muted()
-            },
-        ),
-        Span::styled("  ", t.muted()),
+        Span::styled("◆", t.positive()),
+        Span::styled(" FOLIUM  ", t.header()),
     ];
-    let mut left_w: usize = 8 + 1 + mode_lbl.len() + 2;
+    let mut left_w: usize = 10;
 
-    let tabs = [
-        (Screen::Cmd, "1 CMD"),
-        (Screen::Scan, "2 SCAN"),
-        (Screen::Inspect, "3 INSPECT"),
-        (Screen::Portfolio, "4 PORT"),
-        (Screen::Backtest, "5 BT"),
-        (Screen::System, "6 SYS"),
-    ];
-    for (scr, lbl) in tabs {
-        let seg = format!(" {lbl} ");
-        let seg_w = seg.len() + 1;
+    // Safety lock pinned immediately after brand so it NEVER collapses even at 40x14
+    if has_ks {
+        left_spans.push(Span::styled(" KILL-SWITCH ", t.badge_negative()));
+        left_spans.push(Span::raw(" "));
+        left_w += 14;
+    }
+
+    if compact {
+        let dot = if state.mode == TuiBackendMode::Daemon { "●" } else { "○" };
+        left_spans.push(Span::styled(
+            format!("{dot}  "),
+            if state.mode == TuiBackendMode::Daemon { t.positive() } else { t.muted() },
+        ));
+        left_w += 4;
+    } else {
+        let (dot, txt, st) = match state.mode {
+            TuiBackendMode::Daemon => ("●", "DAEMON", t.positive()),
+            TuiBackendMode::Local => ("○", "LOCAL ", t.muted()),
+        };
+        left_spans.push(Span::styled(dot, st));
+        left_spans.push(Span::styled(format!(" {txt} "), t.muted()));
+        left_w += 9;
+    }
+
+    let tabs: &[(Screen, &str)] = if compact {
+        &[
+            (Screen::Cmd, " 1 "),
+            (Screen::Scan, " 2 "),
+            (Screen::Inspect, " 3 "),
+            (Screen::Portfolio, " 4 "),
+            (Screen::Backtest, " 5 "),
+            (Screen::System, " 6 "),
+        ]
+    } else {
+        &[
+            (Screen::Cmd, " 1 CMD "),
+            (Screen::Scan, " 2 SCAN "),
+            (Screen::Inspect, " 3 INSPECT "),
+            (Screen::Portfolio, " 4 PORT "),
+            (Screen::Backtest, " 5 BT "),
+            (Screen::System, " 6 SYS "),
+        ]
+    };
+    for &(scr, lbl) in tabs {
         if state.screen == scr {
-            left_spans.push(Span::styled(seg, t.tab_active()));
+            left_spans.push(Span::styled(lbl, t.tab_active()));
         } else {
-            left_spans.push(Span::styled(seg, t.tab_inactive()));
+            left_spans.push(Span::styled(lbl, t.tab_inactive()));
         }
         left_spans.push(Span::raw(" "));
-        left_w += seg_w;
+        left_w += lbl.len() + 1;
     }
 
-    let mut right_spans = Vec::new();
-    let mut right_w: usize = 0;
-    if state.app.is_kill_switch_active() {
-        let ks = " KILL-SWITCH ";
-        right_spans.push(Span::styled(ks, t.badge_negative()));
-        right_spans.push(Span::raw(" "));
-        right_w += ks.len() + 1;
-    }
-    let jats_seg = jats_label.to_string();
-    right_spans.push(Span::styled(
-        jats_seg.clone(),
-        if jats_open { t.positive() } else { t.label() },
-    ));
-    right_w += jats_seg.len();
-    let clock_short = clock.split_whitespace().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");
-    let clock_seg = format!("  {clock_short}  [?] ");
-    right_spans.push(Span::styled(clock_seg.clone(), t.header()));
-    right_w += clock_seg.len();
+    let clock_short = clock
+        .split_whitespace()
+        .rev()
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let jats_dot_st = if jats_open { t.positive() } else { t.muted() };
+    let right_spans = vec![
+        Span::styled(if jats_open { "● " } else { "○ " }, jats_dot_st),
+        Span::styled(jats_label.to_string(), if jats_open { t.header() } else { t.label() }),
+        Span::styled(format!("  {clock_short}  "), t.header()),
+        Span::styled(" ? ", t.keycap()),
+        Span::raw(" "),
+    ];
+    let right_w: usize = 2 + jats_label.len() + 2 + clock_short.len() + 6;
 
     let total_w = area.width as usize;
     if total_w > left_w + right_w {
-        let pad = total_w - left_w - right_w;
-        left_spans.push(Span::raw(" ".repeat(pad)));
+        left_spans.push(Span::raw(" ".repeat(total_w - left_w - right_w)));
         left_spans.extend(right_spans);
     } else if total_w > left_w + 10 {
-        let gap = 1;
-        left_spans.push(Span::raw(" ".repeat(gap)));
-        let remain = total_w.saturating_sub(left_w + gap);
-        let compact = short_str(&format!("{jats_label} {clock_short}"), remain);
-        left_spans.push(Span::styled(compact, t.label()));
+        left_spans.push(Span::raw(" "));
+        let rem = total_w.saturating_sub(left_w + 1);
+        left_spans.push(Span::styled(short_str(&clock_short, rem), t.label()));
     }
 
     f.render_widget(
@@ -1492,17 +2029,16 @@ fn draw_topbar(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
 fn draw_tape(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let t = &state.theme;
     let max_w = area.width as usize;
-    let mut spans = vec![Span::styled(" TAPE ", t.muted())];
-    let mut used = 6usize;
+    let mut spans = vec![Span::raw(" ")];
+    let mut used = 1usize;
 
     if let Some(m) = state.macro_rows.last() {
         if let Some(tag) = &m.regime_tag {
             let txt = format!(" {tag} ");
             let w = txt.len();
-            if used + w + 2 <= max_w {
+            if used + w < max_w {
                 spans.push(Span::styled(txt, t.provenance_research()));
-                spans.push(Span::raw(" "));
-                used += w + 1;
+                used += w;
             }
         }
     }
@@ -1512,53 +2048,58 @@ fn draw_tape(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         if used + sep_w + item_w > max_w {
             return false;
         }
-        spans.push(Span::styled(" | ", t.track_style()));
+        if used > 1 {
+            spans.push(Span::styled(" · ", t.track_style()));
+            used += sep_w;
+        } else {
+            spans.push(Span::raw(" "));
+            used += 1;
+        }
         spans.extend(parts);
-        used += sep_w + item_w;
+        used += item_w;
         true
     };
 
     if let Some(m) = state.macro_rows.last() {
         if let Some(fx) = m.usdidr_mid {
-            let ret = m.usdidr_ret_20d.unwrap_or(0.0) * 100.0;
-            let st = if ret > 0.0 { t.negative() } else { t.positive() };
-            let arrow = if ret > 0.0 { "▲" } else { "▼" };
             let p1 = format!("USD/IDR {} ", fmt_idr_int(fx));
-            let p2 = format!("{arrow}{ret:+.2}%");
-            let item_w = p1.chars().count() + p2.chars().count();
-            push_item(vec![Span::styled(p1, t.label()), Span::styled(p2, st)], item_w);
+            let s2 = signed_pct_spans(m.usdidr_ret_20d, 100.0, 2, true, t);
+            let w2: usize = s2.iter().map(|s| s.content.chars().count()).sum();
+            let mut parts = vec![Span::styled(p1.clone(), t.label())];
+            parts.extend(s2);
+            push_item(parts, p1.chars().count() + w2);
         }
-        if let Some(er) = m.eido_ret_20d {
-            let pct = er * 100.0;
-            let st = if pct >= 0.0 { t.positive() } else { t.negative() };
-            let p1 = "EIDO ";
-            let p2 = format!("{pct:+.1}%");
-            push_item(vec![Span::styled(p1, t.label()), Span::styled(p2.clone(), st)], p1.len() + p2.len());
+        if m.eido_ret_20d.is_some() {
+            let s2 = signed_pct_spans(m.eido_ret_20d, 100.0, 1, false, t);
+            let w2: usize = s2.iter().map(|s| s.content.chars().count()).sum();
+            let mut parts = vec![Span::styled("EIDO ", t.muted())];
+            parts.extend(s2);
+            push_item(parts, 5 + w2);
         }
-        if let Some(br) = m.brent_ret_20d {
-            let pct = br * 100.0;
-            let st = if pct >= 0.0 { t.positive() } else { t.negative() };
-            let p1 = "BRENT ";
-            let p2 = format!("{pct:+.1}%");
-            push_item(vec![Span::styled(p1, t.label()), Span::styled(p2.clone(), st)], p1.len() + p2.len());
+        if m.brent_ret_20d.is_some() {
+            let s2 = signed_pct_spans(m.brent_ret_20d, 100.0, 1, false, t);
+            let w2: usize = s2.iter().map(|s| s.content.chars().count()).sum();
+            let mut parts = vec![Span::styled("BRENT ", t.muted())];
+            parts.extend(s2);
+            push_item(parts, 6 + w2);
         }
-        if let Some(gd) = m.gld_ret_20d {
-            let pct = gd * 100.0;
-            let st = if pct >= 0.0 { t.positive() } else { t.negative() };
-            let p1 = "GOLD ";
-            let p2 = format!("{pct:+.1}%");
-            push_item(vec![Span::styled(p1, t.label()), Span::styled(p2.clone(), st)], p1.len() + p2.len());
+        if m.gld_ret_20d.is_some() {
+            let s2 = signed_pct_spans(m.gld_ret_20d, 100.0, 1, false, t);
+            let w2: usize = s2.iter().map(|s| s.content.chars().count()).sum();
+            let mut parts = vec![Span::styled("GOLD ", t.muted())];
+            parts.extend(s2);
+            push_item(parts, 5 + w2);
         }
     }
 
     for row in &state.screener_rows {
-        let r20 = row.ret_20d.unwrap_or(0.0) * 100.0;
-        let st = if r20 >= 0.0 { t.positive() } else { t.negative() };
-        let sym = row.symbol.strip_suffix(".JK").unwrap_or(&row.symbol);
+        let sym = strip_jk(&row.symbol);
         let p1 = format!("{sym} {} ", fmt_idr_int(row.close_idr));
-        let p2 = format!("{r20:+.1}%");
-        let item_w = p1.len() + p2.len();
-        if !push_item(vec![Span::styled(p1, t.header()), Span::styled(p2, st)], item_w) {
+        let s2 = signed_pct_spans(row.ret_20d, 100.0, 1, false, t);
+        let w2: usize = s2.iter().map(|s| s.content.chars().count()).sum();
+        let mut parts = vec![Span::styled(p1.clone(), t.header())];
+        parts.extend(s2);
+        if !push_item(parts, p1.chars().count() + w2) {
             break;
         }
     }
@@ -1569,38 +2110,452 @@ fn draw_tape(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     );
 }
 
+fn draw_cmd_risk_card(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let t = &state.theme;
+    let rs = &state.risk_status;
+    let ks_active = rs.kill_switch_active;
+    let prod_m = state.health_cache.prod_model.as_deref().unwrap_or("momentum");
+
+    let mut risk_lines = Vec::new();
+    let mut ks_line = vec![Span::styled("KS ", t.muted())];
+    if ks_active {
+        ks_line.push(Span::styled(" LOCKED ", t.badge_negative()));
+    } else {
+        ks_line.extend(t.armed_badge_spans());
+    }
+    ks_line.push(Span::styled("  ", t.muted()));
+    ks_line.push(Span::styled(short_str(prod_m, 14), t.label()));
+    risk_lines.push(Line::from(ks_line));
+
+    if let Some(ref s) = state.portfolio {
+        risk_lines.push(Line::from(vec![
+            Span::styled("NAV  ", t.muted()),
+            Span::styled(format!("{:<11}", fmt_idr_compact(s.nav_idr)), t.header()),
+            Span::styled("Cash ", t.muted()),
+            Span::styled(fmt_idr_compact(s.cash_idr), t.label()),
+        ]));
+        let mut ret_line = vec![Span::styled("Ret  ", t.muted())];
+        ret_line.extend(signed_pct_spans(Some(s.total_return_pct), 1.0, 2, false, t));
+        ret_line.push(Span::styled("   Pos ", t.muted()));
+        ret_line.push(Span::styled(format!("{}", s.positions.len()), t.header()));
+        risk_lines.push(Line::from(ret_line));
+    } else {
+        risk_lines.push(Line::from(Span::styled("Portfolio unavailable", t.muted())));
+    }
+
+    let gauge_w = area.width.saturating_sub(24).clamp(6, 16) as usize;
+    let dd_lim = rs.max_drawdown_stop.abs().max(0.01);
+    let dd_util = (rs.drawdown_pct.abs() / dd_lim) * 100.0;
+    let dd_st = if dd_util >= 80.0 {
+        t.negative_glyph()
+    } else if dd_util >= 50.0 {
+        t.warning()
+    } else {
+        t.positive()
+    };
+    let mut dd_line = vec![
+        Span::styled("DD   ", t.muted()),
+        Span::styled(format!("{:+5.2}%/-{:>4.1}% ", rs.drawdown_pct, dd_lim), t.label()),
+    ];
+    dd_line.extend(charts::gauge_bar_spans(dd_util, gauge_w, dd_st, t.track_style()));
+    risk_lines.push(Line::from(dd_line));
+
+    let dl_lim = rs.daily_loss_limit.abs().max(0.01);
+    let dl_util = (rs.daily_pnl_pct.min(0.0).abs() / dl_lim) * 100.0;
+    let dl_st = if dl_util >= 80.0 {
+        t.negative_glyph()
+    } else if dl_util >= 50.0 {
+        t.warning()
+    } else {
+        t.positive()
+    };
+    let mut dl_line = vec![
+        Span::styled("Day  ", t.muted()),
+        Span::styled(format!("{:+5.2}%/-{:>4.1}% ", rs.daily_pnl_pct, dl_lim), t.label()),
+    ];
+    dl_line.extend(charts::gauge_bar_spans(dl_util, gauge_w, dl_st, t.track_style()));
+    risk_lines.push(Line::from(dl_line));
+
+    f.render_widget(
+        Paragraph::new(risk_lines).block(t.panel_card_widget("RISK GUARDRAILS")),
+        area,
+    );
+}
+
+fn draw_cmd_macro_card(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let t = &state.theme;
+    let mut lines = Vec::new();
+    if let Some(m) = state.macro_rows.last() {
+        let tag = m.regime_tag.clone().unwrap_or_else(|| "NEUTRAL".into());
+        lines.push(Line::from(vec![
+            Span::styled(format!("{}  ", m.date), t.muted()),
+            Span::styled(format!(" {tag} "), t.provenance_research()),
+        ]));
+        let mut r1 = vec![
+            Span::styled("FX  ", t.muted()),
+            Span::styled(
+                format!("{} ", m.usdidr_mid.map(fmt_idr_int).unwrap_or_else(|| "--".into())),
+                t.header(),
+            ),
+        ];
+        r1.extend(signed_pct_spans(m.usdidr_ret_20d, 100.0, 2, true, t));
+        lines.push(Line::from(r1));
+
+        let mut r2 = vec![Span::styled("EIDO ", t.muted())];
+        r2.extend(signed_pct_spans(m.eido_ret_20d, 100.0, 2, false, t));
+        r2.push(Span::styled("  Fl ", t.muted()));
+        r2.extend(signed_pct_spans(m.eido_flow_pct_20d, 100.0, 2, false, t));
+        lines.push(Line::from(r2));
+
+        let mut r3 = vec![Span::styled("BRNT ", t.muted())];
+        r3.extend(signed_pct_spans(m.brent_ret_20d, 100.0, 2, false, t));
+        r3.push(Span::styled("  GLD ", t.muted()));
+        r3.extend(signed_pct_spans(m.gld_ret_20d, 100.0, 2, false, t));
+        lines.push(Line::from(r3));
+
+        let mut r4 = vec![Span::styled("ETF  ", t.muted())];
+        r4.extend(signed_pct_spans(m.idx_etf_flow_pct_20d, 100.0, 2, false, t));
+        r4.push(Span::styled("  PIHPS ", t.muted()));
+        r4.push(Span::styled(
+            m.pihps_trad_mom_21d
+                .map(|v| format!("{:+.2}%", v * 100.0))
+                .unwrap_or_else(|| "--".into()),
+            t.warning(),
+        ));
+        lines.push(Line::from(r4));
+
+        lines.push(Line::from(vec![
+            Span::styled("10Y-2Y ", t.muted()),
+            Span::styled(
+                m.us_10y_2y_spread
+                    .map(|v| format!("{v:+.2}"))
+                    .unwrap_or_else(|| "--".into()),
+                t.label(),
+            ),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled("No macro snapshot loaded", t.muted())));
+    }
+    f.render_widget(
+        Paragraph::new(lines).block(t.panel_card_widget("6-FACTOR MACRO")),
+        area,
+    );
+}
+
+fn draw_cmd_leaders_card(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let t = &state.theme;
+    let mut by_ksei: Vec<&ScreenerPitRow> = state
+        .screener_rows
+        .iter()
+        .filter(|r| r.smart_vs_retail_d3m.is_some())
+        .collect();
+    by_ksei.sort_by(|a, b| {
+        b.smart_vs_retail_d3m
+            .unwrap_or(f64::NEG_INFINITY)
+            .partial_cmp(&a.smart_vs_retail_d3m.unwrap_or(f64::NEG_INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut by_alpha: Vec<&ScreenerPitRow> = state
+        .screener_rows
+        .iter()
+        .filter(|r| r.alpha_z.is_some())
+        .collect();
+    by_alpha.sort_by(|a, b| {
+        b.alpha_z
+            .unwrap_or(f64::NEG_INFINITY)
+            .partial_cmp(&a.alpha_z.unwrap_or(f64::NEG_INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let take_n = if area.height >= 10 { 3 } else { 2 };
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let mut lines = vec![t.section_divider("KSEI 3M INFLOW", inner_w)];
+    for r in by_ksei.iter().take(take_n) {
+        let mut l = vec![Span::styled(format!("{:<6} ", strip_jk(&r.symbol)), t.header())];
+        l.extend(signed_pct_spans(r.smart_vs_retail_d3m, 100.0, 2, false, t));
+        lines.push(Line::from(l));
+    }
+    lines.push(t.section_divider("RESEARCH ALPHA Z", inner_w));
+    for r in by_alpha.iter().take(take_n) {
+        let mut l = vec![
+            Span::styled(format!("{:<6} ", strip_jk(&r.symbol)), t.header()),
+            Span::styled(format!("{:+5.2} ", r.alpha_z.unwrap_or(0.0)), t.label()),
+        ];
+        l.extend(charts::confidence_pips_spans(
+            r.confidence_1_5.unwrap_or(0).clamp(0, 5) as u8,
+            5,
+            t,
+        ));
+        lines.push(Line::from(l));
+    }
+    f.render_widget(
+        Paragraph::new(lines).block(t.panel_card_widget("FLOW & ALPHA LEADERS")),
+        area,
+    );
+}
+
+fn draw_cmd_spotlight_card(
+    f: &mut Frame<'_>,
+    area: Rect,
+    state: &TuiState,
+    sel_wl: Option<&WatchlistEntry>,
+    show_ksei_chart: bool,
+) {
+    let t = &state.theme;
+    let sel_scr = sel_wl.and_then(|w| state.screener_rows.iter().find(|r| r.symbol == w.symbol));
+    let spot_title = match sel_wl {
+        Some(w) => format!(
+            "SPOTLIGHT: {} ({})",
+            strip_jk(&w.symbol),
+            if w.is_live { "LIVE" } else { "PIT" }
+        ),
+        None => "SPOTLIGHT".into(),
+    };
+    let block = t.panel_card_widget(&spot_title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height < 4 || inner.width < 10 {
+        return;
+    }
+
+    let ksei_h: u16 = if show_ksei_chart && inner.height >= 20 {
+        8
+    } else {
+        0
+    };
+    let body_avail = inner.height.saturating_sub(ksei_h);
+    let spark_h = if body_avail >= 16 {
+        (body_avail / 3).clamp(4, 10)
+    } else if body_avail >= 11 {
+        5
+    } else {
+        3
+    };
+    let mut c = vec![
+        Constraint::Length(1),
+        Constraint::Length(spark_h),
+        Constraint::Min(4),
+    ];
+    if ksei_h > 0 {
+        c.push(Constraint::Length(ksei_h));
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(c)
+        .split(inner);
+
+    if let Some(w) = sel_wl {
+        let mut hdr = split_ticker_spans(&w.symbol, t);
+        hdr.push(Span::raw(" "));
+        hdr.push(Span::styled(
+            format!(" {} ", short_str(w.sector.as_deref().unwrap_or("IDX"), 16)),
+            t.badge_muted(),
+        ));
+        hdr.push(Span::styled(format!("  Rp {} ", fmt_idr_int(w.close_idr)), t.header()));
+        hdr.extend(signed_pct_spans(w.ret_20d, 100.0, 1, false, t));
+        f.render_widget(Paragraph::new(Line::from(hdr)), chunks[0]);
+    }
+
+    if let Some(ref spot) = state.cmd_spotlight {
+        charts::render_mini_price_sparkline(f, chunks[1], &spot.ohlcv, t);
+    } else if !state.cmd_spotlight_ksei.is_empty() {
+        let vals: Vec<f64> = state
+            .cmd_spotlight_ksei
+            .iter()
+            .map(|r| r.smart_vs_retail_d3m.or(r.foreign_d3m).unwrap_or(0.0) * 100.0)
+            .collect();
+        let spark = charts::micro_spark_string(&vals, chunks[1].width.saturating_sub(14).clamp(6, 24) as usize);
+        let last_v = state.cmd_spotlight_ksei.last().and_then(|r| r.smart_vs_retail_d3m);
+        let mut l = vec![
+            Span::styled("KSEI 12M ", t.muted()),
+            Span::styled(spark, t.label()),
+            Span::raw("  "),
+        ];
+        l.extend(signed_pct_spans(last_v, 100.0, 2, false, t));
+        let lines = vec![
+            Line::from(l),
+            Line::from(Span::styled(
+                "PIT snapshot only (press [f] for LIVE symbols)",
+                t.muted(),
+            )),
+        ];
+        f.render_widget(Paragraph::new(lines), chunks[1]);
+    } else {
+        f.render_widget(
+            Paragraph::new("No cached OHLCV/KSEI (press [/] for live symbol)").style(t.muted()),
+            chunks[1],
+        );
+    }
+
+    let info_w = chunks[2].width as usize;
+    let mut info = Vec::new();
+    // Single-row stacked ONNX probability bar
+    if let Some(p) = state.cmd_spotlight.as_ref().and_then(|s| s.ml_probs) {
+        let (pl, pn, pp) = (p[0] as f64, p[1] as f64, p[2] as f64);
+        info.push(Line::from(vec![
+            Span::styled("ONNX  ", t.muted()),
+            Span::styled(format!("P {:4.1}% ", pp * 100.0), t.positive()),
+            Span::styled(format!("N {:4.1}% ", pn * 100.0), t.label()),
+            Span::styled(format!("L {:4.1}%", pl * 100.0), t.label()),
+        ]));
+        info.push(Line::from(charts::stacked_prob_bar_spans(
+            pp,
+            pn,
+            pl,
+            info_w.clamp(12, 48),
+            t,
+        )));
+    } else {
+        info.push(Line::from(Span::styled(
+            "ONNX  PIT-only (press [f] for LIVE)",
+            t.muted(),
+        )));
+    }
+
+    if let Some(r) = sel_scr {
+        let pairs = parse_driver_pairs(r.top_drivers.as_deref());
+        info.push(t.section_divider("RESEARCH ALPHA & DRIVERS", info_w));
+        let mut res_hdr = vec![
+            Span::styled("aZ ", t.muted()),
+            Span::styled(
+                r.alpha_z.map(|v| format!("{v:+.2}")).unwrap_or_else(|| "--".into()),
+                if r.alpha_z.unwrap_or(0.0) > 0.0 { t.positive() } else { t.label() },
+            ),
+            Span::styled("  Conf ", t.muted()),
+        ];
+        res_hdr.extend(charts::confidence_pips_spans(
+            r.confidence_1_5.unwrap_or(0).clamp(0, 5) as u8,
+            5,
+            t,
+        ));
+        info.push(Line::from(res_hdr));
+        if !pairs.is_empty() {
+            let max_abs = pairs.iter().map(|(_, v)| v.abs()).fold(0.0_f64, f64::max).max(0.01);
+            let lbl_w = info_w.saturating_sub(24).clamp(8, 16);
+            let half_w = info_w.saturating_sub(lbl_w + 10).div_ceil(2).clamp(3, 10);
+            for (name, val) in pairs.into_iter().take(3) {
+                info.push(charts::shap_driver_line(&name, val, max_abs, lbl_w, half_w, t));
+            }
+        }
+        info.push(t.section_divider("PIT FUNDAMENTALS", info_w));
+        info.push(Line::from(Span::styled(
+            format!(
+                "ROE {} · Mgn {} · EY {} · D/E {}",
+                r.roe_ann.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
+                r.net_margin.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
+                r.earnings_yield_pit.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
+                r.debt_to_equity.map(|v| format!("{v:.2}")).unwrap_or_else(|| "--".into()),
+            ),
+            t.label(),
+        )));
+    }
+    f.render_widget(Paragraph::new(info), chunks[2]);
+
+    if ksei_h > 0 {
+        charts::render_ksei_bar_chart(
+            f,
+            chunks[3],
+            "KSEI 12M FLOW",
+            &state.cmd_spotlight_ksei,
+            t,
+            false,
+        );
+    }
+}
+
 fn draw_cmd(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let t = &state.theme;
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(area);
-
-    // Left: Full-height scrolling Watchlist Table
     let watchlist = state.cmd_watchlist();
+    let compact = area.width < 84;
+    let wide = area.width >= 145;
+
+    let (wl_rect, mid_rect, right_rect) = if compact {
+        (area, None, None)
+    } else if wide {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .spacing(1)
+            .constraints([
+                Constraint::Percentage(46),
+                Constraint::Percentage(30),
+                Constraint::Percentage(24),
+            ])
+            .split(area);
+        (cols[0], Some(cols[1]), Some(cols[2]))
+    } else {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .spacing(1)
+            .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+            .split(area);
+        (cols[0], None, Some(cols[1]))
+    };
+
+    // Primary Watchlist Frame (clean tickers without .JK, right-aligned numeric headers, neutral Rank)
+    let filter_tag = if state.filter_query.is_empty() {
+        String::new()
+    } else {
+        format!(" /{}", state.filter_query)
+    };
     let wl_title = format!(
-        "1:CMD WATCHLIST [{}/{}]  Sort: {}",
+        "IDX WATCHLIST [{}/{}] {} · {}{filter_tag}",
         if watchlist.is_empty() { 0 } else { state.cmd_selected_idx + 1 },
         watchlist.len(),
+        state.cmd_universe.label(),
         state.sort_key.label()
     );
-    let wl_block = t.panel_block_widget(&wl_title, true);
-    let wl_inner = wl_block.inner(cols[0]);
+    let wl_block = t.panel_frame_widget(&wl_title, true);
+    let wl_inner = wl_block.inner(wl_rect);
     let vp_rows = wl_inner.height.saturating_sub(1) as usize;
     let (win_start, win_end) = visible_window(state.cmd_selected_idx, watchlist.len(), vp_rows);
 
-    let header = Row::new([
-        Cell::from("Ticker"),
-        Cell::from("Sector"),
-        Cell::from("Close"),
-        Cell::from("20D%"),
-        Cell::from("ADV20"),
-        Cell::from("Rank"),
-        Cell::from("KSEI 3M"),
-        Cell::from("AlphaZ"),
-        Cell::from("Src"),
-    ])
-    .style(t.table_header());
+    let sec_max = wl_inner.width.saturating_sub(if compact { 28 } else { 52 }).clamp(6, 22) as usize;
+
+    let (header, widths): (Row<'_>, Vec<Constraint>) = if compact {
+        (
+            Row::new([
+                Cell::from("Ticker"),
+                Cell::from(Line::from("Close").right_aligned()),
+                Cell::from(Line::from("20D%").right_aligned()),
+                Cell::from(Line::from("Rank").right_aligned()),
+                Cell::from("Src"),
+            ])
+            .style(t.table_header()),
+            vec![
+                Constraint::Min(8),
+                Constraint::Length(7),
+                Constraint::Length(8),
+                Constraint::Length(5),
+                Constraint::Length(4),
+            ],
+        )
+    } else {
+        (
+            Row::new([
+                Cell::from("Ticker"),
+                Cell::from("Sector"),
+                Cell::from(Line::from("Close").right_aligned()),
+                Cell::from(Line::from("20D%").right_aligned()),
+                Cell::from(Line::from("ADV").right_aligned()),
+                Cell::from(Line::from("Rank").right_aligned()),
+                Cell::from(Line::from("KSEI3M").right_aligned()),
+                Cell::from(Line::from("aZ").right_aligned()),
+                Cell::from("Src"),
+            ])
+            .style(t.table_header()),
+            vec![
+                Constraint::Length(7),
+                Constraint::Min(6),
+                Constraint::Length(7),
+                Constraint::Length(8),
+                Constraint::Length(5),
+                Constraint::Length(5),
+                Constraint::Length(8),
+                Constraint::Length(5),
+                Constraint::Length(4),
+            ],
+        )
+    };
 
     let rows: Vec<Row<'_>> = watchlist[win_start..win_end]
         .iter()
@@ -1608,7 +2563,6 @@ fn draw_cmd(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .map(|(off, w)| {
             let idx = win_start + off;
             let selected = idx == state.cmd_selected_idx;
-            let prefix = if selected { "▎" } else { " " };
             let row_style = if selected {
                 t.row_selected()
             } else if idx % 2 == 0 {
@@ -1616,634 +2570,244 @@ fn draw_cmd(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             } else {
                 t.row_odd()
             };
-            let ret_cell = match w.ret_20d {
-                Some(r) => {
-                    let pct = r * 100.0;
-                    let st = if pct >= 0.0 { t.positive() } else { t.negative() };
-                    Cell::from(format!("{pct:+6.1}%")).style(st)
-                }
-                None => Cell::from("   --").style(t.muted()),
-            };
-            let ksei_cell = match w.smart_vs_retail_d3m {
-                Some(v) => {
-                    let pct = v * 100.0;
-                    let st = if pct >= 0.0 { t.positive() } else { t.negative() };
-                    Cell::from(format!("{pct:+6.2}%")).style(st)
-                }
-                None => Cell::from("   --").style(t.muted()),
-            };
-            let az_cell = match w.alpha_z {
-                Some(v) => {
-                    let st = if v > 0.0 {
-                        t.positive()
-                    } else if v < 0.0 {
-                        t.negative()
-                    } else {
-                        t.label()
-                    };
-                    Cell::from(format!("{v:+5.2}")).style(st)
-                }
-                None => Cell::from("  --").style(t.muted()),
-            };
+            let tk_line = Line::from(vec![
+                if selected {
+                    Span::styled("▎", t.positive())
+                } else {
+                    Span::raw(" ")
+                },
+                Span::styled(strip_jk(&w.symbol).to_string(), t.header()),
+            ]);
+            let close_cell = Cell::from(
+                Line::from(if w.close_idr > 0.0 {
+                    fmt_idr_int(w.close_idr)
+                } else {
+                    "--".into()
+                })
+                .right_aligned(),
+            )
+            .style(t.label());
+            let ret_cell = signed_pct_cell(w.ret_20d, 100.0, 7, t);
+            let rank_cell = Cell::from(
+                Line::from(
+                    w.factor_rank_pct
+                        .map(|v| format!("{v:4.1}"))
+                        .unwrap_or_else(|| "--".into()),
+                )
+                .right_aligned(),
+            )
+            .style(t.header());
             let src_cell = if w.is_live {
-                Cell::from("LIVE").style(t.positive())
+                Cell::from("LIVE").style(t.badge_muted())
             } else {
                 Cell::from("PIT").style(t.muted())
             };
-            let sec_txt = short_str(w.sector.as_deref().unwrap_or("--"), 14);
-            Row::new([
-                Cell::from(format!("{prefix}{}", w.symbol)).style(t.header()),
-                Cell::from(sec_txt).style(t.muted()),
-                Cell::from(if w.close_idr > 0.0 {
-                    format!("{:>7}", fmt_idr_int(w.close_idr))
-                } else {
-                    "   --".into()
-                })
-                .style(t.label()),
-                ret_cell,
-                Cell::from(format!("{:>6}", fmt_adv_compact(w.adv20_idr))).style(t.label()),
-                Cell::from(
-                    w.factor_rank_pct
-                        .map(|v| format!("{v:5.1}"))
-                        .unwrap_or_else(|| "  --".into()),
-                )
-                .style(t.positive()),
-                ksei_cell,
-                az_cell,
-                src_cell,
-            ])
-            .style(row_style)
+
+            if compact {
+                Row::new([Cell::from(tk_line), close_cell, ret_cell, rank_cell, src_cell])
+                    .style(row_style)
+            } else {
+                let ksei_cell = signed_pct_cell(w.smart_vs_retail_d3m, 100.0, 7, t);
+                let az_cell = match w.alpha_z {
+                    Some(v) => Cell::from(Line::from(format!("{v:+.2}")).right_aligned()).style(
+                        if v > 0.0 { t.positive() } else { t.label() },
+                    ),
+                    None => Cell::from(Line::from("--").right_aligned()).style(t.muted()),
+                };
+                Row::new([
+                    Cell::from(tk_line),
+                    Cell::from(short_str(w.sector.as_deref().unwrap_or("--"), sec_max)).style(t.muted()),
+                    close_cell,
+                    ret_cell,
+                    Cell::from(Line::from(fmt_adv_compact(w.adv20_idr)).right_aligned()).style(t.label()),
+                    rank_cell,
+                    ksei_cell,
+                    az_cell,
+                    src_cell,
+                ])
+                .style(row_style)
+            }
         })
         .collect();
 
-    let wl_table = Table::new(
-        rows,
-        [
-            Constraint::Length(10),
-            Constraint::Min(6),
-            Constraint::Length(7),
-            Constraint::Length(7),
-            Constraint::Length(6),
-            Constraint::Length(5),
-            Constraint::Length(7),
-            Constraint::Length(6),
-            Constraint::Length(4),
-        ],
-    )
-    .column_spacing(1)
-    .header(header)
-    .block(wl_block);
-    f.render_widget(wl_table, cols[0]);
+    let wl_table = Table::new(rows, widths)
+        .column_spacing(1)
+        .header(header)
+        .block(wl_block);
+    f.render_widget(wl_table, wl_rect);
 
-    // Right: Tight 4-panel vertical stack (skip Leaders panel on compact height < 26)
-    let right_constraints = if area.height >= 26 {
-        vec![
-            Constraint::Min(10),
-            Constraint::Length(7),
-            Constraint::Length(7),
-            Constraint::Length(6),
-        ]
-    } else {
-        vec![
-            Constraint::Min(9),
-            Constraint::Length(7),
-            Constraint::Length(6),
-        ]
-    };
-    let right_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(right_constraints)
-        .split(cols[1]);
-
-    // 1. Selected Ticker Spotlight
     let sel_wl = watchlist.get(state.cmd_selected_idx);
-    let sel_scr = sel_wl.and_then(|w| state.screener_rows.iter().find(|r| r.symbol == w.symbol));
-    let spot_title = match sel_wl {
-        Some(w) => format!(
-            "SPOTLIGHT: {} ({})",
-            w.symbol,
-            if w.is_live { "LIVE" } else { "PIT" }
-        ),
-        None => "SPOTLIGHT".into(),
-    };
-    let spot_block = t.panel_block_widget(&spot_title, false);
-    let spot_inner = spot_block.inner(right_chunks[0]);
-    f.render_widget(spot_block, right_chunks[0]);
 
-    if spot_inner.height >= 4 && spot_inner.width >= 10 {
-        let spark_h = if spot_inner.height >= 12 {
-            6
-        } else if spot_inner.height >= 10 {
-            5
-        } else if spot_inner.height >= 8 {
-            4
+    if let Some(m_rect) = mid_rect {
+        // Widescreen 3-col: center Spotlight gets full height + tall Braille curve + KSEI 12M
+        draw_cmd_spotlight_card(f, m_rect, state, sel_wl, true);
+        if let Some(r_rect) = right_rect {
+            let r_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .spacing(1)
+                .constraints([
+                    Constraint::Length(7),
+                    Constraint::Length(8),
+                    Constraint::Min(9),
+                ])
+                .split(r_rect);
+            draw_cmd_risk_card(f, r_chunks[0], state);
+            draw_cmd_macro_card(f, r_chunks[1], state);
+            draw_cmd_leaders_card(f, r_chunks[2], state);
+        }
+    } else if let Some(r_rect) = right_rect {
+        // Standard 2-col (100..144)
+        let r_constraints = if r_rect.height >= 30 {
+            vec![
+                Constraint::Min(10),
+                Constraint::Length(6),
+                Constraint::Length(7),
+                Constraint::Length(8),
+            ]
         } else {
-            2
+            vec![
+                Constraint::Min(9),
+                Constraint::Length(6),
+                Constraint::Length(7),
+            ]
         };
-        let sp_chunks = Layout::default()
+        let r_chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(spark_h),
-                Constraint::Min(3),
-            ])
-            .split(spot_inner);
-
-        if let Some(w) = sel_wl {
-            let ret_s = w
-                .ret_20d
-                .map(|r| format!("{:+.1}%", r * 100.0))
-                .unwrap_or_else(|| "--".into());
-            let ret_st = if w.ret_20d.unwrap_or(0.0) >= 0.0 {
-                t.positive()
-            } else {
-                t.negative()
-            };
-            let hdr_line = Line::from(vec![
-                Span::styled(
-                    format!(" {} ", short_str(w.sector.as_deref().unwrap_or("IDX"), 16)),
-                    t.badge_muted(),
-                ),
-                Span::styled(format!("  Rp {} ", fmt_idr_int(w.close_idr)), t.header()),
-                Span::styled(format!("20D {ret_s}"), ret_st),
-            ]);
-            f.render_widget(Paragraph::new(hdr_line), sp_chunks[0]);
-        }
-
-        if let Some(ref spot) = state.cmd_spotlight {
-            charts::render_mini_price_sparkline(f, sp_chunks[1], &spot.ohlcv, t);
-        } else if !state.cmd_spotlight_ksei.is_empty() {
-            // Render compact 12M KSEI flow summary bars when local OHLCV is unavailable
-            let mut k_spans = vec![Span::styled(" KSEI 12M: ", t.muted())];
-            for r in state
-                .cmd_spotlight_ksei
-                .iter()
-                .rev()
-                .take(12)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-            {
-                let v = r.smart_vs_retail_d3m.or(r.foreign_d3m).unwrap_or(0.0);
-                let ch = if v.abs() < 0.002 {
-                    '▁'
-                } else if v.abs() < 0.01 {
-                    '▃'
-                } else if v.abs() < 0.03 {
-                    '▅'
-                } else {
-                    '█'
-                };
-                k_spans.push(Span::styled(
-                    ch.to_string(),
-                    if v >= 0.0 { t.positive() } else { t.negative() },
-                ));
-            }
-            let last_k = state
-                .cmd_spotlight_ksei
-                .last()
-                .and_then(|r| r.smart_vs_retail_d3m)
-                .map(|v| format!("  3M {:+.2}%", v * 100.0))
-                .unwrap_or_default();
-            k_spans.push(Span::styled(last_k, t.label()));
-            let hint = vec![
-                Line::from(k_spans),
-                Line::from(Span::styled(
-                    " PIT snapshot only (press / to check live symbols)",
-                    t.muted(),
-                )),
-            ];
-            f.render_widget(Paragraph::new(hint), sp_chunks[1]);
-        } else {
-            f.render_widget(
-                Paragraph::new(" No local OHLCV or KSEI bars cached").style(t.muted()),
-                sp_chunks[1],
-            );
-        }
-
-        let mut info_lines = Vec::new();
-        if let Some(ref spot) = state.cmd_spotlight {
-            if let Some(p) = spot.ml_probs {
-                let pl = (p[0] as f64) * 100.0;
-                let pn = (p[1] as f64) * 100.0;
-                let pp = (p[2] as f64) * 100.0;
-                info_lines.push(Line::from(vec![
-                    Span::styled(" ONNX ", t.muted()),
-                    Span::styled(format!("P:{pp:4.1}% "), t.positive()),
-                    Span::styled(format!("N:{pn:4.1}% "), t.label()),
-                    Span::styled(format!("L:{pl:4.1}%"), t.negative()),
-                ]));
-            } else {
-                info_lines.push(Line::from(Span::styled(
-                    " ONNX : unavailable for symbol",
-                    t.muted(),
-                )));
-            }
-        } else {
-            info_lines.push(Line::from(Span::styled(
-                " ONNX : PIT-only (no local OHLCV)",
-                t.muted(),
-            )));
-        }
-
-        if let Some(r) = sel_scr {
-            let az = r
-                .alpha_z
-                .map(|v| format!("{v:+.2}"))
-                .unwrap_or_else(|| "--".into());
-            let cf = r
-                .confidence_1_5
-                .map(|c| format!("{c}/5"))
-                .unwrap_or_else(|| "--".into());
-            let drv = parse_top_drivers(r.top_drivers.as_deref())
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| "no drivers".into());
-            info_lines.push(Line::from(vec![
-                Span::styled(" RES  ", t.warning()),
-                Span::styled(format!("aZ {az} C{cf} "), t.label()),
-                Span::styled(
-                    short_str(&drv, sp_chunks[2].width.saturating_sub(20) as usize),
-                    t.muted(),
-                ),
-            ]));
-            info_lines.push(Line::from(Span::styled(
-                format!(
-                    " PIT  ROE {} | Mgn {} | EY {} | DE {}",
-                    r.roe_ann
-                        .map(|v| format!("{:.1}%", v * 100.0))
-                        .unwrap_or_else(|| "--".into()),
-                    r.net_margin
-                        .map(|v| format!("{:.1}%", v * 100.0))
-                        .unwrap_or_else(|| "--".into()),
-                    r.earnings_yield_pit
-                        .map(|v| format!("{:.1}%", v * 100.0))
-                        .unwrap_or_else(|| "--".into()),
-                    r.debt_to_equity
-                        .map(|v| format!("{v:.2}"))
-                        .unwrap_or_else(|| "--".into()),
-                ),
-                t.label(),
-            )));
-        }
-        f.render_widget(Paragraph::new(info_lines), sp_chunks[2]);
-    }
-
-    // 2. Portfolio & Risk Guardrails (2-col compact + two-span gauge bars)
-    let rs = &state.risk_status;
-    let ks_active = rs.kill_switch_active;
-    let prod_m = state
-        .health_cache
-        .prod_model
-        .as_deref()
-        .unwrap_or("momentum");
-    let mut risk_lines = vec![Line::from(vec![
-        Span::styled(" KS ", t.muted()),
-        if ks_active {
-            Span::styled(" LOCKED ", t.badge_negative())
-        } else {
-            Span::styled(" ARMED ", t.badge_positive())
-        },
-        Span::styled("  Model ", t.muted()),
-        Span::styled(short_str(prod_m, 16), t.header()),
-    ])];
-
-    if let Some(ref s) = state.portfolio {
-        let pnl_st = if s.total_return_pct >= 0.0 {
-            t.positive()
-        } else {
-            t.negative()
-        };
-        risk_lines.push(Line::from(vec![
-            Span::styled(" NAV  ", t.muted()),
-            Span::styled(format!("{:<11}", fmt_idr_compact(s.nav_idr)), t.header()),
-            Span::styled("Cash ", t.muted()),
-            Span::styled(fmt_idr_compact(s.cash_idr), t.label()),
-        ]));
-        risk_lines.push(Line::from(vec![
-            Span::styled(" Ret  ", t.muted()),
-            Span::styled(format!("{:<11}", format!("{:+.2}%", s.total_return_pct)), pnl_st),
-            Span::styled("Pos  ", t.muted()),
-            Span::styled(format!("{}", s.positions.len()), t.header()),
-        ]));
-    } else {
-        risk_lines.push(Line::from(Span::styled(" Portfolio unavailable", t.muted())));
-    }
-
-    let dd_abs = rs.drawdown_pct.abs();
-    let dd_lim = rs.max_drawdown_stop.abs().max(0.01);
-    let dd_util = (dd_abs / dd_lim) * 100.0;
-    let dd_st = if dd_util >= 80.0 {
-        t.negative()
-    } else if dd_util >= 50.0 {
-        t.warning()
-    } else {
-        t.positive()
-    };
-    let mut dd_line = vec![
-        Span::styled(" DD   ", t.muted()),
-        Span::styled(format!("{:+5.2}%/-{:>4.1}% ", rs.drawdown_pct, dd_lim), dd_st),
-    ];
-    dd_line.extend(charts::gauge_bar_spans(dd_util, 12, dd_st, t.track_style()));
-    risk_lines.push(Line::from(dd_line));
-
-    let dl_abs = rs.daily_pnl_pct.min(0.0).abs();
-    let dl_lim = rs.daily_loss_limit.abs().max(0.01);
-    let dl_util = (dl_abs / dl_lim) * 100.0;
-    let dl_st = if dl_util >= 80.0 {
-        t.negative()
-    } else if dl_util >= 50.0 {
-        t.warning()
-    } else {
-        t.positive()
-    };
-    let mut dl_line = vec![
-        Span::styled(" Day  ", t.muted()),
-        Span::styled(format!("{:+5.2}%/-{:>4.1}% ", rs.daily_pnl_pct, dl_lim), dl_st),
-    ];
-    dl_line.extend(charts::gauge_bar_spans(dl_util, 12, dl_st, t.track_style()));
-    risk_lines.push(Line::from(dl_line));
-
-    f.render_widget(
-        Paragraph::new(risk_lines).block(t.panel_block_widget("PORTFOLIO & RISK GUARDRAILS", false)),
-        right_chunks[1],
-    );
-
-    // 3. 6-Factor Macro Regime (2-column compact)
-    let mut macro_lines = Vec::new();
-    if let Some(m) = state.macro_rows.last() {
-        let tag = m.regime_tag.clone().unwrap_or_else(|| "NEUTRAL".into());
-        let fmt_opt_pct = |v: Option<f64>| -> String {
-            v.map(|x| {
-                let p = if x.abs() < 0.00005 { 0.0 } else { x * 100.0 };
-                format!("{p:+.2}%")
-            })
-            .unwrap_or_else(|| "--".into())
-        };
-        let style_pct = |v: Option<f64>, invert: bool| -> Style {
-            match v {
-                Some(x) => {
-                    let good = if invert { x < 0.0 } else { x >= 0.0 };
-                    if good { t.positive() } else { t.negative() }
-                }
-                None => t.muted(),
-            }
-        };
-        macro_lines.push(Line::from(vec![
-            Span::styled(format!(" As-of {}  ", m.date), t.muted()),
-            Span::styled(format!(" {tag} "), t.provenance_research()),
-        ]));
-        macro_lines.push(Line::from(vec![
-            Span::styled(" USD/IDR ", t.muted()),
-            Span::styled(
-                format!("{} ", m.usdidr_mid.map(fmt_idr_int).unwrap_or_else(|| "--".into())),
-                t.header(),
-            ),
-            Span::styled(format!("{:<8}", fmt_opt_pct(m.usdidr_ret_20d)), style_pct(m.usdidr_ret_20d, true)),
-            Span::styled("EIDO ", t.muted()),
-            Span::styled(fmt_opt_pct(m.eido_ret_20d), style_pct(m.eido_ret_20d, false)),
-        ]));
-        macro_lines.push(Line::from(vec![
-            Span::styled(" IDX ETF ", t.muted()),
-            Span::styled(format!("{:<15}", fmt_opt_pct(m.idx_etf_flow_pct_20d)), style_pct(m.idx_etf_flow_pct_20d, false)),
-            Span::styled("Brent ", t.muted()),
-            Span::styled(fmt_opt_pct(m.brent_ret_20d), style_pct(m.brent_ret_20d, false)),
-        ]));
-        macro_lines.push(Line::from(vec![
-            Span::styled(" Gold    ", t.muted()),
-            Span::styled(format!("{:<15}", fmt_opt_pct(m.gld_ret_20d)), style_pct(m.gld_ret_20d, false)),
-            Span::styled("PIHPS ", t.muted()),
-            Span::styled(fmt_opt_pct(m.pihps_trad_mom_21d), t.warning()),
-        ]));
-        macro_lines.push(Line::from(vec![
-            Span::styled(" 10Y-2Y  ", t.muted()),
-            Span::styled(
-                format!("{:<15}", m.us_10y_2y_spread.map(|v| format!("{v:+.2}")).unwrap_or_else(|| "--".into())),
-                t.label(),
-            ),
-            Span::styled("EIDO Fl ", t.muted()),
-            Span::styled(fmt_opt_pct(m.eido_flow_pct_20d), style_pct(m.eido_flow_pct_20d, false)),
-        ]));
-    } else {
-        macro_lines.push(Line::from(Span::styled(" No 6-factor macro snapshot loaded", t.muted())));
-    }
-    f.render_widget(
-        Paragraph::new(macro_lines).block(t.panel_block_widget("6-FACTOR MACRO REGIME", false)),
-        right_chunks[2],
-    );
-
-    // 4. Smart Money & Alpha Leaders (2-col mini-table when height >= 26)
-    if right_chunks.len() > 3 {
-        let mut by_ksei: Vec<&ScreenerPitRow> = state
-            .screener_rows
-            .iter()
-            .filter(|r| r.smart_vs_retail_d3m.is_some())
-            .collect();
-        by_ksei.sort_by(|a, b| {
-            b.smart_vs_retail_d3m
-                .unwrap_or(f64::NEG_INFINITY)
-                .partial_cmp(&a.smart_vs_retail_d3m.unwrap_or(f64::NEG_INFINITY))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let mut by_alpha: Vec<&ScreenerPitRow> = state
-            .screener_rows
-            .iter()
-            .filter(|r| r.alpha_z.is_some())
-            .collect();
-        by_alpha.sort_by(|a, b| {
-            b.alpha_z
-                .unwrap_or(f64::NEG_INFINITY)
-                .partial_cmp(&a.alpha_z.unwrap_or(f64::NEG_INFINITY))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let mut ldr_lines = vec![Line::from(vec![
-            Span::styled(" KSEI 3M INFLOW      ", t.table_header()),
-            Span::styled(" │ ", t.track_style()),
-            Span::styled("RESEARCH ALPHA Z    ", t.table_header()),
-        ])];
-        for i in 0..3 {
-            let k_part = match by_ksei.get(i) {
-                Some(r) => {
-                    let sym = r.symbol.strip_suffix(".JK").unwrap_or(&r.symbol);
-                    format!(" {:<6} {:+7.2}%     ", sym, r.smart_vs_retail_d3m.unwrap_or(0.0) * 100.0)
-                }
-                None => " --                  ".into(),
-            };
-            let a_part = match by_alpha.get(i) {
-                Some(r) => {
-                    let sym = r.symbol.strip_suffix(".JK").unwrap_or(&r.symbol);
-                    format!(" {:<6} {:+5.2} C{}/5  ", sym, r.alpha_z.unwrap_or(0.0), r.confidence_1_5.unwrap_or(0))
-                }
-                None => " --".into(),
-            };
-            ldr_lines.push(Line::from(vec![
-                Span::styled(k_part, if by_ksei.get(i).is_some() { t.positive() } else { t.muted() }),
-                Span::styled(" │ ", t.track_style()),
-                Span::styled(a_part, if by_alpha.get(i).is_some() { t.warning() } else { t.muted() }),
-            ]));
-        }
-
-        f.render_widget(
-            Paragraph::new(ldr_lines).block(t.panel_block_widget("SMART MONEY & ALPHA LEADERS", false)),
-            right_chunks[3],
-        );
-    }
-}
-
-fn parse_top_drivers(raw: Option<&str>) -> Vec<String> {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Vec::new();
-    };
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(s) {
-        match val {
-            serde_json::Value::Array(arr) => {
-                return arr
-                    .into_iter()
-                    .map(|v| match v {
-                        serde_json::Value::String(txt) => txt,
-                        serde_json::Value::Object(map) => {
-                            let name = map
-                                .get("feature")
-                                .or_else(|| map.get("name"))
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("driver");
-                            let val_s = map
-                                .get("value")
-                                .or_else(|| map.get("shap"))
-                                .or_else(|| map.get("impact"))
-                                .map(|x| x.to_string())
-                                .unwrap_or_default();
-                            if val_s.is_empty() {
-                                name.to_string()
-                            } else {
-                                format!("{name}: {val_s}")
-                            }
-                        }
-                        other => other.to_string(),
-                    })
-                    .take(6)
-                    .collect();
-            }
-            serde_json::Value::Object(map) => {
-                return map
-                    .into_iter()
-                    .take(6)
-                    .map(|(k, v)| format!("{k}: {v}"))
-                    .collect();
-            }
-            _ => {}
+            .spacing(1)
+            .constraints(r_constraints)
+            .split(r_rect);
+        draw_cmd_spotlight_card(f, r_chunks[0], state, sel_wl, false);
+        draw_cmd_risk_card(f, r_chunks[1], state);
+        draw_cmd_macro_card(f, r_chunks[2], state);
+        if r_chunks.len() > 3 {
+            draw_cmd_leaders_card(f, r_chunks[3], state);
         }
     }
-    s.split([',', ';', '|'])
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .take(6)
-        .map(|p| p.to_string())
-        .collect()
 }
 
 fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let t = &state.theme;
-    let as_of = state.snapshot_meta.data_as_of.as_deref().unwrap_or("2026-12-28");
+    let as_of = state.snapshot_meta.data_as_of.as_deref().unwrap_or("N/A");
+    let compact = area.width < 84;
+    let wide = area.width >= 145;
 
-    let body = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-        .split(area);
+    let (tbl_rect, right_rect) = if compact {
+        (area, None)
+    } else {
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .spacing(1)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(area);
+        (body[0], Some(body[1]))
+    };
 
     match state.scan_mode {
         ScanMode::PitResearch => {
-            let universe = if state.screener_in_idx500 {
-                "IDX500"
+            let filtered = state.filtered_screener_rows();
+            let universe = if state.screener_in_idx500 { "IDX500" } else { "ALL IDX" };
+            let f_tag = if state.filter_query.is_empty() {
+                String::new()
             } else {
-                "ALL IDX"
+                format!(" /{}", state.filter_query)
             };
             let title = format!(
-                "2:SCAN PIT+RESEARCH ({universe}) [{}/{}] Sort:{} AS-OF {as_of}",
-                if state.screener_rows.is_empty() {
-                    0
-                } else {
-                    state.selected_idx + 1
-                },
-                state.screener_rows.len(),
+                "SCAN PIT+RES ({universe}) [{}/{}] · {} · AS-OF {as_of}{f_tag}",
+                if filtered.is_empty() { 0 } else { state.selected_idx + 1 },
+                filtered.len(),
                 state.sort_key.label()
             );
-            let tbl_block = t.panel_block_widget(&title, true);
-            let tbl_inner = tbl_block.inner(body[0]);
+            let tbl_block = t.panel_frame_widget(&title, true);
+            let tbl_inner = tbl_block.inner(tbl_rect);
             let vp_rows = tbl_inner.height.saturating_sub(1) as usize;
-            let (win_start, win_end) =
-                visible_window(state.selected_idx, state.screener_rows.len(), vp_rows);
+            let (win_start, win_end) = visible_window(state.selected_idx, filtered.len(), vp_rows);
 
-            let header = Row::new([
-                "Ticker", "Close", "20D%", "ADV", "Rank", "AlphaZ", "Conf", "KSEI 3M", "Flags",
-                "Src",
-            ])
-            .style(t.table_header());
+            let (header, widths): (Row<'_>, Vec<Constraint>) = if compact {
+                (
+                    Row::new([
+                        Cell::from("Ticker"),
+                        Cell::from(Line::from("Close").right_aligned()),
+                        Cell::from(Line::from("20D%").right_aligned()),
+                        Cell::from(Line::from("Rank").right_aligned()),
+                        Cell::from("Src"),
+                    ])
+                    .style(t.table_header()),
+                    vec![
+                        Constraint::Min(8),
+                        Constraint::Length(7),
+                        Constraint::Length(8),
+                        Constraint::Length(5),
+                        Constraint::Length(4),
+                    ],
+                )
+            } else if wide {
+                (
+                    Row::new([
+                        Cell::from("Ticker"),
+                        Cell::from(Line::from("Close").right_aligned()),
+                        Cell::from(Line::from("20D%").right_aligned()),
+                        Cell::from(Line::from("60D%").right_aligned()),
+                        Cell::from(Line::from("ADV").right_aligned()),
+                        Cell::from(Line::from("Rank").right_aligned()),
+                        Cell::from(Line::from("ROE").right_aligned()),
+                        Cell::from(Line::from("aZ").right_aligned()),
+                        Cell::from("Conf"),
+                        Cell::from(Line::from("KSEI3M").right_aligned()),
+                        Cell::from("Flags"),
+                        Cell::from("Src"),
+                    ])
+                    .style(t.table_header()),
+                    vec![
+                        Constraint::Length(7),
+                        Constraint::Length(7),
+                        Constraint::Length(8),
+                        Constraint::Length(8),
+                        Constraint::Length(5),
+                        Constraint::Length(5),
+                        Constraint::Length(6),
+                        Constraint::Length(5),
+                        Constraint::Length(5),
+                        Constraint::Length(8),
+                        Constraint::Min(6),
+                        Constraint::Length(4),
+                    ],
+                )
+            } else {
+                (
+                    Row::new([
+                        Cell::from("Ticker"),
+                        Cell::from(Line::from("Close").right_aligned()),
+                        Cell::from(Line::from("20D%").right_aligned()),
+                        Cell::from(Line::from("ADV").right_aligned()),
+                        Cell::from(Line::from("Rank").right_aligned()),
+                        Cell::from(Line::from("aZ").right_aligned()),
+                        Cell::from("Conf"),
+                        Cell::from(Line::from("KSEI3M").right_aligned()),
+                        Cell::from("Flags"),
+                        Cell::from("Src"),
+                    ])
+                    .style(t.table_header()),
+                    vec![
+                        Constraint::Length(7),
+                        Constraint::Length(7),
+                        Constraint::Length(8),
+                        Constraint::Length(5),
+                        Constraint::Length(5),
+                        Constraint::Length(5),
+                        Constraint::Length(5),
+                        Constraint::Length(8),
+                        Constraint::Min(5),
+                        Constraint::Length(4),
+                    ],
+                )
+            };
 
-            let rows: Vec<Row<'_>> = state.screener_rows[win_start..win_end]
+            let rows: Vec<Row<'_>> = filtered[win_start..win_end]
                 .iter()
                 .enumerate()
                 .map(|(off, r)| {
                     let idx = win_start + off;
                     let selected = idx == state.selected_idx;
-                    let mut flags = Vec::new();
-                    if r.ey_quarantined {
-                        flags.push("EY!");
-                    }
-                    if r.revenue_quarantined {
-                        flags.push("REV!");
-                    }
-                    if r.currency_switched {
-                        flags.push("FX");
-                    }
-                    if r.avail_source.as_deref() == Some("statutory_lag") {
-                        flags.push("ST");
-                    }
-                    let flag_str = if flags.is_empty() {
-                        "--".into()
-                    } else {
-                        flags.join(" ")
-                    };
-                    let r20 = r.ret_20d.map(|v| v * 100.0);
-                    let r20_cell = match r20 {
-                        Some(pct) => {
-                            Cell::from(format!("{pct:+6.1}%")).style(if pct >= 0.0 {
-                                t.positive()
-                            } else {
-                                t.negative()
-                            })
-                        }
-                        None => Cell::from("   --").style(t.muted()),
-                    };
-                    let ksei_cell = match r.smart_vs_retail_d3m {
-                        Some(v) => {
-                            let pct = v * 100.0;
-                            Cell::from(format!("{pct:+7.2}%")).style(if pct >= 0.0 {
-                                t.positive()
-                            } else {
-                                t.negative()
-                            })
-                        }
-                        None => Cell::from("    --").style(t.muted()),
-                    };
-                    let az_cell = match r.alpha_z {
-                        Some(v) => Cell::from(format!("{v:+5.2}")).style(if v > 0.0 {
-                            t.positive()
-                        } else if v < 0.0 {
-                            t.negative()
-                        } else {
-                            t.label()
-                        }),
-                        None => Cell::from("  --").style(t.muted()),
-                    };
-                    let conf = r
-                        .confidence_1_5
-                        .map(|c| format!("{c}/5"))
-                        .unwrap_or_else(|| " --".into());
-                    let is_live = state.live_ticker_set.contains(&r.symbol);
-                    let prefix = if selected { "▎" } else { " " };
                     let row_style = if selected {
                         t.row_selected()
                     } else if idx % 2 == 0 {
@@ -2251,244 +2815,210 @@ fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                     } else {
                         t.row_odd()
                     };
+                    let mut flags = Vec::new();
+                    if r.ey_quarantined { flags.push("EY!"); }
+                    if r.revenue_quarantined { flags.push("REV!"); }
+                    if r.currency_switched { flags.push("FX"); }
+                    if r.avail_source.as_deref() == Some("statutory_lag") { flags.push("ST"); }
+                    let flag_str = if flags.is_empty() { "--".into() } else { flags.join(" ") };
+                    let flag_cell = if r.revenue_quarantined || r.ey_quarantined {
+                        Cell::from(flag_str).style(t.badge_negative())
+                    } else if r.currency_switched {
+                        Cell::from(flag_str).style(t.warning())
+                    } else {
+                        Cell::from(flag_str).style(t.muted())
+                    };
+                    let is_live = state.live_ticker_set.contains(&r.symbol);
+                    let tk_line = Line::from(vec![
+                        if selected { Span::styled("▎", t.positive()) } else { Span::raw(" ") },
+                        Span::styled(strip_jk(&r.symbol).to_string(), t.header()),
+                    ]);
+                    let close_cell = Cell::from(Line::from(fmt_idr_int(r.close_idr)).right_aligned()).style(t.label());
+                    let r20_cell = signed_pct_cell(r.ret_20d, 100.0, 7, t);
+                    let rank_cell = Cell::from(
+                        Line::from(r.factor_rank_pct.map(|v| format!("{v:4.1}")).unwrap_or_else(|| "--".into())).right_aligned(),
+                    ).style(t.header());
+                    let src_cell = if is_live {
+                        Cell::from("LIVE").style(t.badge_muted())
+                    } else {
+                        Cell::from("PIT").style(t.muted())
+                    };
 
-                    Row::new([
-                        Cell::from(format!("{prefix}{}", r.symbol)).style(t.header()),
-                        Cell::from(format!("{:>7}", fmt_idr_int(r.close_idr))).style(t.label()),
-                        r20_cell,
-                        Cell::from(format!("{:>6}", fmt_adv_compact(r.adv20_idr))).style(t.label()),
-                        Cell::from(
-                            r.factor_rank_pct
-                                .map(|v| format!("{v:5.1}"))
-                                .unwrap_or_else(|| "  --".into()),
-                        )
-                        .style(t.positive()),
-                        az_cell,
-                        Cell::from(conf).style(t.warning()),
-                        ksei_cell,
-                        Cell::from(flag_str).style(if r.revenue_quarantined || r.ey_quarantined {
-                            t.negative()
-                        } else if r.currency_switched {
-                            t.warning()
+                    if compact {
+                        Row::new([Cell::from(tk_line), close_cell, r20_cell, rank_cell, src_cell]).style(row_style)
+                    } else {
+                        let az_cell = match r.alpha_z {
+                            Some(v) => Cell::from(Line::from(format!("{v:+.2}")).right_aligned())
+                                .style(if v > 0.0 { t.positive() } else { t.label() }),
+                            None => Cell::from(Line::from("--").right_aligned()).style(t.muted()),
+                        };
+                        let conf_cell = match r.confidence_1_5 {
+                            Some(c) => Cell::from(Line::from(charts::confidence_pips_spans(c.clamp(0, 5) as u8, 5, t))),
+                            None => Cell::from("--").style(t.muted()),
+                        };
+                        let ksei_cell = signed_pct_cell(r.smart_vs_retail_d3m, 100.0, 7, t);
+                        if wide {
+                            let r60_cell = signed_pct_cell(r.ret_60d, 100.0, 7, t);
+                            let roe_cell = Cell::from(
+                                Line::from(r.roe_ann.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into())).right_aligned(),
+                            ).style(t.label());
+                            Row::new([
+                                Cell::from(tk_line),
+                                close_cell,
+                                r20_cell,
+                                r60_cell,
+                                Cell::from(Line::from(fmt_adv_compact(r.adv20_idr)).right_aligned()).style(t.label()),
+                                rank_cell,
+                                roe_cell,
+                                az_cell,
+                                conf_cell,
+                                ksei_cell,
+                                flag_cell,
+                                src_cell,
+                            ]).style(row_style)
                         } else {
-                            t.muted()
-                        }),
-                        Cell::from(if is_live { "LIVE" } else { "PIT" }).style(if is_live {
-                            t.positive()
-                        } else {
-                            t.muted()
-                        }),
-                    ])
-                    .style(row_style)
+                            Row::new([
+                                Cell::from(tk_line),
+                                close_cell,
+                                r20_cell,
+                                Cell::from(Line::from(fmt_adv_compact(r.adv20_idr)).right_aligned()).style(t.label()),
+                                rank_cell,
+                                az_cell,
+                                conf_cell,
+                                ksei_cell,
+                                flag_cell,
+                                src_cell,
+                            ]).style(row_style)
+                        }
+                    }
                 })
                 .collect();
 
-            let table = Table::new(
-                rows,
-                [
-                    Constraint::Length(10),
-                    Constraint::Length(7),
-                    Constraint::Length(7),
-                    Constraint::Length(6),
-                    Constraint::Length(5),
-                    Constraint::Length(6),
-                    Constraint::Length(4),
-                    Constraint::Length(8),
-                    Constraint::Min(5),
-                    Constraint::Length(4),
-                ],
-            )
-            .column_spacing(1)
-            .header(header)
-            .block(tbl_block);
-            f.render_widget(table, body[0]);
+            let table = Table::new(rows, widths)
+                .column_spacing(1)
+                .header(header)
+                .block(tbl_block);
+            f.render_widget(table, tbl_rect);
 
-            // Right column: Top Attribution & Fundamentals + Bottom KSEI 12M Flow Chart
-            let right_chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
-                .split(body[1]);
+            if let Some(r_rect) = right_rect {
+                let r_chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .spacing(1)
+                    .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+                    .split(r_rect);
 
-            let mut attr_lines = Vec::new();
-            if let Some(sel) = state.screener_rows.get(state.selected_idx) {
-                attr_lines.push(Line::from(vec![
-                    Span::styled(format!(" {} ", sel.symbol), t.header()),
-                    Span::styled(" RESEARCH ONLY ", t.provenance_research()),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" Sector    : ", t.muted()),
-                    Span::styled(
-                        short_str(sel.sector.as_deref().unwrap_or("Unclassified"), 28),
-                        t.label(),
-                    ),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" Close/ADV : ", t.muted()),
-                    Span::styled(
-                        format!(
-                            "Rp {} | {}",
-                            fmt_idr_int(sel.close_idr),
-                            fmt_adv_compact(sel.adv20_idr)
+                let iw = r_chunks[0].width.saturating_sub(2) as usize;
+                let mut attr_lines = Vec::new();
+                if let Some(sel) = filtered.get(state.selected_idx).copied() {
+                    let mut hdr = split_ticker_spans(&sel.symbol, t);
+                    hdr.push(Span::raw("  "));
+                    hdr.push(Span::styled(" RESEARCH ONLY ", t.provenance_research()));
+                    attr_lines.push(Line::from(hdr));
+                    attr_lines.push(Line::from(vec![
+                        Span::styled(short_str(sel.sector.as_deref().unwrap_or("Unclassified"), 22), t.label()),
+                        Span::styled(format!(" · Rp {} · ADV {}", fmt_idr_int(sel.close_idr), fmt_adv_compact(sel.adv20_idr)), t.muted()),
+                    ]));
+                    let mut az_line = vec![
+                        Span::styled("aZ ", t.muted()),
+                        Span::styled(
+                            sel.alpha_z.map(|v| format!("{v:+.3}")).unwrap_or_else(|| "--".into()),
+                            if sel.alpha_z.unwrap_or(0.0) > 0.0 { t.positive() } else { t.label() },
                         ),
-                        t.header(),
-                    ),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" Alpha Z   : ", t.muted()),
-                    Span::styled(
-                        sel.alpha_z
-                            .map(|v| format!("{v:+.3}"))
-                            .unwrap_or_else(|| "--".into()),
-                        if sel.alpha_z.unwrap_or(0.0) >= 0.0 {
-                            t.positive()
-                        } else {
-                            t.negative()
-                        },
-                    ),
-                    Span::styled("   Conf: ", t.muted()),
-                    Span::styled(
-                        sel.confidence_1_5
-                            .map(|c| format!("{c}/5"))
-                            .unwrap_or_else(|| "--".into()),
-                        t.warning(),
-                    ),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" Smart-Ret : ", t.muted()),
-                    Span::styled(
-                        sel.smart_vs_retail_d3m
-                            .map(|v| format!("{:+.2}% (3M)", v * 100.0))
-                            .unwrap_or_else(|| "--".into()),
-                        if sel.smart_vs_retail_d3m.unwrap_or(0.0) >= 0.0 {
-                            t.positive()
-                        } else {
-                            t.negative()
-                        },
-                    ),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" Foreign   : ", t.muted()),
-                    Span::styled(
-                        sel.foreign_d3m
-                            .map(|v| format!("{:+.2}% (3M)", v * 100.0))
-                            .unwrap_or_else(|| "--".into()),
-                        if sel.foreign_d3m.unwrap_or(0.0) >= 0.0 {
-                            t.positive()
-                        } else {
-                            t.negative()
-                        },
-                    ),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" ROE / Mgn : ", t.muted()),
-                    Span::styled(
-                        format!(
-                            "{} / {}",
-                            sel.roe_ann
-                                .map(|v| format!("{:.1}%", v * 100.0))
-                                .unwrap_or_else(|| "--".into()),
-                            sel.net_margin
-                                .map(|v| format!("{:.1}%", v * 100.0))
-                                .unwrap_or_else(|| "--".into()),
-                        ),
-                        t.label(),
-                    ),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" EY / D/E  : ", t.muted()),
-                    Span::styled(
-                        format!(
-                            "{} / {}",
-                            sel.earnings_yield_pit
-                                .map(|v| format!("{:.1}%", v * 100.0))
-                                .unwrap_or_else(|| "--".into()),
-                            sel.debt_to_equity
-                                .map(|v| format!("{v:.2}"))
-                                .unwrap_or_else(|| "--".into()),
-                        ),
-                        t.label(),
-                    ),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" Rev/Earn  : ", t.muted()),
-                    Span::styled(
-                        format!(
-                            "{} / {}",
-                            sel.rev_yoy
-                                .map(|v| format!("{:+.1}%", v * 100.0))
-                                .unwrap_or_else(|| "--".into()),
-                            sel.earn_yoy
-                                .map(|v| format!("{:+.1}%", v * 100.0))
-                                .unwrap_or_else(|| "--".into()),
-                        ),
-                        t.label(),
-                    ),
-                ]));
-                attr_lines.push(Line::from(Span::styled(" TOP DRIVERS", t.table_header())));
-                let drivers = parse_top_drivers(sel.top_drivers.as_deref());
-                if drivers.is_empty() {
+                        Span::styled("  Conf ", t.muted()),
+                    ];
+                    az_line.extend(charts::confidence_pips_spans(sel.confidence_1_5.unwrap_or(0).clamp(0, 5) as u8, 5, t));
+                    attr_lines.push(Line::from(az_line));
+
+                    attr_lines.push(t.section_divider("FUNDAMENTALS PIT", iw));
                     attr_lines.push(Line::from(Span::styled(
-                        "  No driver attribution recorded",
+                        format!(
+                            "ROE {:>6}  Mgn {:>6}  EY {:>6}",
+                            sel.roe_ann.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
+                            sel.net_margin.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
+                            sel.earnings_yield_pit.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
+                        ),
+                        t.label(),
+                    )));
+                    attr_lines.push(Line::from(Span::styled(
+                        format!(
+                            "D/E {:>6}  OCF/NI {}  60D {}",
+                            sel.debt_to_equity.map(|v| format!("{v:.2}")).unwrap_or_else(|| "--".into()),
+                            sel.ocf_to_net_income.map(|v| format!("{v:.2}x")).unwrap_or_else(|| "--".into()),
+                            sel.ret_60d.map(|v| format!("{:+.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
+                        ),
+                        t.label(),
+                    )));
+                    attr_lines.push(Line::from(Span::styled(
+                        format!(
+                            "Period {} · Avail {}",
+                            sel.period.as_deref().unwrap_or("--"),
+                            sel.avail_date.as_deref().unwrap_or("--"),
+                        ),
                         t.muted(),
                     )));
-                } else {
-                    for d in drivers.into_iter().take(3) {
-                        attr_lines.push(Line::from(Span::styled(format!("  * {d}"), t.label())));
+
+                    attr_lines.push(t.section_divider("SHAP TOP DRIVERS", iw));
+                    let pairs = parse_driver_pairs(sel.top_drivers.as_deref());
+                    if pairs.is_empty() {
+                        attr_lines.push(Line::from(Span::styled(
+                            "No driver attribution (outside top 100 replay cap)",
+                            t.muted(),
+                        )));
+                    } else {
+                        let max_abs = pairs.iter().map(|(_, v)| v.abs()).fold(0.0_f64, f64::max).max(0.01);
+                        let lbl_w = iw.saturating_sub(24).clamp(8, 18);
+                        let half_w = iw.saturating_sub(lbl_w + 10).div_ceil(2).clamp(3, 12);
+                        for (name, val) in pairs.into_iter().take(3) {
+                            attr_lines.push(charts::shap_driver_line(&name, val, max_abs, lbl_w, half_w, t));
+                        }
                     }
+                    attr_lines.push(Line::from(Span::styled(
+                        "[o] Locked: replay-only research signal ([m] Live ONNX)",
+                        t.warning(),
+                    )));
+                } else {
+                    attr_lines.push(Line::from(Span::styled(
+                        "No rows match filter. Press [Esc] to clear or [f] to toggle IDX500/All.",
+                        t.muted(),
+                    )));
                 }
-                attr_lines.push(Line::from(Span::styled(
-                    " [o] Locked: replay-only research signal",
-                    t.warning(),
-                )));
-            } else {
-                attr_lines.push(Line::from(Span::styled(
-                    " Select a screener row for attribution",
-                    t.muted(),
-                )));
+
+                f.render_widget(
+                    Paragraph::new(attr_lines)
+                        .block(t.panel_card_widget("ATTRIBUTION & FUNDAMENTALS"))
+                        .wrap(Wrap { trim: false }),
+                    r_chunks[0],
+                );
+                charts::render_ksei_bar_chart(f, r_chunks[1], "KSEI 12M FLOW DELTA", &state.scan_ksei_rows, t, false);
             }
-
-            f.render_widget(
-                Paragraph::new(attr_lines)
-                    .block(t.panel_block_widget("ATTRIBUTION & FUNDAMENTALS", false))
-                    .wrap(Wrap { trim: false }),
-                right_chunks[0],
-            );
-
-            charts::render_ksei_bar_chart(
-                f,
-                right_chunks[1],
-                "KSEI 12M FLOW DELTA",
-                &state.scan_ksei_rows,
-                t,
-                false,
-            );
         }
         ScanMode::LiveOnnx => {
-            let title = format!(
-                "2:SCAN LIVE ONNX SIGNALS [{}/{}]",
-                if state.live_signals.is_empty() {
-                    0
-                } else {
-                    state.selected_idx + 1
-                },
-                state.live_signals.len()
-            );
-            let tbl_block = t.panel_block_widget(&title, true);
-            let tbl_inner = tbl_block.inner(body[0]);
+            let filtered = state.filtered_live_signals();
+            let title = format!("SCAN LIVE ONNX SIGNALS [{}/{}]", if filtered.is_empty() { 0 } else { state.selected_idx + 1 }, filtered.len());
+            let tbl_block = t.panel_frame_widget(&title, true);
+            let tbl_inner = tbl_block.inner(tbl_rect);
             let vp_rows = tbl_inner.height.saturating_sub(1) as usize;
-            let (win_start, win_end) =
-                visible_window(state.selected_idx, state.live_signals.len(), vp_rows);
+            let (win_start, win_end) = visible_window(state.selected_idx, filtered.len(), vp_rows);
 
-            let header =
-                Row::new(["Ticker", "Sig", "Price", "Score", "P(W)", "SL", "TP", "R:R", "Track"])
-                    .style(t.table_header());
-            let rows: Vec<Row<'_>> = state.live_signals[win_start..win_end]
+            let header = Row::new([
+                Cell::from("Ticker"),
+                Cell::from("Sig"),
+                Cell::from(Line::from("Price").right_aligned()),
+                Cell::from(Line::from("Score").right_aligned()),
+                Cell::from(Line::from("P(W)").right_aligned()),
+                Cell::from(Line::from("SL").right_aligned()),
+                Cell::from(Line::from("TP").right_aligned()),
+                Cell::from(Line::from("R:R").right_aligned()),
+                Cell::from("Track"),
+            ])
+            .style(t.table_header());
+
+            let rows: Vec<Row<'_>> = filtered[win_start..win_end]
                 .iter()
                 .enumerate()
                 .map(|(off, s)| {
                     let idx = win_start + off;
                     let selected = idx == state.selected_idx;
-                    let prefix = if selected { "▎" } else { " " };
                     let row_style = if selected {
                         t.row_selected()
                     } else if idx % 2 == 0 {
@@ -2496,25 +3026,24 @@ fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                     } else {
                         t.row_odd()
                     };
-                    let sig_style = match s.signal.as_str() {
-                        "BUY" => t.positive(),
-                        "SELL" => t.negative(),
-                        _ => t.warning(),
+                    let sig_cell = match s.signal.as_str() {
+                        "BUY" => Cell::from(" BUY  ").style(t.positive()),
+                        "SELL" => Cell::from(" SELL ").style(t.badge_negative()),
+                        other => Cell::from(format!(" {other:<4} ")).style(t.warning()),
                     };
+                    let tk_line = Line::from(vec![
+                        if selected { Span::styled("▎", t.positive()) } else { Span::raw(" ") },
+                        Span::styled(strip_jk(&s.ticker).to_string(), t.header()),
+                    ]);
                     Row::new([
-                        Cell::from(format!("{prefix}{}", s.ticker)).style(t.header()),
-                        Cell::from(s.signal.clone()).style(sig_style),
-                        Cell::from(format!("{:>8}", fmt_idr_int(s.price_idr))).style(t.label()),
-                        Cell::from(format!("{:5.1}%", s.score_pct)).style(t.positive()),
-                        Cell::from(
-                            s.p_profit
-                                .map(|v| format!("{:4.1}%", v * 100.0))
-                                .unwrap_or_else(|| " --".into()),
-                        )
-                        .style(t.label()),
-                        Cell::from(format!("{:>7}", fmt_idr_int(s.stop_loss_idr))).style(t.negative()),
-                        Cell::from(format!("{:>7}", fmt_idr_int(s.take_profit_idr))).style(t.positive()),
-                        Cell::from(format!("{:.2}", s.rr_ratio)).style(t.label()),
+                        Cell::from(tk_line),
+                        sig_cell,
+                        Cell::from(Line::from(fmt_idr_int(s.price_idr)).right_aligned()).style(t.label()),
+                        Cell::from(Line::from(format!("{:5.1}%", s.score_pct)).right_aligned()).style(t.header()),
+                        Cell::from(Line::from(s.p_profit.map(|v| format!("{:4.1}%", v * 100.0)).unwrap_or_else(|| "--".into())).right_aligned()).style(t.label()),
+                        Cell::from(Line::from(fmt_idr_int(s.stop_loss_idr)).right_aligned()).style(t.label()),
+                        Cell::from(Line::from(fmt_idr_int(s.take_profit_idr)).right_aligned()).style(t.positive()),
+                        Cell::from(Line::from(format!("{:.2}", s.rr_ratio)).right_aligned()).style(t.label()),
                         Cell::from(short_str(&s.track, 8)).style(t.muted()),
                     ])
                     .style(row_style)
@@ -2524,8 +3053,8 @@ fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             let table = Table::new(
                 rows,
                 [
-                    Constraint::Length(11),
-                    Constraint::Length(5),
+                    Constraint::Length(8),
+                    Constraint::Length(6),
                     Constraint::Length(8),
                     Constraint::Length(6),
                     Constraint::Length(6),
@@ -2538,19 +3067,21 @@ fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             .column_spacing(1)
             .header(header)
             .block(tbl_block);
-            f.render_widget(table, body[0]);
+            f.render_widget(table, tbl_rect);
 
-            let right_chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
-                .split(body[1]);
+            if let Some(r_rect) = right_rect {
+                let r_chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .spacing(1)
+                    .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+                    .split(r_rect);
 
-            let mut attr_lines = Vec::new();
-            let mut prob_lines = Vec::new();
-            if let Some(sig) = state.live_signals.get(state.selected_idx) {
-                attr_lines.push(Line::from(vec![
-                    Span::styled(format!(" {} ", sig.ticker), t.header()),
-                    Span::styled(
+                let mut attr_lines = Vec::new();
+                let mut prob_lines = Vec::new();
+                if let Some(sig) = filtered.get(state.selected_idx).copied() {
+                    let mut hdr = split_ticker_spans(&sig.ticker, t);
+                    hdr.push(Span::raw("  "));
+                    hdr.push(Span::styled(
                         format!(" {} ", sig.signal),
                         if sig.signal == "BUY" {
                             t.badge_positive()
@@ -2559,102 +3090,102 @@ fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                         } else {
                             t.provenance_research()
                         },
-                    ),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" Model   : ", t.muted()),
-                    Span::styled(
-                        sig.model_id.as_deref().unwrap_or("momentum_fallback"),
-                        t.header(),
-                    ),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" Track   : ", t.muted()),
-                    Span::styled(sig.track.clone(), t.label()),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" Price   : ", t.muted()),
-                    Span::styled(format!("Rp {}", fmt_idr_int(sig.price_idr)), t.header()),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" Stop    : ", t.muted()),
-                    Span::styled(format!("Rp {}", fmt_idr_int(sig.stop_loss_idr)), t.negative()),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" Target  : ", t.muted()),
-                    Span::styled(format!("Rp {}", fmt_idr_int(sig.take_profit_idr)), t.positive()),
-                ]));
-                attr_lines.push(Line::from(vec![
-                    Span::styled(" R:R     : ", t.muted()),
-                    Span::styled(format!("{:.2}x", sig.rr_ratio), t.warning()),
-                ]));
-                attr_lines.push(Line::from(Span::styled(
-                    " [o] Open fail-closed order ticket",
-                    t.positive(),
-                )));
+                    ));
+                    attr_lines.push(Line::from(hdr));
+                    attr_lines.push(Line::from(vec![
+                        Span::styled("Model  : ", t.muted()),
+                        Span::styled(sig.model_id.as_deref().unwrap_or("momentum_fallback"), t.header()),
+                    ]));
+                    attr_lines.push(Line::from(vec![
+                        Span::styled("Track  : ", t.muted()),
+                        Span::styled(sig.track.clone(), t.label()),
+                    ]));
+                    attr_lines.push(Line::from(vec![
+                        Span::styled("Price  : ", t.muted()),
+                        Span::styled(format!("Rp {}", fmt_idr_int(sig.price_idr)), t.header()),
+                    ]));
+                    attr_lines.push(Line::from(vec![
+                        Span::styled("Stop   : ", t.muted()),
+                        Span::styled("▼", t.negative_glyph()),
+                        Span::styled(format!("Rp {}", fmt_idr_int(sig.stop_loss_idr)), t.label()),
+                    ]));
+                    attr_lines.push(Line::from(vec![
+                        Span::styled("Target : ", t.muted()),
+                        Span::styled(format!("▲Rp {}", fmt_idr_int(sig.take_profit_idr)), t.positive()),
+                    ]));
+                    attr_lines.push(Line::from(vec![
+                        Span::styled("R:R    : ", t.muted()),
+                        Span::styled(format!("{:.2}x", sig.rr_ratio), t.warning()),
+                    ]));
+                    attr_lines.push(Line::from(Span::styled(
+                        "[o] Open fail-closed order ticket",
+                        t.label(),
+                    )));
 
-                if let (Some(pl), Some(pn), Some(pp)) = (sig.p_loss, sig.p_neutral, sig.p_profit) {
-                    let mut lp = vec![
-                        Span::styled(" PROFIT  ", t.positive()),
-                        Span::styled(format!("{:5.1}% ", pp * 100.0), t.positive()),
-                    ];
-                    lp.extend(charts::gauge_bar_spans(pp * 100.0, 18, t.positive(), t.track_style()));
-                    let mut ln = vec![
-                        Span::styled(" NEUTRAL ", t.label()),
-                        Span::styled(format!("{:5.1}% ", pn * 100.0), t.muted()),
-                    ];
-                    ln.extend(charts::gauge_bar_spans(pn * 100.0, 18, t.label(), t.track_style()));
-                    let mut ll = vec![
-                        Span::styled(" LOSS    ", t.negative()),
-                        Span::styled(format!("{:5.1}% ", pl * 100.0), t.negative()),
-                    ];
-                    ll.extend(charts::gauge_bar_spans(pl * 100.0, 18, t.negative(), t.track_style()));
-                    prob_lines.push(Line::from(lp));
-                    prob_lines.push(Line::from(ln));
-                    prob_lines.push(Line::from(ll));
+                    if let (Some(pl), Some(pn), Some(pp)) = (sig.p_loss, sig.p_neutral, sig.p_profit) {
+                        let bar_w = r_chunks[1].width.saturating_sub(4).clamp(12, 48) as usize;
+                        prob_lines.push(Line::from(vec![
+                            Span::styled(format!("PROFIT {:4.1}%  ", pp * 100.0), t.positive()),
+                            Span::styled(format!("NEUTRAL {:4.1}%  ", pn * 100.0), t.label()),
+                            Span::styled(format!("LOSS {:4.1}%", pl * 100.0), t.label()),
+                        ]));
+                        prob_lines.push(Line::from(charts::stacked_prob_bar_spans(pp, pn, pl, bar_w, t)));
+                        prob_lines.push(Line::from(vec![
+                            Span::styled("━", Style::default().fg(t.accent)),
+                            Span::styled(" Win  ", t.muted()),
+                            Span::styled("━", t.track_style()),
+                            Span::styled(" Neutral  ", t.muted()),
+                            Span::styled("━", t.negative_glyph()),
+                            Span::styled(" Loss", t.muted()),
+                        ]));
+                    } else {
+                        prob_lines.push(Line::from(Span::styled(
+                            "Momentum fallback (no ONNX model probs)",
+                            t.muted(),
+                        )));
+                    }
                 } else {
+                    attr_lines.push(Line::from(Span::styled(
+                        "No live signals available. Check ihsg_trading.db or press [m] for PIT+Research.",
+                        t.muted(),
+                    )));
                     prob_lines.push(Line::from(Span::styled(
-                        " Momentum fallback (no ONNX probs)",
+                        "Press [m] to switch back to PIT+Research",
                         t.muted(),
                     )));
                 }
-            } else {
-                attr_lines.push(Line::from(Span::styled(
-                    " No live signals available (check ihsg_trading.db)",
-                    t.muted(),
-                )));
-                prob_lines.push(Line::from(Span::styled(
-                    " Press [m] to switch back to PIT+Research",
-                    t.muted(),
-                )));
+                f.render_widget(
+                    Paragraph::new(attr_lines).block(t.panel_card_widget("LIVE SIGNAL DETAILS")).wrap(Wrap { trim: false }),
+                    r_chunks[0],
+                );
+                f.render_widget(
+                    Paragraph::new(prob_lines).block(t.panel_card_widget("ONNX DISTRIBUTION")),
+                    r_chunks[1],
+                );
             }
-
-            f.render_widget(
-                Paragraph::new(attr_lines)
-                    .block(t.panel_block_widget("LIVE SIGNAL DETAILS", false))
-                    .wrap(Wrap { trim: false }),
-                right_chunks[0],
-            );
-            f.render_widget(
-                Paragraph::new(prob_lines)
-                    .block(t.panel_block_widget("ONNX PROBABILITIES", false)),
-                right_chunks[1],
-            );
         }
     }
 }
 
 fn draw_inspect(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let t = &state.theme;
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-        .split(area);
+    let compact = area.width < 84;
+    let (left_rect, right_rect) = if compact {
+        (area, None)
+    } else {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .spacing(1)
+            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+            .split(area);
+        (cols[0], Some(cols[1]))
+    };
 
     let left_chunks = Layout::default()
         .direction(Direction::Vertical)
+        .spacing(1)
         .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-        .split(cols[0]);
+        .split(left_rect);
 
     let (bars, sma20): (&[folium_domain::OhlcvBar], &[Option<f64>]) = match state.inspect_data {
         Some(ref d) => (&d.ohlcv, &d.sma_20_series),
@@ -2662,327 +3193,213 @@ fn draw_inspect(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     };
 
     let candle_title = format!(
-        "3:INSPECT {} (OHLC+VOL+SMA20) [←/→] Crosshair",
+        "INSPECT {} (OHLC+VOL+SMA20) [←/→] Crosshair",
         state.active_ticker
     );
-    charts::render_candlestick_chart(
-        f,
-        left_chunks[0],
-        &candle_title,
-        bars,
-        sma20,
-        state.crosshair_idx,
-        t,
-        true,
-    );
+    charts::render_candlestick_chart(f, left_chunks[0], &candle_title, bars, sma20, state.crosshair_idx, t, true);
+    charts::render_ksei_bar_chart(f, left_chunks[1], "KSEI 12M FLOW DELTA", &state.ksei_rows, t, false);
 
-    charts::render_ksei_bar_chart(
-        f,
-        left_chunks[1],
-        "KSEI 12M FLOW DELTA (SMART-RETAIL / FOREIGN)",
-        &state.ksei_rows,
-        t,
-        false,
-    );
+    let Some(r_rect) = right_rect else {
+        return;
+    };
 
-    // Right side: Technicals + ONNX probs + Research Drivers & PIT Valuation
     let right_chunks = Layout::default()
         .direction(Direction::Vertical)
+        .spacing(1)
         .constraints([
-            Constraint::Length(8),
-            Constraint::Length(6),
+            Constraint::Length(7),
+            Constraint::Length(5),
             Constraint::Min(8),
         ])
-        .split(cols[1]);
+        .split(r_rect);
 
     let fmt_opt = |v: Option<f64>, dec: usize| -> String {
-        v.map(|x| format!("{x:.dec$}"))
-            .unwrap_or_else(|| "--".into())
+        v.map(|x| format!("{x:.dec$}")).unwrap_or_else(|| "--".into())
     };
 
     let tech_lines = if let Some(ref d) = state.inspect_data {
         let tc = &d.technicals;
         let rsi_st = match tc.rsi_14 {
-            Some(r) if r >= 70.0 => t.negative(),
+            Some(r) if r >= 70.0 => t.warning(),
             Some(r) if r <= 30.0 => t.positive(),
             _ => t.label(),
         };
         vec![
             Line::from(vec![
-                Span::styled(" RSI(14)  : ", t.muted()),
+                Span::styled("RSI(14)  ", t.muted()),
                 Span::styled(format!("{:<8}", fmt_opt(tc.rsi_14, 1)), rsi_st),
-                Span::styled("Vol20d: ", t.muted()),
-                Span::styled(
-                    tc.vol_20d_ann
-                        .map(|v| format!("{v:.1}%"))
-                        .unwrap_or_else(|| "--".into()),
-                    t.label(),
-                ),
+                Span::styled("Vol20d ", t.muted()),
+                Span::styled(tc.vol_20d_ann.map(|v| format!("{v:.1}%")).unwrap_or_else(|| "--".into()), t.label()),
             ]),
             Line::from(vec![
-                Span::styled(" MACD     : ", t.muted()),
+                Span::styled("MACD     ", t.muted()),
                 Span::styled(fmt_opt(tc.macd, 2), t.label()),
-                Span::styled(" | S ", t.muted()),
+                Span::styled(" · S ", t.muted()),
                 Span::styled(fmt_opt(tc.macd_signal, 2), t.label()),
-                Span::styled(" | H ", t.muted()),
+                Span::styled(" · H ", t.muted()),
                 Span::styled(
                     fmt_opt(tc.macd_hist, 2),
-                    if tc.macd_hist.unwrap_or(0.0) >= 0.0 {
-                        t.positive()
-                    } else {
-                        t.negative()
-                    },
+                    if tc.macd_hist.unwrap_or(0.0) >= 0.0 { t.positive() } else { t.label() },
                 ),
             ]),
             Line::from(vec![
-                Span::styled(" SMA 5/20 : ", t.muted()),
-                Span::styled(
-                    format!("{} / {}", fmt_opt(tc.sma_5, 0), fmt_opt(tc.sma_20, 0)),
-                    t.warning(),
-                ),
+                Span::styled("SMA 5/20 ", t.muted()),
+                Span::styled(format!("{} / {}", fmt_opt(tc.sma_5, 0), fmt_opt(tc.sma_20, 0)), t.warning()),
             ]),
             Line::from(vec![
-                Span::styled(" ATR(14)  : ", t.muted()),
+                Span::styled("ATR(14)  ", t.muted()),
                 Span::styled(fmt_opt(tc.atr_14, 1), t.label()),
-            ]),
-            Line::from(vec![
-                Span::styled(" BB Band  : ", t.muted()),
-                Span::styled(
-                    format!("{} .. {}", fmt_opt(tc.bb_lower, 0), fmt_opt(tc.bb_upper, 0)),
-                    t.label(),
-                ),
+                Span::styled("  BB ", t.muted()),
+                Span::styled(format!("{}..{}", fmt_opt(tc.bb_lower, 0), fmt_opt(tc.bb_upper, 0)), t.label()),
             ]),
         ]
     } else {
-        vec![Line::from(Span::styled(" No local technicals available", t.muted()))]
+        vec![Line::from(Span::styled(
+            "No local OHLCV technicals. Press [/] for a live symbol or [r] to refresh.",
+            t.muted(),
+        ))]
     };
-
     f.render_widget(
-        Paragraph::new(tech_lines)
-            .block(t.panel_block_widget("TECHNICALS", false))
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(tech_lines).block(t.panel_card_widget("TECHNICALS")).wrap(Wrap { trim: false }),
         right_chunks[0],
     );
 
-    // ONNX Probability Bars using high-contrast two-span gauge_bar_spans
+    // Single-row stacked ONNX probability distribution
     let onnx_lines = if let Some(ref d) = state.inspect_data {
         if let Some(p) = d.ml_probs {
-            let pl = (p[0] as f64) * 100.0;
-            let pn = (p[1] as f64) * 100.0;
-            let pp = (p[2] as f64) * 100.0;
-            let bar_w = right_chunks[1].width.saturating_sub(20).clamp(8, 22) as usize;
-            let mut l_loss = vec![
-                Span::styled(" LOSS    ", t.negative()),
-                Span::styled(format!("{pl:5.1}% "), t.negative()),
-            ];
-            l_loss.extend(charts::gauge_bar_spans(pl, bar_w, t.negative(), t.track_style()));
-            let mut l_neut = vec![
-                Span::styled(" NEUTRAL ", t.label()),
-                Span::styled(format!("{pn:5.1}% "), t.muted()),
-            ];
-            l_neut.extend(charts::gauge_bar_spans(pn, bar_w, t.label(), t.track_style()));
-            let mut l_prof = vec![
-                Span::styled(" PROFIT  ", t.positive()),
-                Span::styled(format!("{pp:5.1}% "), t.positive()),
-            ];
-            l_prof.extend(charts::gauge_bar_spans(pp, bar_w, t.positive(), t.track_style()));
+            let (pl, pn, pp) = (p[0] as f64, p[1] as f64, p[2] as f64);
+            let bar_w = right_chunks[1].width.saturating_sub(4).clamp(12, 48) as usize;
             vec![
+                Line::from(vec![
+                    Span::styled(format!("PROFIT {:4.1}%  ", pp * 100.0), t.positive()),
+                    Span::styled(format!("NEUT {:4.1}%  ", pn * 100.0), t.label()),
+                    Span::styled(format!("LOSS {:4.1}%", pl * 100.0), t.label()),
+                ]),
+                Line::from(charts::stacked_prob_bar_spans(pp, pn, pl, bar_w, t)),
                 Line::from(Span::styled(
-                    format!(
-                        " Model: {}",
-                        d.ml_model_id.as_deref().unwrap_or("production")
-                    ),
+                    format!("Model: {}", d.ml_model_id.as_deref().unwrap_or("production")),
                     t.muted(),
                 )),
-                Line::from(l_loss),
-                Line::from(l_neut),
-                Line::from(l_prof),
             ]
         } else {
             vec![Line::from(Span::styled(
-                " No verified ONNX production model loaded",
+                "No ONNX probabilities (need >=60 local bars). Press [/] for live symbol.",
                 t.muted(),
             ))]
         }
     } else {
-        vec![Line::from(Span::styled(" No ONNX data", t.muted()))]
+        vec![Line::from(Span::styled(
+            "No ONNX data. Press [r] to refresh or [/] for live symbol.",
+            t.muted(),
+        ))]
     };
-
     f.render_widget(
-        Paragraph::new(onnx_lines).block(t.panel_block_widget("ONNX PROBABILITIES", false)),
+        Paragraph::new(onnx_lines).block(t.panel_card_widget("ONNX DISTRIBUTION")),
         right_chunks[1],
     );
 
-    // Research Drivers & PIT Valuation (falls back to screener_rows when d.fundamentals is None)
-    let pit_row = state
-        .screener_rows
-        .iter()
-        .find(|r| r.symbol == state.active_ticker);
+    // Research SHAP Drivers & PIT Valuation
+    let pit_row = state.screener_rows.iter().find(|r| r.symbol == state.active_ticker);
+    let iw = right_chunks[2].width.saturating_sub(2) as usize;
     let mut ev_lines = Vec::new();
     if let Some(ref d) = state.inspect_data {
         if let Some(ref rs) = d.research_signal {
             ev_lines.push(Line::from(vec![
-                Span::styled(" ", t.label()),
                 Span::styled(format!(" {} ", rs.model_id), t.provenance_research()),
+                Span::styled(format!("  {}", rs.date), t.muted()),
             ]));
-            ev_lines.push(Line::from(vec![
-                Span::styled(" aZ ", t.muted()),
+            let mut az_line = vec![
+                Span::styled("aZ ", t.muted()),
                 Span::styled(
-                    rs.alpha_z
-                        .map(|v| format!("{v:+.3}"))
-                        .unwrap_or_else(|| "--".into()),
-                    if rs.alpha_z.unwrap_or(0.0) >= 0.0 {
-                        t.positive()
-                    } else {
-                        t.negative()
-                    },
+                    rs.alpha_z.map(|v| format!("{v:+.3}")).unwrap_or_else(|| "--".into()),
+                    if rs.alpha_z.unwrap_or(0.0) > 0.0 { t.positive() } else { t.label() },
                 ),
-                Span::styled(" | Conf ", t.muted()),
-                Span::styled(format!("{}/5", rs.confidence_1_5.unwrap_or(0)), t.warning()),
-                Span::styled(" | ", t.track_style()),
-                Span::styled(rs.date.clone(), t.label()),
-            ]));
-            for drv in parse_top_drivers(rs.top_drivers.as_deref())
-                .into_iter()
-                .take(4)
-            {
-                ev_lines.push(Line::from(Span::styled(format!("  * {drv}"), t.label())));
+                Span::styled("  Conf ", t.muted()),
+            ];
+            az_line.extend(charts::confidence_pips_spans(rs.confidence_1_5.unwrap_or(0).clamp(0, 5) as u8, 5, t));
+            ev_lines.push(Line::from(az_line));
+
+            let pairs = parse_driver_pairs(rs.top_drivers.as_deref());
+            if !pairs.is_empty() {
+                let max_abs = pairs.iter().map(|(_, v)| v.abs()).fold(0.0_f64, f64::max).max(0.01);
+                let lbl_w = iw.saturating_sub(24).clamp(8, 18);
+                let half_w = iw.saturating_sub(lbl_w + 10).div_ceil(2).clamp(3, 12);
+                for (name, val) in pairs.into_iter().take(3) {
+                    ev_lines.push(charts::shap_driver_line(&name, val, max_abs, lbl_w, half_w, t));
+                }
             }
         } else {
             ev_lines.push(Line::from(Span::styled(
-                " Research: no snapshot signal for ticker",
+                "Research: outside snapshot replay cap (press [2] SCAN)",
                 t.muted(),
             )));
         }
-        ev_lines.push(Line::from(Span::styled(" PIT VALUATION", t.table_header())));
+
+        ev_lines.push(t.section_divider("PIT VALUATION", iw));
         if let Some(ref fd) = d.fundamentals {
-            ev_lines.push(Line::from(vec![
-                Span::styled(" Sector : ", t.muted()),
-                Span::styled(fd.sector.as_deref().unwrap_or("Unclassified"), t.label()),
-            ]));
-            ev_lines.push(Line::from(vec![
-                Span::styled(" P/E    : ", t.muted()),
-                Span::styled(
+            ev_lines.push(Line::from(Span::styled(
+                format!("Sector: {}", fd.sector.as_deref().unwrap_or("Unclassified")),
+                t.label(),
+            )));
+            ev_lines.push(Line::from(Span::styled(
+                format!(
+                    "P/E {} · P/B {} · ROE {} · DER {}",
                     fd.pe.map(|v| format!("{v:.1}x")).unwrap_or_else(|| "--".into()),
-                    t.label(),
-                ),
-                Span::styled("   P/B : ", t.muted()),
-                Span::styled(
                     fd.pb.map(|v| format!("{v:.1}x")).unwrap_or_else(|| "--".into()),
-                    t.label(),
-                ),
-            ]));
-            ev_lines.push(Line::from(vec![
-                Span::styled(" ROE    : ", t.muted()),
-                Span::styled(
-                    fd.roe
-                        .map(|v| format!("{:.1}%", v * 100.0))
-                        .unwrap_or_else(|| "--".into()),
-                    t.label(),
-                ),
-                Span::styled("   DER : ", t.muted()),
-                Span::styled(
+                    fd.roe.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
                     fd.der.map(|v| format!("{v:.2}")).unwrap_or_else(|| "--".into()),
-                    t.label(),
                 ),
-            ]));
+                t.label(),
+            )));
         } else if let Some(r) = pit_row {
             let mut flags = Vec::new();
-            if r.ey_quarantined {
-                flags.push("EY!");
-            }
-            if r.revenue_quarantined {
-                flags.push("REV!");
-            }
-            if r.currency_switched {
-                flags.push("FX");
-            }
-            if r.avail_source.as_deref() == Some("statutory_lag") {
-                flags.push("ST");
-            }
-            ev_lines.push(Line::from(vec![
-                Span::styled(" Sector : ", t.muted()),
-                Span::styled(
-                    short_str(r.sector.as_deref().unwrap_or("Unclassified"), 28),
-                    t.label(),
+            if r.ey_quarantined { flags.push("EY!"); }
+            if r.revenue_quarantined { flags.push("REV!"); }
+            if r.currency_switched { flags.push("FX"); }
+            if r.avail_source.as_deref() == Some("statutory_lag") { flags.push("ST"); }
+            ev_lines.push(Line::from(Span::styled(
+                format!("Sector {} · ADV {}", short_str(r.sector.as_deref().unwrap_or("Unclassified"), 22), fmt_adv_compact(r.adv20_idr)),
+                t.label(),
+            )));
+            ev_lines.push(Line::from(Span::styled(
+                format!(
+                    "Rank {} · ROE {} · Mgn {}",
+                    r.factor_rank_pct.map(|v| format!("{v:.1}")).unwrap_or_else(|| "--".into()),
+                    r.roe_ann.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
+                    r.net_margin.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
                 ),
-            ]));
-            ev_lines.push(Line::from(vec![
-                Span::styled(" ADV20  : ", t.muted()),
-                Span::styled(fmt_adv_compact(r.adv20_idr), t.header()),
-                Span::styled("   Rank: ", t.muted()),
-                Span::styled(
-                    r.factor_rank_pct
-                        .map(|v| format!("{v:.1}"))
-                        .unwrap_or_else(|| "--".into()),
-                    t.positive(),
+                t.label(),
+            )));
+            ev_lines.push(Line::from(Span::styled(
+                format!(
+                    "EY {} · D/E {} · Flags: {}",
+                    r.earnings_yield_pit.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "--".into()),
+                    r.debt_to_equity.map(|v| format!("{v:.2}")).unwrap_or_else(|| "--".into()),
+                    if flags.is_empty() { "clean".into() } else { flags.join(" ") },
                 ),
-            ]));
-            ev_lines.push(Line::from(vec![
-                Span::styled(" ROE    : ", t.muted()),
-                Span::styled(
-                    r.roe_ann
-                        .map(|v| format!("{:.1}%", v * 100.0))
-                        .unwrap_or_else(|| "--".into()),
-                    t.label(),
-                ),
-                Span::styled("   Margin: ", t.muted()),
-                Span::styled(
-                    r.net_margin
-                        .map(|v| format!("{:.1}%", v * 100.0))
-                        .unwrap_or_else(|| "--".into()),
-                    t.label(),
-                ),
-            ]));
-            ev_lines.push(Line::from(vec![
-                Span::styled(" EY     : ", t.muted()),
-                Span::styled(
-                    r.earnings_yield_pit
-                        .map(|v| format!("{:.1}%", v * 100.0))
-                        .unwrap_or_else(|| "--".into()),
-                    t.label(),
-                ),
-                Span::styled("   D/E   : ", t.muted()),
-                Span::styled(
-                    r.debt_to_equity
-                        .map(|v| format!("{v:.2}"))
-                        .unwrap_or_else(|| "--".into()),
-                    t.label(),
-                ),
-            ]));
-            ev_lines.push(Line::from(vec![
-                Span::styled(" Flags  : ", t.muted()),
-                Span::styled(
-                    if flags.is_empty() {
-                        "clean".into()
-                    } else {
-                        flags.join(" ")
-                    },
-                    if r.ey_quarantined || r.revenue_quarantined {
-                        t.negative()
-                    } else if r.currency_switched {
-                        t.warning()
-                    } else {
-                        t.positive()
-                    },
-                ),
-            ]));
+                if r.ey_quarantined || r.revenue_quarantined { t.warning() } else { t.label() },
+            )));
         } else {
             ev_lines.push(Line::from(Span::styled(
-                " No local or PIT fundamentals stored",
+                "No local or PIT fundamentals stored for ticker.",
                 t.muted(),
             )));
         }
     } else if let Some(r) = pit_row {
         ev_lines.push(Line::from(Span::styled(
-            format!(" PIT-only snapshot: {} (no local OHLCV)", r.symbol),
+            format!("PIT-only snapshot: {} (press [2] SCAN or [/] for live symbol)", r.symbol),
+            t.muted(),
+        )));
+    } else {
+        ev_lines.push(Line::from(Span::styled(
+            "Symbol not cached. Press [/] to jump to another ticker.",
             t.muted(),
         )));
     }
 
     f.render_widget(
         Paragraph::new(ev_lines)
-            .block(t.panel_block_widget("RESEARCH DRIVERS & PIT VALUATION", false))
+            .block(t.panel_card_widget("RESEARCH DRIVERS & PIT VALUATION"))
             .wrap(Wrap { trim: false }),
         right_chunks[2],
     );
@@ -2992,9 +3409,9 @@ fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let t = &state.theme;
     let Some(ref sum) = state.portfolio else {
         f.render_widget(
-            Paragraph::new(" Portfolio summary unavailable.")
-                .style(t.negative())
-                .block(t.panel_block_widget("4:PORTFOLIO", true)),
+            Paragraph::new(" Portfolio summary unavailable. Check folium_state.db.")
+                .style(t.header())
+                .block(t.panel_frame_widget("PORTFOLIO", true)),
             area,
         );
         return;
@@ -3002,79 +3419,168 @@ fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
+        .spacing(1)
         .constraints([
-            Constraint::Length(4),
+            Constraint::Length(3),
             Constraint::Min(9),
-            Constraint::Length(9),
+            Constraint::Length(8),
         ])
         .split(area);
 
-    let kpi = Paragraph::new(vec![
-        Line::from(vec![
-            Span::styled(" NAV ", t.muted()),
-            Span::styled(format!("{:<12}", fmt_idr_compact(sum.nav_idr)), t.header()),
-            Span::styled("  Cash ", t.muted()),
-            Span::styled(format!("{:<12}", fmt_idr_compact(sum.cash_idr)), t.label()),
-            Span::styled("  Mkt Val ", t.muted()),
-            Span::styled(format!("{:<12}", fmt_idr_compact(sum.market_value_idr)), t.label()),
-            Span::styled("  Ret ", t.muted()),
-            Span::styled(
-                format!("{:+.2}%", sum.total_return_pct),
-                if sum.total_return_pct >= 0.0 {
-                    t.positive()
-                } else {
-                    t.negative()
-                },
-            ),
-            Span::styled("  DD ", t.muted()),
-            Span::styled(format!("{:.2}%", sum.drawdown_pct), t.negative()),
-        ]),
-        Line::from(vec![
-            Span::styled(" Realized ", t.muted()),
-            Span::styled(format!("{:<12}", fmt_idr_compact(sum.realized_pnl_idr)), t.label()),
-            Span::styled("  Unrealized ", t.muted()),
-            Span::styled(format!("{:<12}", fmt_idr_compact(sum.unrealized_pnl_idr)), t.label()),
-            Span::styled("  Open Pos ", t.muted()),
-            Span::styled(format!("{:<4}", sum.positions.len()), t.header()),
-            Span::styled("  [e] Export Ledger CSV", t.positive()),
-        ]),
-    ])
-    .block(t.panel_block_widget("4:PORTFOLIO (APPEND-ONLY LEDGER)", true));
-    f.render_widget(kpi, chunks[0]);
+    let dd_spans = if sum.drawdown_pct.abs() < 0.005 {
+        vec![Span::styled(format!("{:.2}%", sum.drawdown_pct), t.label())]
+    } else {
+        vec![
+            Span::styled("▼", t.negative_glyph()),
+            Span::styled(format!("{:.2}%", sum.drawdown_pct), t.label()),
+        ]
+    };
+    let mut kpi_line = vec![
+        Span::styled("NAV ", t.muted()),
+        Span::styled(format!("{:<11}", fmt_idr_compact(sum.nav_idr)), t.header()),
+        Span::styled(" · Cash ", t.muted()),
+        Span::styled(format!("{:<11}", fmt_idr_compact(sum.cash_idr)), t.label()),
+        Span::styled(" · Mkt ", t.muted()),
+        Span::styled(format!("{:<10}", fmt_idr_compact(sum.market_value_idr)), t.label()),
+        Span::styled(" · Ret ", t.muted()),
+    ];
+    kpi_line.extend(signed_pct_spans(Some(sum.total_return_pct), 1.0, 2, false, t));
+    kpi_line.push(Span::styled(" · DD ", t.muted()));
+    kpi_line.extend(dd_spans);
+    kpi_line.push(Span::styled(" · ", t.track_style()));
+    kpi_line.push(Span::styled(" e ", t.keycap()));
+    kpi_line.push(Span::styled(" Export CSV", t.muted()));
 
-    let mid = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-        .split(chunks[1]);
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(kpi_line),
+            Line::from(vec![
+                Span::styled("Realized ", t.muted()),
+                Span::styled(fmt_idr_compact(sum.realized_pnl_idr), t.label()),
+                Span::styled(" · Unrealized ", t.muted()),
+                Span::styled(fmt_idr_compact(sum.unrealized_pnl_idr), t.label()),
+                Span::styled(" · Initial ", t.muted()),
+                Span::styled(fmt_idr_compact(sum.initial_cash_idr), t.label()),
+                Span::styled(" · Mode ", t.muted()),
+                Span::styled(sum.mode.clone(), t.header()),
+            ]),
+        ])
+        .block(t.panel_card_widget("PORTFOLIO LEDGER")),
+        chunks[0],
+    );
+
+    let compact = area.width < 84;
+    let (left_rect, right_rect) = if compact {
+        (chunks[1], None)
+    } else {
+        let mid = Layout::default()
+            .direction(Direction::Horizontal)
+            .spacing(1)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(chunks[1]);
+        (mid[0], Some(mid[1]))
+    };
 
     if sum.positions.is_empty() {
-        let empty = vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                " No open positions (100% RDN Cash).",
-                t.header(),
-            )),
-            Line::from(Span::styled(
-                " Press [o] to preview an IDX paper order or [2] SCAN to inspect signals.",
-                t.muted(),
-            )),
-        ];
-        f.render_widget(
-            Paragraph::new(empty)
-                .block(t.panel_block_widget("HOLDINGS [0]", false))
-                .wrap(Wrap { trim: false }),
-            mid[0],
-        );
+        if state.live_signals.is_empty() {
+            let empty = vec![
+                Line::from(""),
+                Line::from(Span::styled("No open positions (100% RDN Cash).", t.header())),
+                Line::from(Span::styled(
+                    "Press [o] to preview an IDX paper order or [2] SCAN to inspect live signals.",
+                    t.muted(),
+                )),
+            ];
+            f.render_widget(
+                Paragraph::new(empty)
+                    .block(t.panel_frame_widget("HOLDINGS [0]", true))
+                    .wrap(Wrap { trim: false }),
+                left_rect,
+            );
+        } else {
+            let title = format!(
+                "100% CASH · LIVE ONNX CANDIDATES [{}/{}]",
+                state.portfolio_cand_idx + 1,
+                state.live_signals.len()
+            );
+            let tbl_block = t.panel_frame_widget(&title, true);
+            let inner = tbl_block.inner(left_rect);
+            let vp = inner.height.saturating_sub(1) as usize;
+            let (ws, we) = visible_window(state.portfolio_cand_idx, state.live_signals.len(), vp);
+
+            let hdr = Row::new([
+                Cell::from("Ticker"),
+                Cell::from("Sig"),
+                Cell::from(Line::from("Price").right_aligned()),
+                Cell::from(Line::from("Score").right_aligned()),
+                Cell::from(Line::from("P(W)").right_aligned()),
+                Cell::from(Line::from("R:R").right_aligned()),
+                Cell::from("Act"),
+            ])
+            .style(t.table_header());
+
+            let rows: Vec<Row<'_>> = state.live_signals[ws..we]
+                .iter()
+                .enumerate()
+                .map(|(off, s)| {
+                    let idx = ws + off;
+                    let selected = idx == state.portfolio_cand_idx;
+                    let row_style = if selected {
+                        t.row_selected()
+                    } else if idx % 2 == 0 {
+                        t.row_even()
+                    } else {
+                        t.row_odd()
+                    };
+                    let sig_cell = match s.signal.as_str() {
+                        "BUY" => Cell::from(" BUY  ").style(t.positive()),
+                        "SELL" => Cell::from(" SELL ").style(t.badge_negative()),
+                        other => Cell::from(format!(" {other:<4} ")).style(t.warning()),
+                    };
+                    let tk = Line::from(vec![
+                        if selected { Span::styled("▎", t.positive()) } else { Span::raw(" ") },
+                        Span::styled(strip_jk(&s.ticker).to_string(), t.header()),
+                    ]);
+                    Row::new([
+                        Cell::from(tk),
+                        sig_cell,
+                        Cell::from(Line::from(fmt_idr_int(s.price_idr)).right_aligned()).style(t.label()),
+                        Cell::from(Line::from(format!("{:5.1}%", s.score_pct)).right_aligned()).style(t.header()),
+                        Cell::from(Line::from(s.p_profit.map(|v| format!("{:4.1}%", v * 100.0)).unwrap_or_else(|| "--".into())).right_aligned()).style(t.label()),
+                        Cell::from(Line::from(format!("{:.2}", s.rr_ratio)).right_aligned()).style(t.label()),
+                        Cell::from(if selected { "[o]" } else { " " }).style(t.muted()),
+                    ])
+                    .style(row_style)
+                })
+                .collect();
+
+            let tbl = Table::new(
+                rows,
+                [
+                    Constraint::Length(8),
+                    Constraint::Length(6),
+                    Constraint::Length(8),
+                    Constraint::Length(6),
+                    Constraint::Length(6),
+                    Constraint::Length(5),
+                    Constraint::Min(4),
+                ],
+            )
+            .column_spacing(1)
+            .header(hdr)
+            .block(tbl_block);
+            f.render_widget(tbl, left_rect);
+        }
     } else {
         let header = Row::new([
-            "Ticker",
-            "Lots",
-            "Avg Cost",
-            "Last",
-            "Mkt Val",
-            "Unreal%",
-            "Wt%",
-            "Sector",
+            Cell::from("Ticker"),
+            Cell::from(Line::from("Lots").right_aligned()),
+            Cell::from(Line::from("Avg").right_aligned()),
+            Cell::from(Line::from("Last").right_aligned()),
+            Cell::from(Line::from("Mkt Val").right_aligned()),
+            Cell::from(Line::from("Unreal%").right_aligned()),
+            Cell::from(Line::from("Wt%").right_aligned()),
+            Cell::from("Sector"),
         ])
         .style(t.table_header());
         let rows: Vec<Row<'_>> = sum
@@ -3082,37 +3588,28 @@ fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             .iter()
             .enumerate()
             .map(|(idx, p)| {
-                let st = if p.unrealized_pnl_idr >= 0.0 {
-                    t.positive()
-                } else {
-                    t.negative()
-                };
                 Row::new([
-                    Cell::from(p.ticker.clone()).style(t.header()),
-                    Cell::from(format!("{}", p.lots)).style(t.label()),
-                    Cell::from(fmt_idr_int(p.avg_price_idr)).style(t.label()),
-                    Cell::from(fmt_idr_int(p.last_price_idr)).style(t.label()),
-                    Cell::from(fmt_idr_compact(p.market_value_idr)).style(t.label()),
-                    Cell::from(format!("{:+.1}%", p.unrealized_pnl_pct)).style(st),
-                    Cell::from(format!("{:.1}%", p.weight_pct)).style(t.label()),
+                    Cell::from(strip_jk(&p.ticker).to_string()).style(t.header()),
+                    Cell::from(Line::from(format!("{}", p.lots)).right_aligned()).style(t.label()),
+                    Cell::from(Line::from(fmt_idr_int(p.avg_price_idr)).right_aligned()).style(t.label()),
+                    Cell::from(Line::from(fmt_idr_int(p.last_price_idr)).right_aligned()).style(t.label()),
+                    Cell::from(Line::from(fmt_idr_compact(p.market_value_idr)).right_aligned()).style(t.label()),
+                    signed_pct_cell(Some(p.unrealized_pnl_pct), 1.0, 7, t),
+                    Cell::from(Line::from(format!("{:.1}%", p.weight_pct)).right_aligned()).style(t.label()),
                     Cell::from(short_str(&p.sector, 14)).style(t.muted()),
                 ])
-                .style(if idx % 2 == 0 {
-                    t.row_even()
-                } else {
-                    t.row_odd()
-                })
+                .style(if idx % 2 == 0 { t.row_even() } else { t.row_odd() })
             })
             .collect();
         let hold_title = format!("HOLDINGS [{}]", sum.positions.len());
         let tbl = Table::new(
             rows,
             [
-                Constraint::Length(10),
+                Constraint::Length(7),
                 Constraint::Length(5),
-                Constraint::Length(9),
-                Constraint::Length(9),
-                Constraint::Length(12),
+                Constraint::Length(8),
+                Constraint::Length(8),
+                Constraint::Length(11),
                 Constraint::Length(8),
                 Constraint::Length(6),
                 Constraint::Min(8),
@@ -3120,158 +3617,165 @@ fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         )
         .column_spacing(1)
         .header(header)
-        .block(t.panel_block_widget(&hold_title, false));
-        f.render_widget(tbl, mid[0]);
+        .block(t.panel_frame_widget(&hold_title, true));
+        f.render_widget(tbl, left_rect);
     }
 
-    // Risk & Sector Exposure panel
-    let max_sec_pct = (state.app.config.risk.max_sector_pct * 100.0).max(1.0);
-    let mut by_sector: BTreeMap<String, f64> = BTreeMap::new();
-    for p in &sum.positions {
-        *by_sector.entry(p.sector.clone()).or_insert(0.0) += p.weight_pct;
-    }
-    let rs = &state.risk_status;
-    let mut sec_lines = vec![Line::from(vec![
-        Span::styled(" Kill-Switch : ", t.muted()),
+    if let Some(r_rect) = right_rect {
+        let max_sec_pct = (state.app.config.risk.max_sector_pct * 100.0).max(1.0);
+        let max_pos_pct = state.app.config.risk.max_position_pct * 100.0;
+        let mut by_sector: BTreeMap<String, f64> = BTreeMap::new();
+        for p in &sum.positions {
+            *by_sector.entry(p.sector.clone()).or_insert(0.0) += p.weight_pct;
+        }
+        let rs = &state.risk_status;
+        let iw = r_rect.width.saturating_sub(2) as usize;
+        let gauge_w = iw.saturating_sub(22).clamp(6, 16);
+
+        let mut ks_line = vec![Span::styled("Kill-Switch ", t.muted())];
         if rs.kill_switch_active {
-            Span::styled(" LOCKED ", t.badge_negative())
+            ks_line.push(Span::styled(" LOCKED ", t.badge_negative()));
         } else {
-            Span::styled(" ARMED ", t.badge_positive())
-        },
-        Span::styled("  ([K] toggle)", t.muted()),
-    ])];
+            ks_line.extend(t.armed_badge_spans());
+        }
+        ks_line.push(Span::styled("  ", t.muted()));
+        ks_line.push(Span::styled(" K ", t.keycap()));
+        let mut sec_lines = vec![Line::from(ks_line)];
 
-    let dd_lim = rs.max_drawdown_stop.abs().max(0.01);
-    let dd_util = (rs.drawdown_pct.abs() / dd_lim) * 100.0;
-    let dd_st = if dd_util >= 80.0 {
-        t.negative()
-    } else if dd_util >= 50.0 {
-        t.warning()
-    } else {
-        t.positive()
-    };
-    let mut dd_line = vec![
-        Span::styled(" Drawdown    : ", t.muted()),
-        Span::styled(format!("{:+5.1}%/-{:.0}% ", rs.drawdown_pct, dd_lim), dd_st),
-    ];
-    dd_line.extend(charts::gauge_bar_spans(dd_util, 10, dd_st, t.track_style()));
-    sec_lines.push(Line::from(dd_line));
+        let dd_lim = rs.max_drawdown_stop.abs().max(0.01);
+        let dd_util = (rs.drawdown_pct.abs() / dd_lim) * 100.0;
+        let dd_st = if dd_util >= 80.0 {
+            t.negative_glyph()
+        } else if dd_util >= 50.0 {
+            t.warning()
+        } else {
+            t.positive()
+        };
+        let mut dd_line = vec![
+            Span::styled("Drawdown    ", t.muted()),
+            Span::styled(format!("{:+5.1}%/-{:.0}% ", rs.drawdown_pct, dd_lim), t.label()),
+        ];
+        dd_line.extend(charts::gauge_bar_spans(dd_util, gauge_w, dd_st, t.track_style()));
+        sec_lines.push(Line::from(dd_line));
 
-    let dl_lim = rs.daily_loss_limit.abs().max(0.01);
-    let dl_util = (rs.daily_pnl_pct.min(0.0).abs() / dl_lim) * 100.0;
-    let dl_st = if dl_util >= 80.0 {
-        t.negative()
-    } else if dl_util >= 50.0 {
-        t.warning()
-    } else {
-        t.positive()
-    };
-    let mut dl_line = vec![
-        Span::styled(" Daily PnL   : ", t.muted()),
-        Span::styled(format!("{:+5.1}%/-{:.0}% ", rs.daily_pnl_pct, dl_lim), dl_st),
-    ];
-    dl_line.extend(charts::gauge_bar_spans(dl_util, 10, dl_st, t.track_style()));
-    sec_lines.push(Line::from(dl_line));
+        let dl_lim = rs.daily_loss_limit.abs().max(0.01);
+        let dl_util = (rs.daily_pnl_pct.min(0.0).abs() / dl_lim) * 100.0;
+        let dl_st = if dl_util >= 80.0 {
+            t.negative_glyph()
+        } else if dl_util >= 50.0 {
+            t.warning()
+        } else {
+            t.positive()
+        };
+        let mut dl_line = vec![
+            Span::styled("Daily PnL   ", t.muted()),
+            Span::styled(format!("{:+5.1}%/-{:.0}% ", rs.daily_pnl_pct, dl_lim), t.label()),
+        ];
+        dl_line.extend(charts::gauge_bar_spans(dl_util, gauge_w, dl_st, t.track_style()));
+        sec_lines.push(Line::from(dl_line));
 
-    sec_lines.push(Line::from(Span::styled(
-        format!(" SECTOR EXPOSURE (CAP {:.0}%)", max_sec_pct),
-        t.table_header(),
-    )));
-    if by_sector.is_empty() {
+        sec_lines.push(t.section_divider(&format!("SECTOR EXPOSURE (CAP {:.0}%)", max_sec_pct), iw));
+        if by_sector.is_empty() {
+            sec_lines.push(Line::from(Span::styled("100% RDN Cash · 0% sector risk", t.muted())));
+        } else {
+            for (sec, wt) in by_sector.into_iter().take(4) {
+                let util = (wt / max_sec_pct) * 100.0;
+                let bar_st = if util >= 100.0 {
+                    t.negative_glyph()
+                } else if util >= 80.0 {
+                    t.warning()
+                } else {
+                    t.positive()
+                };
+                let mut line = vec![
+                    Span::styled(format!("{:<11} ", short_str(&sec, 11)), t.label()),
+                    Span::styled(format!("{wt:>4.1}% "), t.header()),
+                ];
+                line.extend(charts::gauge_bar_spans(util, gauge_w, bar_st, t.track_style()));
+                sec_lines.push(Line::from(line));
+            }
+        }
+
+        sec_lines.push(t.section_divider("ACCOUNT GUARDRAILS & IDX FEES", iw));
         sec_lines.push(Line::from(Span::styled(
-            " 100% RDN Cash | 0% sector risk",
+            format!("Max Pos {max_pos_pct:.0}% · Max Sec {max_sec_pct:.0}% · DD Stop -{dd_lim:.0}%"),
+            t.label(),
+        )));
+        sec_lines.push(Line::from(Span::styled(
+            format!(
+                "Buy {:.2}% · Sell {:.2}% · Tax {:.2}% · BEI {:.3}%",
+                state.app.config.commission_buy_pct * 100.0,
+                state.app.config.commission_sell_pct * 100.0,
+                state.app.config.sell_tax_pct * 100.0,
+                state.app.config.bei_levy_pct * 100.0
+            ),
             t.muted(),
         )));
-    } else {
-        for (sec, wt) in by_sector.into_iter().take(4) {
-            let util = (wt / max_sec_pct) * 100.0;
-            let bar_st = if util >= 100.0 {
-                t.negative()
-            } else if util >= 80.0 {
-                t.warning()
-            } else {
-                t.positive()
-            };
-            let mut line = vec![
-                Span::styled(format!(" {:<11} ", short_str(&sec, 11)), t.label()),
-                Span::styled(format!("{wt:>4.1}% "), bar_st),
-            ];
-            line.extend(charts::gauge_bar_spans(util, 12, bar_st, t.track_style()));
-            sec_lines.push(Line::from(line));
-        }
+
+        f.render_widget(
+            Paragraph::new(sec_lines).block(t.panel_card_widget("RISK & ACCOUNT GUARDRAILS")),
+            r_rect,
+        );
     }
-    sec_lines.push(Line::from(Span::styled(
-        " Fees: Buy 0.15% | Sell 0.25% | BEI 0.043%",
-        t.muted(),
-    )));
 
-    f.render_widget(
-        Paragraph::new(sec_lines).block(t.panel_block_widget("RISK & SECTOR EXPOSURE", false)),
-        mid[1],
-    );
-
-    // Recent fills
     if state.recent_fills.is_empty() {
         let empty_fills = vec![
             Line::from(""),
             Line::from(Span::styled(
-                " No executed fills yet.",
-                t.header(),
-            )),
-            Line::from(Span::styled(
-                " Orders require [p] pre-trade risk preview before execution.",
+                "No executed fills yet. Select a candidate above and press [o] to preview an order.",
                 t.muted(),
             )),
         ];
         f.render_widget(
-            Paragraph::new(empty_fills).block(t.panel_block_widget("RECENT FILLS [0]", false)),
+            Paragraph::new(empty_fills).block(t.panel_card_widget("RECENT FILLS [0]")),
             chunks[2],
         );
     } else {
-        let fill_header =
-            Row::new(["Time", "Ticker", "Side", "Shares", "Exec Price", "Comm+Tax+Levy"])
-                .style(t.table_header());
         let fill_title = format!("RECENT FILLS [{}]", state.recent_fills.len());
-        let fill_block = t.panel_block_widget(&fill_title, false);
+        let fill_block = t.panel_card_widget(&fill_title);
         let fill_inner = fill_block.inner(chunks[2]);
         let max_fills = fill_inner.height.saturating_sub(1) as usize;
+        let fill_header = Row::new([
+            Cell::from("Time"),
+            Cell::from("Ticker"),
+            Cell::from("Side"),
+            Cell::from(Line::from("Shares").right_aligned()),
+            Cell::from(Line::from("Exec Price").right_aligned()),
+            Cell::from(Line::from("Fees").right_aligned()),
+        ])
+        .style(t.table_header());
         let fill_rows: Vec<Row<'_>> = state
             .recent_fills
             .iter()
             .take(max_fills)
             .enumerate()
             .map(|(idx, fl)| {
-                let side_st = if fl.side == Side::Buy {
-                    t.positive()
+                let side_cell = if fl.side == Side::Buy {
+                    Cell::from("BUY").style(t.positive())
                 } else {
-                    t.negative()
+                    Cell::from(" SELL ").style(t.badge_negative())
                 };
                 let fees = sen_to_idr(fl.commission_sen + fl.tax_sen + fl.levy_sen);
                 Row::new([
-                    Cell::from(fl.executed_at.chars().take(19).collect::<String>()).style(t.muted()),
-                    Cell::from(fl.ticker.clone()).style(t.header()),
-                    Cell::from(fl.side.as_str()).style(side_st),
-                    Cell::from(fmt_idr_int(fl.quantity_shares as f64)).style(t.label()),
-                    Cell::from(format!("Rp {}", fmt_idr_int(sen_to_idr(fl.execution_price_sen))))
-                        .style(t.label()),
-                    Cell::from(format!("Rp {}", fmt_idr_int(fees))).style(t.muted()),
+                    Cell::from(fl.executed_at.chars().take(19).collect::<String>().replace('T', " ")).style(t.muted()),
+                    Cell::from(strip_jk(&fl.ticker).to_string()).style(t.header()),
+                    side_cell,
+                    Cell::from(Line::from(fmt_idr_int(fl.quantity_shares as f64)).right_aligned()).style(t.label()),
+                    Cell::from(Line::from(format!("Rp {}", fmt_idr_int(sen_to_idr(fl.execution_price_sen)))).right_aligned()).style(t.label()),
+                    Cell::from(Line::from(format!("Rp {}", fmt_idr_int(fees))).right_aligned()).style(t.muted()),
                 ])
-                .style(if idx % 2 == 0 {
-                    t.row_even()
-                } else {
-                    t.row_odd()
-                })
+                .style(if idx % 2 == 0 { t.row_even() } else { t.row_odd() })
             })
             .collect();
         let fill_tbl = Table::new(
             fill_rows,
             [
-                Constraint::Length(20),
-                Constraint::Length(10),
+                Constraint::Length(19),
+                Constraint::Length(8),
                 Constraint::Length(6),
                 Constraint::Length(10),
-                Constraint::Length(14),
-                Constraint::Min(14),
+                Constraint::Length(13),
+                Constraint::Min(12),
             ],
         )
         .column_spacing(1)
@@ -3283,27 +3787,27 @@ fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
 fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let t = &state.theme;
+    let arena_h = if area.height >= 40 { 9 } else { 7 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
+        .spacing(1)
         .constraints([
-            Constraint::Length(7),
-            Constraint::Length(1),
+            Constraint::Length(arena_h),
             Constraint::Min(9),
-            Constraint::Length(7),
+            Constraint::Length(8),
         ])
         .split(area);
 
-    // 1. Walk-Forward Model Arena Comparison Table
     let arena_hdr = Row::new([
-        "Strategy",
-        "Track",
-        "Status",
-        "Return",
-        "CAGR",
-        "Sharpe",
-        "MaxDD",
-        "Win%",
-        "Trades",
+        Cell::from("Strategy"),
+        Cell::from("Track"),
+        Cell::from("Status"),
+        Cell::from(Line::from("Return").right_aligned()),
+        Cell::from(Line::from("CAGR").right_aligned()),
+        Cell::from(Line::from("Sharpe").right_aligned()),
+        Cell::from(Line::from("MaxDD").right_aligned()),
+        Cell::from(Line::from("Win%").right_aligned()),
+        Cell::from(Line::from("Trades").right_aligned()),
     ])
     .style(t.table_header());
 
@@ -3313,7 +3817,6 @@ fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .enumerate()
         .map(|(idx, a)| {
             let selected = idx == state.arena_selected_idx;
-            let prefix = if selected { "▎" } else { " " };
             let row_style = if selected {
                 t.row_selected()
             } else if idx % 2 == 0 {
@@ -3328,22 +3831,31 @@ fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             } else {
                 t.label()
             };
-            let ret_st = if a.total_return_pct >= 0.0 {
-                t.positive()
+            let dd_cell = if a.max_drawdown_pct.abs() < 0.005 {
+                Cell::from(Line::from(format!("{:.2}%", a.max_drawdown_pct)).right_aligned()).style(t.label())
             } else {
-                t.negative()
+                Cell::from(
+                    Line::from(vec![
+                        Span::styled("▼", t.negative_glyph()),
+                        Span::styled(format!("{:.2}%", a.max_drawdown_pct), t.label()),
+                    ])
+                    .right_aligned(),
+                )
             };
+            let lbl_line = Line::from(vec![
+                if selected { Span::styled("▎", t.positive()) } else { Span::raw(" ") },
+                Span::styled(short_str(&a.label, 31), t.header()),
+            ]);
             Row::new([
-                Cell::from(format!("{prefix}{}", short_str(&a.label, 31))).style(t.header()),
+                Cell::from(lbl_line),
                 Cell::from(a.track.to_uppercase()).style(track_st),
-                Cell::from(if a.available { "READY" } else { "N/A" })
-                    .style(if a.available { t.positive() } else { t.muted() }),
-                Cell::from(format!("{:+.2}%", a.total_return_pct)).style(ret_st),
-                Cell::from(format!("{:+.2}%", a.cagr_pct)).style(t.label()),
-                Cell::from(format!("{:.2}", a.sharpe)).style(t.label()),
-                Cell::from(format!("{:.2}%", a.max_drawdown_pct)).style(t.negative()),
-                Cell::from(format!("{:.1}%", a.win_rate)).style(t.label()),
-                Cell::from(fmt_idr_int(a.n_trades as f64)).style(t.muted()),
+                Cell::from(if a.available { "READY" } else { "N/A" }).style(if a.available { t.label() } else { t.muted() }),
+                signed_pct_cell(Some(a.total_return_pct), 1.0, 8, t),
+                Cell::from(Line::from(format!("{:+.2}%", a.cagr_pct)).right_aligned()).style(t.label()),
+                Cell::from(Line::from(format!("{:.2}", a.sharpe)).right_aligned()).style(t.label()),
+                dd_cell,
+                Cell::from(Line::from(format!("{:.1}%", a.win_rate)).right_aligned()).style(t.label()),
+                Cell::from(Line::from(fmt_idr_int(a.n_trades as f64)).right_aligned()).style(t.muted()),
             ])
             .style(row_style)
         })
@@ -3355,173 +3867,220 @@ fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             Constraint::Length(33),
             Constraint::Length(10),
             Constraint::Length(6),
-            Constraint::Length(8),
+            Constraint::Length(9),
             Constraint::Length(8),
             Constraint::Length(6),
-            Constraint::Length(8),
+            Constraint::Length(9),
             Constraint::Length(6),
             Constraint::Min(7),
         ],
     )
     .column_spacing(1)
     .header(arena_hdr)
-    .block(t.panel_block_widget("5:BACKTEST WALK-FORWARD ARENA", true));
+    .block(t.panel_frame_widget("WALK-FORWARD ARENA", true));
     f.render_widget(arena_tbl, chunks[0]);
 
-    // Selected strategy detail strip (Sortino, Profit Factor, notes)
-    let note_line = if let Some(sel) = state.arena_entries.get(state.arena_selected_idx) {
-        let note_txt = if sel.notes.is_empty() {
-            if sel.n_trades == 0 {
-                "No overlapping price bars or signals triggered.".to_string()
-            } else {
-                "Press [r] to replay selected strategy or [e] to export HTML report.".to_string()
-            }
-        } else {
-            sel.notes.replace('—', "-")
-        };
-        Line::from(vec![
-            Span::styled(" SELECTED: ", t.muted()),
-            Span::styled(format!("{} ", sel.label), t.header()),
-            Span::styled(
-                format!("| Sortino {:.2} | PF {:.2} | ", sel.sortino, sel.profit_factor),
-                t.label(),
-            ),
-            Span::styled(
-                short_str(&note_txt, chunks[1].width.saturating_sub(56) as usize),
-                t.warning(),
-            ),
-        ])
-    } else {
-        Line::from(Span::styled(" Press [r] to populate Walk-Forward Arena.", t.muted()))
-    };
-    f.render_widget(Paragraph::new(note_line).style(Style::default().bg(t.bg)), chunks[1]);
-
-    // 2. Equity vs Benchmark & Drawdown Chart
     if let Some(ref rep) = state.backtest_report {
         let m = &rep.metrics;
         let chart_title = format!(
-            "EQUITY vs BENCHMARK ({}) | Ret {:+.2}% | Sharpe {:.2} | MaxDD {:.2}% | Trades {}",
+            "EQUITY vs BENCHMARK ({}) · Ret {:+.2}% · Sharpe {:.2} · MaxDD {:.2}% · Trades {}",
             rep.strategy.to_uppercase(),
             m.total_return_pct,
             m.sharpe_ratio,
             m.max_drawdown_pct,
             fmt_idr_int(m.n_trades as f64)
         );
-        charts::render_equity_drawdown_chart(
-            f,
-            chunks[2],
-            &chart_title,
-            &rep.equity_curve,
-            &rep.benchmark_curve,
-            t,
-            false,
+        charts::render_equity_drawdown_chart(f, chunks[1], &chart_title, &rep.equity_curve, &rep.benchmark_curve, t, false);
+    } else {
+        f.render_widget(
+            Paragraph::new(" No backtest curve loaded. Press [r] to run selected strategy.")
+                .style(t.muted())
+                .block(t.panel_card_widget("EQUITY & DRAWDOWN")),
+            chunks[1],
         );
+    }
 
-        // 3. Per-fold metrics table
-        let fold_hdr =
-            Row::new(["Fold", "Start", "End", "Bars", "Return", "MaxDD", "Sharpe", "Trades", "Win%"])
-                .style(t.table_header());
+    let wide_bt = area.width >= 135;
+    let (folds_rect, info_rect) = if wide_bt {
+        let b = Layout::default()
+            .direction(Direction::Horizontal)
+            .spacing(1)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(chunks[2]);
+        (b[0], Some(b[1]))
+    } else {
+        (chunks[2], None)
+    };
+
+    if let Some(ref rep) = state.backtest_report {
+        let fold_hdr = Row::new([
+            Cell::from("Fold"),
+            Cell::from("Start"),
+            Cell::from("End"),
+            Cell::from(Line::from("Bars").right_aligned()),
+            Cell::from(Line::from("Return").right_aligned()),
+            Cell::from(Line::from("MaxDD").right_aligned()),
+            Cell::from(Line::from("Sharpe").right_aligned()),
+            Cell::from(Line::from("Trades").right_aligned()),
+            Cell::from(Line::from("Win%").right_aligned()),
+        ])
+        .style(t.table_header());
         let fold_rows: Vec<Row<'_>> = rep
             .folds
             .iter()
             .enumerate()
             .map(|(idx, fl)| {
-                let r_st = if fl.total_return_pct >= 0.0 {
-                    t.positive()
+                let dd_cell = if fl.max_drawdown_pct.abs() < 0.005 {
+                    Cell::from(Line::from(format!("{:.2}%", fl.max_drawdown_pct)).right_aligned()).style(t.label())
                 } else {
-                    t.negative()
+                    Cell::from(
+                        Line::from(vec![
+                            Span::styled("▼", t.negative_glyph()),
+                            Span::styled(format!("{:.2}%", fl.max_drawdown_pct), t.label()),
+                        ])
+                        .right_aligned(),
+                    )
                 };
                 Row::new([
                     Cell::from(format!("Fold {}", fl.fold_id)).style(t.header()),
                     Cell::from(fl.start_date.clone()).style(t.label()),
                     Cell::from(fl.end_date.clone()).style(t.label()),
-                    Cell::from(format!("{}", fl.n_bars)).style(t.muted()),
-                    Cell::from(format!("{:+.2}%", fl.total_return_pct)).style(r_st),
-                    Cell::from(format!("{:.2}%", fl.max_drawdown_pct)).style(t.negative()),
-                    Cell::from(format!("{:.2}", fl.sharpe)).style(t.label()),
-                    Cell::from(format!("{}", fl.n_trades)).style(t.label()),
-                    Cell::from(format!("{:.1}%", fl.win_rate)).style(t.label()),
+                    Cell::from(Line::from(format!("{}", fl.n_bars)).right_aligned()).style(t.muted()),
+                    signed_pct_cell(Some(fl.total_return_pct), 1.0, 8, t),
+                    dd_cell,
+                    Cell::from(Line::from(format!("{:.2}", fl.sharpe)).right_aligned()).style(t.label()),
+                    Cell::from(Line::from(format!("{}", fl.n_trades)).right_aligned()).style(t.label()),
+                    Cell::from(Line::from(format!("{:.1}%", fl.win_rate)).right_aligned()).style(t.label()),
                 ])
-                .style(if idx % 2 == 0 {
-                    t.row_even()
-                } else {
-                    t.row_odd()
-                })
+                .style(if idx % 2 == 0 { t.row_even() } else { t.row_odd() })
             })
             .collect();
         let fold_tbl = Table::new(
             fold_rows,
             [
-                Constraint::Length(8),
-                Constraint::Length(12),
-                Constraint::Length(12),
-                Constraint::Length(6),
+                Constraint::Length(7),
+                Constraint::Length(11),
+                Constraint::Length(11),
+                Constraint::Length(5),
                 Constraint::Length(9),
-                Constraint::Length(8),
-                Constraint::Length(8),
-                Constraint::Length(8),
-                Constraint::Min(7),
+                Constraint::Length(9),
+                Constraint::Length(7),
+                Constraint::Length(7),
+                Constraint::Min(6),
             ],
         )
         .column_spacing(1)
         .header(fold_hdr)
-        .block(t.panel_block_widget("WALK-FORWARD FOLDS", false));
-        f.render_widget(fold_tbl, chunks[3]);
+        .block(t.panel_card_widget("WALK-FORWARD FOLDS"));
+        f.render_widget(fold_tbl, folds_rect);
     } else {
         f.render_widget(
-            Paragraph::new(" Press [r] to run backtest on selected strategy.")
-                .block(t.panel_block_widget("EQUITY & FOLDS", false)),
-            chunks[2],
+            Paragraph::new(" No walk-forward folds yet. Press [r] to run selected strategy.")
+                .style(t.muted())
+                .block(t.panel_card_widget("WALK-FORWARD FOLDS")),
+            folds_rect,
         );
+    }
+
+    if let Some(i_rect) = info_rect {
+        let mut lines = Vec::new();
+        if let Some(sel) = state.arena_entries.get(state.arena_selected_idx) {
+            lines.push(Line::from(vec![
+                Span::styled(sel.label.clone(), t.header()),
+                Span::raw("  "),
+                Span::styled(
+                    format!(" {} ", sel.track.to_uppercase()),
+                    if sel.track == "research" { t.provenance_research() } else { t.badge_muted() },
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Sortino {:.2} · Profit Factor {:.2} · Trades {}",
+                    sel.sortino,
+                    sel.profit_factor,
+                    fmt_idr_int(sel.n_trades as f64)
+                ),
+                t.label(),
+            )));
+            let note_txt = if sel.notes.is_empty() {
+                if sel.n_trades == 0 {
+                    "No overlapping price bars or signals triggered.".to_string()
+                } else {
+                    "Press [r] to replay or [e] to export Spotify Dark HTML report.".to_string()
+                }
+            } else {
+                sel.notes.replace('—', "-")
+            };
+            lines.push(Line::from(Span::styled(note_txt, t.muted())));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Press [r] to run arena strategies.",
+                t.muted(),
+            )));
+        }
         f.render_widget(
-            Paragraph::new(" No walk-forward folds yet.").block(t.panel_block_widget("FOLDS", false)),
-            chunks[3],
+            Paragraph::new(lines)
+                .block(t.panel_card_widget("STRATEGY BREAKDOWN"))
+                .wrap(Wrap { trim: false }),
+            i_rect,
         );
     }
 }
 
 fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let t = &state.theme;
+    let wide = area.width >= 145;
+    let left_pct = if wide { 52 } else { 58 };
+    let right_pct = 100 - left_pct;
+
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .spacing(1)
+        .constraints([
+            Constraint::Percentage(left_pct),
+            Constraint::Percentage(right_pct),
+        ])
         .split(area);
 
     let left_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(8), Constraint::Min(8)])
+        .spacing(1)
+        .constraints([Constraint::Length(9), Constraint::Min(8)])
         .split(cols[0]);
 
     let right_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(10), Constraint::Length(9)])
+        .spacing(1)
+        .constraints([Constraint::Min(11), Constraint::Min(10)])
         .split(cols[1]);
 
-    // Left Top: Model Registry Table
+    // Left Top: Model Registry
     let reg_title = format!(
-        "6:SYSTEM MODEL REGISTRY [{}/{}]",
-        if state.models.is_empty() {
-            0
-        } else {
-            state.system_selected_idx + 1
-        },
+        "MODEL REGISTRY [{}/{}]",
+        if state.models.is_empty() { 0 } else { state.system_selected_idx + 1 },
         state.models.len()
     );
-    let reg_block = t.panel_block_widget(&reg_title, true);
+    let reg_block = t.panel_frame_widget(&reg_title, true);
     let reg_inner = reg_block.inner(left_chunks[0]);
     let vp_models = reg_inner.height.saturating_sub(1) as usize;
-    let (m_start, m_end) =
-        visible_window(state.system_selected_idx, state.models.len(), vp_models);
+    let (m_start, m_end) = visible_window(state.system_selected_idx, state.models.len(), vp_models);
 
-    let header = Row::new(["Version ID", "Type", "Track", "Stage", "Op", "AUC", "F1"])
-        .style(t.table_header());
+    let header = Row::new([
+        Cell::from("Version ID"),
+        Cell::from("Type"),
+        Cell::from("Track"),
+        Cell::from("Stage"),
+        Cell::from(Line::from("Op").right_aligned()),
+        Cell::from(Line::from("AUC").right_aligned()),
+        Cell::from(Line::from("F1").right_aligned()),
+    ])
+    .style(t.table_header());
     let rows: Vec<Row<'_>> = state.models[m_start..m_end]
         .iter()
         .enumerate()
         .map(|(off, m)| {
             let idx = m_start + off;
             let selected = idx == state.system_selected_idx;
-            let prefix = if selected { "▎" } else { " " };
             let row_style = if selected {
                 t.row_selected()
             } else if idx % 2 == 0 {
@@ -3529,39 +4088,24 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             } else {
                 t.row_odd()
             };
-            let track_st = if m.track == ModelTrack::Production {
-                t.positive()
-            } else {
-                t.warning()
-            };
+            let track_st = if m.track == ModelTrack::Production { t.label() } else { t.warning() };
             let stage_st = match m.stage.as_str() {
                 "production" => t.positive(),
                 "archived" | "rejected" => t.muted(),
                 _ => t.warning(),
             };
+            let vid = Line::from(vec![
+                if selected { Span::styled("▎", t.positive()) } else { Span::raw(" ") },
+                Span::styled(short_str(&m.version_id, 24), t.header()),
+            ]);
             Row::new([
-                Cell::from(format!("{prefix}{}", short_str(&m.version_id, 22))).style(t.header()),
+                Cell::from(vid),
                 Cell::from(short_str(&m.model_type, 8)).style(t.label()),
-                Cell::from(if m.track == ModelTrack::Production {
-                    "PROD"
-                } else {
-                    "RES"
-                })
-                .style(track_st),
+                Cell::from(if m.track == ModelTrack::Production { "PROD" } else { "RES" }).style(track_st),
                 Cell::from(short_str(&m.stage, 10)).style(stage_st),
-                Cell::from(format!("{}", m.opset_version)).style(t.muted()),
-                Cell::from(
-                    m.oos_auc_ovr
-                        .map(|v| format!("{v:.3}"))
-                        .unwrap_or_else(|| "--".into()),
-                )
-                .style(t.label()),
-                Cell::from(
-                    m.oos_f1_macro
-                        .map(|v| format!("{v:.3}"))
-                        .unwrap_or_else(|| "--".into()),
-                )
-                .style(t.label()),
+                Cell::from(Line::from(format!("{}", m.opset_version)).right_aligned()).style(t.muted()),
+                Cell::from(Line::from(m.oos_auc_ovr.map(|v| format!("{v:.3}")).unwrap_or_else(|| "--".into())).right_aligned()).style(t.label()),
+                Cell::from(Line::from(m.oos_f1_macro.map(|v| format!("{v:.3}")).unwrap_or_else(|| "--".into())).right_aligned()).style(t.label()),
             ])
             .style(row_style)
         })
@@ -3569,13 +4113,13 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let tbl = Table::new(
         rows,
         [
-            Constraint::Min(20),
+            Constraint::Min(23),
             Constraint::Length(8),
-            Constraint::Length(5),
+            Constraint::Length(4),
             Constraint::Length(10),
-            Constraint::Length(3),
-            Constraint::Length(6),
-            Constraint::Length(6),
+            Constraint::Length(2),
+            Constraint::Length(5),
+            Constraint::Length(5),
         ],
     )
     .column_spacing(1)
@@ -3583,18 +4127,18 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     .block(reg_block);
     f.render_widget(tbl, left_chunks[0]);
 
-    // Left Bottom: Cleanly formatted Risk Audit Log
+    // Left Bottom: Risk Audit Log
     let rs = &state.risk_status;
     if rs.recent_events.is_empty() {
         f.render_widget(
-            Paragraph::new(" No risk audit events logged yet. Press [K] to test Kill-Switch.")
+            Paragraph::new(" No risk audit events yet. Press [K] to test Kill-Switch.")
                 .style(t.muted())
-                .block(t.panel_block_widget("RISK AUDIT LOG [0]", false)),
+                .block(t.panel_card_widget("RISK AUDIT LOG [0]")),
             left_chunks[1],
         );
     } else {
         let ev_title = format!("RISK AUDIT LOG [{}]", rs.recent_events.len());
-        let ev_block = t.panel_block_widget(&ev_title, false);
+        let ev_block = t.panel_card_widget(&ev_title);
         let ev_inner = ev_block.inner(left_chunks[1]);
         let max_ev = ev_inner.height.saturating_sub(1) as usize;
         let ev_hdr = Row::new(["Time", "Sev", "Event", "Summary"]).style(t.table_header());
@@ -3604,10 +4148,10 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             .take(max_ev)
             .enumerate()
             .map(|(idx, ev)| {
-                let sev_st = match ev.severity.as_str() {
-                    "CRITICAL" => t.negative(),
-                    "WARNING" => t.warning(),
-                    _ => t.positive(),
+                let sev_cell = match ev.severity.as_str() {
+                    "CRITICAL" => Cell::from(" CRIT ").style(t.badge_negative()),
+                    "WARNING" => Cell::from("WARN").style(t.warning()),
+                    other => Cell::from(short_str(other, 6)).style(t.label()),
                 };
                 let ts = ev
                     .created_at
@@ -3617,22 +4161,18 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 let ev_short = ev.event_type.replace("KILL_SWITCH_", "KS_");
                 Row::new([
                     Cell::from(ts).style(t.muted()),
-                    Cell::from(short_str(&ev.severity, 8)).style(sev_st),
+                    sev_cell,
                     Cell::from(short_str(&ev_short, 14)).style(t.header()),
                     Cell::from(format_audit_details(&ev.details_json)).style(t.label()),
                 ])
-                .style(if idx % 2 == 0 {
-                    t.row_even()
-                } else {
-                    t.row_odd()
-                })
+                .style(if idx % 2 == 0 { t.row_even() } else { t.row_odd() })
             })
             .collect();
         let ev_tbl = Table::new(
             ev_rows,
             [
                 Constraint::Length(14),
-                Constraint::Length(8),
+                Constraint::Length(7),
                 Constraint::Length(14),
                 Constraint::Min(18),
             ],
@@ -3643,14 +4183,11 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         f.render_widget(ev_tbl, left_chunks[1]);
     }
 
-    // Right Top: Selected Model Details
+    // Right Top: Selected Model Details (full untruncated IDs & SHAs)
     let mut det_lines = Vec::new();
     if let Some(m) = state.models.get(state.system_selected_idx) {
+        det_lines.push(Line::from(Span::styled(m.version_id.clone(), t.header())));
         det_lines.push(Line::from(vec![
-            Span::styled(format!(" {} ", m.version_id), t.header()),
-        ]));
-        det_lines.push(Line::from(vec![
-            Span::styled(" Track/Stage : ", t.muted()),
             if m.track == ModelTrack::Production {
                 Span::styled(" PRODUCTION ", t.badge_positive())
             } else {
@@ -3658,166 +4195,126 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             },
             Span::raw(" "),
             Span::styled(format!(" {} ", m.stage.to_uppercase()), t.badge_muted()),
+            Span::styled(format!("  {} · opset {}", m.runtime_format, m.opset_version), t.muted()),
         ]));
         det_lines.push(Line::from(vec![
-            Span::styled(" Format/Op   : ", t.muted()),
-            Span::styled(format!("{} | opset {}", m.runtime_format, m.opset_version), t.label()),
+            Span::styled("OOS AUC ", t.muted()),
+            Span::styled(m.oos_auc_ovr.map(|v| format!("{v:.4}")).unwrap_or_else(|| "--".into()), t.header()),
+            Span::styled(" · F1 ", t.muted()),
+            Span::styled(m.oos_f1_macro.map(|v| format!("{v:.4}")).unwrap_or_else(|| "--".into()), t.label()),
+            Span::styled(" · LL ", t.muted()),
+            Span::styled(m.oos_log_loss.map(|v| format!("{v:.4}")).unwrap_or_else(|| "--".into()), t.label()),
         ]));
         det_lines.push(Line::from(vec![
-            Span::styled(" OOS AUC     : ", t.muted()),
-            Span::styled(
-                m.oos_auc_ovr
-                    .map(|v| format!("{v:.4}"))
-                    .unwrap_or_else(|| "--".into()),
-                t.header(),
-            ),
-            Span::styled("  F1: ", t.muted()),
-            Span::styled(
-                m.oos_f1_macro
-                    .map(|v| format!("{v:.4}"))
-                    .unwrap_or_else(|| "--".into()),
-                t.label(),
-            ),
+            Span::styled("Schema  ", t.muted()),
+            Span::styled(m.feature_schema_hash.chars().take(16).collect::<String>(), t.label()),
+            Span::styled(" · Art ", t.muted()),
+            Span::styled(m.artifact_sha256.chars().take(12).collect::<String>(), t.label()),
         ]));
         det_lines.push(Line::from(vec![
-            Span::styled(" OOS LogLoss : ", t.muted()),
-            Span::styled(
-                m.oos_log_loss
-                    .map(|v| format!("{v:.4}"))
-                    .unwrap_or_else(|| "--".into()),
-                t.label(),
-            ),
+            Span::styled("Manif   ", t.muted()),
+            Span::styled(m.manifest_sha256.chars().take(12).collect::<String>(), t.label()),
+            Span::styled(" · Created ", t.muted()),
+            Span::styled(m.created_at.chars().take(10).collect::<String>(), t.muted()),
         ]));
         det_lines.push(Line::from(vec![
-            Span::styled(" Schema Hash : ", t.muted()),
-            Span::styled(
-                m.feature_schema_hash
-                    .chars()
-                    .take(16)
-                    .collect::<String>(),
-                t.label(),
-            ),
-        ]));
-        det_lines.push(Line::from(vec![
-            Span::styled(" Bundle Dir  : ", t.muted()),
-            Span::styled(short_str(&m.bundle_dir, 32), t.muted()),
+            Span::styled("Bundle  ", t.muted()),
+            Span::styled(m.bundle_dir.clone(), t.muted()),
         ]));
         if !m.description.is_empty() {
-            det_lines.push(Line::from(vec![
-                Span::styled(" Notes       : ", t.muted()),
-                Span::styled(m.description.clone(), t.label()),
-            ]));
+            det_lines.push(Line::from(Span::styled(m.description.clone(), t.label())));
         }
-        det_lines.push(Line::from(""));
         if m.track == ModelTrack::Research {
             det_lines.push(Line::from(vec![
-                Span::styled(" ", t.label()),
                 Span::styled(" 403 RESEARCH LOCKED ", t.provenance_research()),
                 Span::styled("  [p] Blocked  [a] Archive", t.muted()),
             ]));
         } else {
             det_lines.push(Line::from(vec![
-                Span::styled(" Actions     : ", t.muted()),
-                Span::styled("[p] Promote", t.positive()),
-                Span::styled("  |  ", t.track_style()),
-                Span::styled("[a] Archive", t.warning()),
+                Span::styled(" p ", t.keycap()),
+                Span::styled(" Promote   ", t.label()),
+                Span::styled(" a ", t.keycap()),
+                Span::styled(" Archive", t.label()),
             ]));
         }
     } else {
         det_lines.push(Line::from(Span::styled(
-            " No models registered in folium_state.db",
+            "No models registered in folium_state.db.",
             t.muted(),
         )));
     }
     f.render_widget(
         Paragraph::new(det_lines)
-            .block(t.panel_block_widget("SELECTED MODEL DETAILS", false))
+            .block(t.panel_card_widget("SELECTED MODEL DETAILS"))
             .wrap(Wrap { trim: false }),
         right_chunks[0],
     );
 
-    // Right Bottom: Governance & Data Health
+    // Right Bottom: Snapshot & Parity Diagnostics (full untruncated active_research_model_id + survivorship note)
+    let gauge_w = right_chunks[1].width.saturating_sub(24).clamp(6, 16) as usize;
     let dd_lim = rs.max_drawdown_stop.abs().max(0.01);
     let dd_util = (rs.drawdown_pct.abs() / dd_lim) * 100.0;
-    let dd_st = if dd_util >= 80.0 {
-        t.negative()
-    } else if dd_util >= 50.0 {
-        t.warning()
-    } else {
-        t.positive()
-    };
+    let dd_st = if dd_util >= 80.0 { t.negative_glyph() } else if dd_util >= 50.0 { t.warning() } else { t.positive() };
     let dl_lim = rs.daily_loss_limit.abs().max(0.01);
     let dl_util = (rs.daily_pnl_pct.min(0.0).abs() / dl_lim) * 100.0;
-    let dl_st = if dl_util >= 80.0 {
-        t.negative()
-    } else if dl_util >= 50.0 {
-        t.warning()
+    let dl_st = if dl_util >= 80.0 { t.negative_glyph() } else if dl_util >= 50.0 { t.warning() } else { t.positive() };
+
+    let mut ks_line = vec![Span::styled("Kill-Switch ", t.muted())];
+    if rs.kill_switch_active {
+        ks_line.push(Span::styled(" LOCKED ", t.badge_negative()));
     } else {
-        t.positive()
-    };
+        ks_line.extend(t.armed_badge_spans());
+    }
+    ks_line.push(Span::styled("  ", t.muted()));
+    ks_line.push(Span::styled(" K ", t.keycap()));
+    ks_line.push(Span::styled(" Toggle", t.muted()));
 
     let mut dd_line = vec![
-        Span::styled(" Drawdown : ", t.muted()),
-        Span::styled(format!("{:+5.2}%/-{:.0}% ", rs.drawdown_pct, dd_lim), dd_st),
+        Span::styled("Drawdown    ", t.muted()),
+        Span::styled(format!("{:+5.2}%/-{:.0}% ", rs.drawdown_pct, dd_lim), t.label()),
     ];
-    dd_line.extend(charts::gauge_bar_spans(dd_util, 10, dd_st, t.track_style()));
+    dd_line.extend(charts::gauge_bar_spans(dd_util, gauge_w, dd_st, t.track_style()));
     let mut dl_line = vec![
-        Span::styled(" Daily    : ", t.muted()),
-        Span::styled(format!("{:+5.2}%/-{:.0}% ", rs.daily_pnl_pct, dl_lim), dl_st),
+        Span::styled("Daily PnL   ", t.muted()),
+        Span::styled(format!("{:+5.2}%/-{:.0}% ", rs.daily_pnl_pct, dl_lim), t.label()),
     ];
-    dl_line.extend(charts::gauge_bar_spans(dl_util, 10, dl_st, t.track_style()));
+    dl_line.extend(charts::gauge_bar_spans(dl_util, gauge_w, dl_st, t.track_style()));
 
     let min_d = state.market_date_range.0.as_deref().unwrap_or("--");
     let max_d = state.market_date_range.1.as_deref().unwrap_or("--");
-    let snap_as_of = state.snapshot_meta.data_as_of.as_deref().unwrap_or("--");
-    let res_id = state
+    let snap_as_of = state.snapshot_meta.data_as_of.as_deref().unwrap_or("N/A");
+    let res_id = state.snapshot_meta.active_research_model_id.as_deref().unwrap_or("none");
+    let surv = state
         .snapshot_meta
-        .active_research_model_id
+        .idx_survivorship_note
         .as_deref()
-        .unwrap_or("none");
+        .unwrap_or("No survivorship metadata recorded.");
 
     let gov_lines = vec![
-        Line::from(vec![
-            Span::styled(" Kill-Sw  : ", t.muted()),
-            if rs.kill_switch_active {
-                Span::styled(" LOCKED ", t.badge_negative())
-            } else {
-                Span::styled(" ARMED ", t.badge_positive())
-            },
-            Span::styled("  [K] Toggle", t.label()),
-        ]),
+        Line::from(ks_line),
         Line::from(dd_line),
         Line::from(dl_line),
-        Line::from(vec![
-            Span::styled(" Market   : ", t.muted()),
-            Span::styled(
-                format!(
-                    "{} rows / {} live",
-                    fmt_idr_int(state.health_cache.price_rows as f64),
-                    state.health_cache.ticker_count
-                ),
-                t.label(),
+        Line::from(Span::styled(
+            format!(
+                "Market {} rows / {} live ({min_d}..{max_d})",
+                fmt_idr_int(state.health_cache.price_rows as f64),
+                state.health_cache.ticker_count
             ),
-        ]),
+            t.label(),
+        )),
         Line::from(vec![
-            Span::styled(" Span     : ", t.muted()),
-            Span::styled(format!("{min_d} .. {max_d}"), t.label()),
+            Span::styled("Snapshot as-of ", t.muted()),
+            Span::styled(snap_as_of.to_string(), if state.snapshot_meta.available { t.positive() } else { t.warning() }),
+            Span::styled(" · Model: ", t.muted()),
+            Span::styled(res_id.to_string(), t.header()),
         ]),
-        Line::from(vec![
-            Span::styled(" Snapshot : ", t.muted()),
-            Span::styled(
-                format!("as-of {snap_as_of} | {}", short_str(res_id, 18)),
-                if state.snapshot_meta.available {
-                    t.positive()
-                } else {
-                    t.warning()
-                },
-            ),
-        ]),
+        Line::from(Span::styled(surv.replace('—', "-"), t.muted())),
     ];
 
     f.render_widget(
-        Paragraph::new(gov_lines).block(t.panel_block_widget("GOVERNANCE & DATA HEALTH", false)),
+        Paragraph::new(gov_lines)
+            .block(t.panel_card_widget("SNAPSHOT & PARITY DIAGNOSTICS"))
+            .wrap(Wrap { trim: false }),
         right_chunks[1],
     );
 }
@@ -3825,61 +4322,75 @@ fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
 fn draw_footer(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let t = &state.theme;
     if state.prompt_mode {
+        let lbl = if matches!(state.screen, Screen::Cmd | Screen::Scan) {
+            "FILTER"
+        } else {
+            "TICKER"
+        };
         f.render_widget(
-            Paragraph::new(format!(" /{}█", state.prompt_input))
-                .style(Style::default().bg(t.panel).fg(t.accent_hover)),
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!(" {lbl} "), t.keycap()),
+                Span::styled(format!(" /{}█", state.prompt_input), t.header()),
+                Span::styled("   [Enter] Jump/Keep  [Esc] Clear", t.muted()),
+            ]))
+            .style(Style::default().bg(t.panel)),
             area,
         );
         return;
     }
 
-    let status_fg = if state.status_line.contains("403")
+    let is_err = state.status_line.contains("403")
         || state.status_line.contains("CRITICAL")
         || state.status_line.contains("failed")
         || state.status_line.contains("error")
-        || state.status_line.contains("REJECTED")
-    {
-        t.negative
-    } else if state.status_line.contains("FILLED")
+        || state.status_line.contains("REJECTED");
+    let is_ok = state.status_line.contains("FILLED")
         || state.status_line.contains("Exported")
         || state.status_line.contains("Promoted")
-        || state.status_line.contains("APPROVED")
-    {
-        t.accent
-    } else {
-        t.text_secondary
+        || state.status_line.contains("APPROVED");
+
+    let pairs: &[(&str, &str)] = match state.screen {
+        Screen::Cmd => &[("j/k", "Nav"), ("f", "Univ"), ("s", "Sort"), ("/", "Filter"), ("o", "Order"), ("Tab", "View")],
+        Screen::Scan => &[("j/k", "Nav"), ("m", "Mode"), ("s", "Sort"), ("f", "IDX500"), ("o", "Order")],
+        Screen::Inspect => &[("←/→", "Cross"), ("c", "Clear"), ("r", "Refr"), ("/", "Sym"), ("o", "Order")],
+        Screen::Portfolio => &[("j/k", "Cand"), ("o", "Order"), ("e", "CSV"), ("K", "Kill")],
+        Screen::Backtest => &[("j/k", "Arena"), ("r", "Run"), ("e", "HTML"), ("Tab", "View")],
+        Screen::System => &[("j/k", "Model"), ("p", "Prom"), ("a", "Arch"), ("K", "Kill")],
     };
 
-    let keys = match state.screen {
-        Screen::Cmd => "[j/k] Nav [Enter] Inspect [s] Sort [o] Order [K] Kill [?] Help",
-        Screen::Scan => "[j/k] Nav [m] Mode [s] Sort [f] IDX500 [Enter] Inspect [o] Order",
-        Screen::Inspect => "[←/→] Crosshair [c] Clear [r] Refresh [/] Ticker [o] Order",
-        Screen::Portfolio => "[e] Export CSV [o] Order [K] Kill [?] Help",
-        Screen::Backtest => "[j/k] Arena [r] Run [e] Export HTML [?] Help",
-        Screen::System => "[j/k] Model [p] Promote [a] Archive [K] Kill [?] Help",
-    };
-    let rows_k = (state.health_cache.price_rows as f64) / 1000.0;
-    let right_txt = format!(
-        "{rows_k:.1}K/{} live | {keys} ",
-        state.health_cache.ticker_count
-    );
+    let mut right_spans = Vec::new();
+    let mut right_w: usize = 0;
+    let node_txt = format!(" {:.1}K/{} ", (state.health_cache.price_rows as f64) / 1000.0, state.health_cache.ticker_count);
+    for &(k, desc) in pairs {
+        let kw = k.chars().count() + 2;
+        let dw = desc.len() + 2;
+        if right_w + kw + dw + node_txt.len() + 20 > area.width as usize {
+            break;
+        }
+        right_spans.push(Span::styled(format!(" {k} "), t.keycap()));
+        right_spans.push(Span::styled(format!(" {desc} "), t.muted()));
+        right_w += kw + dw;
+    }
+    right_spans.push(Span::styled(node_txt.clone(), t.muted()));
+    right_w += node_txt.len();
 
     let total_w = area.width as usize;
-    let right_w = right_txt.chars().count();
-    let max_left = total_w.saturating_sub(right_w + 3).max(8);
-    let left_txt = format!(" {}", short_str(&state.status_line, max_left));
-    let left_w = left_txt.chars().count();
+    let max_left = total_w.saturating_sub(right_w + 2).max(6);
+    let left_raw = short_str(&state.status_line, max_left);
+    let left_span = if is_err {
+        Span::styled(format!(" {left_raw} "), t.badge_negative())
+    } else if is_ok {
+        Span::styled(format!(" {left_raw}"), t.positive())
+    } else {
+        Span::styled(format!(" {left_raw}"), t.label())
+    };
+    let left_w = left_span.content.chars().count();
 
-    let mut spans = vec![Span::styled(left_txt, Style::default().fg(status_fg))];
-    if total_w > left_w + right_w + 1 {
+    let mut spans = vec![left_span];
+    if total_w > left_w + right_w {
         spans.push(Span::raw(" ".repeat(total_w - left_w - right_w)));
-        spans.push(Span::styled(right_txt, t.muted()));
-    } else if total_w > left_w + 14 {
-        let short_k = short_str(keys, total_w.saturating_sub(left_w + 2));
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(short_k, t.muted()));
+        spans.extend(right_spans);
     }
-
     f.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(t.panel)),
         area,
@@ -3905,29 +4416,23 @@ fn draw_order_modal(f: &mut Frame<'_>, root: Rect, state: &TuiState) {
 
     let mut lines = Vec::new();
     if state.modal.locked_research {
-        lines.push(Line::from(vec![
-            Span::styled(" ", t.label()),
-            Span::styled(
-                " RESEARCH ONLY: REPLAY ONLY (EXECUTION LOCKED) ",
-                t.provenance_research(),
-            ),
-        ]));
+        lines.push(Line::from(Span::styled(
+            " RESEARCH ONLY: REPLAY ONLY (EXECUTION LOCKED) ",
+            t.provenance_research(),
+        )));
     } else if state.app.is_kill_switch_active() {
-        lines.push(Line::from(vec![
-            Span::styled(" ", t.label()),
-            Span::styled(" KILL-SWITCH ACTIVE: ORDERS BLOCKED ", t.badge_negative()),
-        ]));
+        lines.push(Line::from(Span::styled(
+            " KILL-SWITCH ACTIVE: ORDERS BLOCKED ",
+            t.badge_negative(),
+        )));
     }
 
     lines.push(Line::from(vec![
-        Span::styled(if f_tk { " ▸ Ticker : " } else { "   Ticker : " }, t.muted()),
-        Span::styled(
-            format!(" {}{} ", state.modal.ticker, if f_tk { "█" } else { "" }),
-            t.focus_field(f_tk),
-        ),
+        Span::styled(if f_tk { "▸ Ticker : " } else { "  Ticker : " }, t.muted()),
+        Span::styled(format!(" {}{} ", state.modal.ticker, if f_tk { "█" } else { "" }), t.focus_field(f_tk)),
     ]));
     lines.push(Line::from(vec![
-        Span::styled(if f_sd { " ▸ Side   : " } else { "   Side   : " }, t.muted()),
+        Span::styled(if f_sd { "▸ Side   : " } else { "  Side   : " }, t.muted()),
         Span::styled(
             format!(" {} ", state.modal.side.as_str()),
             if f_sd {
@@ -3935,44 +4440,34 @@ fn draw_order_modal(f: &mut Frame<'_>, root: Rect, state: &TuiState) {
             } else if state.modal.side == Side::Buy {
                 t.positive()
             } else {
-                t.negative()
+                t.badge_negative()
             },
         ),
         Span::styled("  ([s] toggle)", t.muted()),
     ]));
     lines.push(Line::from(vec![
-        Span::styled(if f_lt { " ▸ Lots   : " } else { "   Lots   : " }, t.muted()),
-        Span::styled(
-            format!(" {}{} ", state.modal.lots_input, if f_lt { "█" } else { "" }),
-            t.focus_field(f_lt),
-        ),
+        Span::styled(if f_lt { "▸ Lots   : " } else { "  Lots   : " }, t.muted()),
+        Span::styled(format!(" {}{} ", state.modal.lots_input, if f_lt { "█" } else { "" }), t.focus_field(f_lt)),
         Span::styled("  (1 lot = 100 sh, +/-)", t.muted()),
     ]));
     lines.push(Line::from(vec![
-        Span::styled(if f_px { " ▸ Price  : " } else { "   Price  : " }, t.muted()),
-        Span::styled(
-            format!(" Rp {}{} ", state.modal.price_input, if f_px { "█" } else { "" }),
-            t.focus_field(f_px),
-        ),
+        Span::styled(if f_px { "▸ Price  : " } else { "  Price  : " }, t.muted()),
+        Span::styled(format!(" Rp {}{} ", state.modal.price_input, if f_px { "█" } else { "" }), t.focus_field(f_px)),
     ]));
 
     if let Some(ref prev) = state.modal.preview {
         lines.push(Line::from(Span::styled(
             format!(
-                "   Verdict: {} ({} sh @ Rp {})",
+                "  Verdict: {} ({} sh @ Rp {})",
                 prev.verdict,
                 fmt_idr_int(prev.quantity_shares as f64),
                 fmt_idr_int(prev.execution_price_idr)
             ),
-            if prev.verdict == "APPROVED" {
-                t.positive()
-            } else {
-                t.negative()
-            },
+            if prev.verdict == "APPROVED" { t.positive() } else { t.badge_negative() },
         )));
         lines.push(Line::from(Span::styled(
             format!(
-                "   Fees   : Comm Rp {} | Tax Rp {} | Levy Rp {} | Slip Rp {}",
+                "  Fees   : Comm Rp {} · Tax Rp {} · Levy Rp {} · Slip Rp {}",
                 fmt_idr_int(prev.commission_idr),
                 fmt_idr_int(prev.tax_idr),
                 fmt_idr_int(prev.levy_idr),
@@ -3982,12 +4477,10 @@ fn draw_order_modal(f: &mut Frame<'_>, root: Rect, state: &TuiState) {
         )));
         lines.push(Line::from(Span::styled(
             format!(
-                "   Risk   : Pos {:.1}% | Sec {:.1}% | VaR95 {} | Cash {}",
+                "  Risk   : Pos {:.1}% · Sec {:.1}% · VaR95 {} · Cash {}",
                 prev.post_trade_position_pct,
                 prev.post_trade_sector_pct,
-                prev.portfolio_var_95_pct
-                    .map(|v| format!("{v:.2}%"))
-                    .unwrap_or_else(|| "--".into()),
+                prev.portfolio_var_95_pct.map(|v| format!("{v:.2}%")).unwrap_or_else(|| "--".into()),
                 fmt_idr_compact(prev.cash_impact_idr)
             ),
             t.label(),
@@ -3996,27 +4489,25 @@ fn draw_order_modal(f: &mut Frame<'_>, root: Rect, state: &TuiState) {
         lines.push(Line::from(""));
     }
 
+    let msg_st = if state.modal.status_msg.contains("APPROVED") {
+        t.positive()
+    } else if state.modal.status_msg.contains("REJECTED")
+        || state.modal.status_msg.contains("BLOCKED")
+        || state.modal.status_msg.contains("RESEARCH ONLY")
+    {
+        t.badge_negative()
+    } else {
+        t.warning()
+    };
+    lines.push(Line::from(Span::styled(format!("  {} ", state.modal.status_msg), msg_st)));
     lines.push(Line::from(Span::styled(
-        format!("   {}", state.modal.status_msg),
-        if state.modal.status_msg.contains("APPROVED") {
-            t.positive()
-        } else if state.modal.status_msg.contains("REJECTED")
-            || state.modal.status_msg.contains("BLOCKED")
-            || state.modal.status_msg.contains("RESEARCH ONLY")
-        {
-            t.negative()
-        } else {
-            t.warning()
-        },
-    )));
-    lines.push(Line::from(Span::styled(
-        "   [Tab] Field  [s] Side  [p] Preview  [Enter] Submit  [Esc] Cancel",
+        "  [Tab] Field  [s] Side  [p] Preview  [Enter] Submit  [Esc] Cancel",
         t.muted(),
     )));
 
     f.render_widget(
         Paragraph::new(lines)
-            .block(t.panel_block_widget("FAIL-CLOSED IDX ORDER TICKET", true))
+            .block(t.panel_frame_widget("FAIL-CLOSED IDX ORDER TICKET", true))
             .wrap(Wrap { trim: false }),
         rect,
     );
@@ -4024,8 +4515,8 @@ fn draw_order_modal(f: &mut Frame<'_>, root: Rect, state: &TuiState) {
 
 fn draw_help_modal(f: &mut Frame<'_>, root: Rect, state: &TuiState) {
     let t = &state.theme;
-    let w = root.width.min(72);
-    let h = root.height.min(20);
+    let w = root.width.min(76);
+    let h = root.height.min(22);
     let rect = Rect::new(
         root.x + (root.width.saturating_sub(w)) / 2,
         root.y + (root.height.saturating_sub(h)) / 2,
@@ -4035,29 +4526,30 @@ fn draw_help_modal(f: &mut Frame<'_>, root: Rect, state: &TuiState) {
     f.render_widget(Clear, rect);
 
     let lines = vec![
-        Line::from(Span::styled("  GLOBAL KEYBINDINGS", t.header())),
-        Line::from(Span::styled("  [1..6] Switch Workspace (CMD/SCAN/INSPECT/PORT/BT/SYS)", t.label())),
-        Line::from(Span::styled("  [/]    Jump to Ticker       [T] Toggle Ticker Tape", t.label())),
-        Line::from(Span::styled("  [o]    Open Order Ticket    [K] Toggle Kill-Switch", t.label())),
-        Line::from(Span::styled("  [?]    Toggle Help Modal    [q] Quit / Ctrl+C", t.label())),
+        Line::from(Span::styled("GLOBAL NAVIGATION", t.header())),
+        Line::from(Span::styled("[1..6] / Tab / Shift+Tab  Switch Workspace (or click topbar tab)", t.label())),
+        Line::from(Span::styled("PgUp/PgDn / Ctrl+U/D      Scroll 10 rows · g/G jump top/bottom", t.label())),
+        Line::from(Span::styled("Mouse Wheel               Scroll active list or INSPECT crosshair", t.label())),
+        Line::from(Span::styled("[/] Filter / Jump Symbol  [T] Toggle Tape  [o] Order  [K] Kill-Switch", t.label())),
+        Line::from(Span::styled("[?] Help  [Esc] Clear Filter / Close Modal  [q] Quit / Ctrl+C", t.label())),
         Line::from(""),
-        Line::from(Span::styled("  WORKSPACE ACTIONS", t.header())),
-        Line::from(Span::styled("  [1] CMD       : [j/k] Watchlist  [s] Sort  [Enter] Inspect", t.label())),
-        Line::from(Span::styled("  [2] SCAN      : [m] Mode  [s] Sort  [f] IDX500/All  [o] Order", t.label())),
-        Line::from(Span::styled("  [3] INSPECT   : [←/→] OHLC Crosshair  [c] Clear  [r] Refresh", t.label())),
-        Line::from(Span::styled("  [4] PORTFOLIO : [e] Export Ledger CSV", t.label())),
-        Line::from(Span::styled("  [5] BACKTEST  : [j/k] Arena  [r] Run  [e] Export HTML Report", t.label())),
-        Line::from(Span::styled("  [6] SYSTEM    : [j/k] Models  [p] Promote  [a] Archive  [K] Kill", t.label())),
+        Line::from(Span::styled("WORKSPACE ACTIONS", t.header())),
+        Line::from(Span::styled("[1] CMD       [j/k] Watchlist  [f] ALL/LIVE/IDX500  [s] Sort  [Enter] Inspect", t.label())),
+        Line::from(Span::styled("[2] SCAN      [m] PIT+RES / Live ONNX  [s] Sort  [f] IDX500/All  [o] Order", t.label())),
+        Line::from(Span::styled("[3] INSPECT   [←/→] OHLC Crosshair  [c] Clear  [r] Refresh", t.label())),
+        Line::from(Span::styled("[4] PORTFOLIO [j/k] Candidate  [o] Order  [e] Export Ledger CSV", t.label())),
+        Line::from(Span::styled("[5] BACKTEST  [j/k] Arena  [r] Run  [e] Export HTML Report", t.label())),
+        Line::from(Span::styled("[6] SYSTEM    [j/k] Models  [p] Promote  [a] Archive  [K] Kill-Switch", t.label())),
         Line::from(""),
-        Line::from(Span::styled("  ORDER MODAL", t.header())),
-        Line::from(Span::styled("  [Tab] Field  [s] Side  [+/-] Lots  [p] Preview  [Enter] Execute", t.label())),
+        Line::from(Span::styled("ORDER MODAL", t.header())),
+        Line::from(Span::styled("[Tab] Field  [s] Side  [+/-] Lots  [p] Preview  [Enter] Submit", t.label())),
         Line::from(""),
-        Line::from(Span::styled("  Press [Esc] or [?] to close", t.positive())),
+        Line::from(Span::styled("Press [Esc] or [?] to close", t.positive())),
     ];
 
     f.render_widget(
         Paragraph::new(lines)
-            .block(t.panel_block_widget("FOLIUM TERMINAL: KEYBINDING CHEAT-SHEET", true))
+            .block(t.panel_frame_widget("FOLIUM TERMINAL: KEYBINDING CHEAT-SHEET", true))
             .wrap(Wrap { trim: false }),
         rect,
     );
@@ -4104,13 +4596,71 @@ mod tests {
                 "em dash found in {view} snapshot output"
             );
         }
-        // Verify compact and ultrawide viewports do not panic
-        for (w, h) in [(40, 14), (80, 24), (160, 45)] {
+        // Verify compact, standard, and widescreen viewports do not panic
+        for (w, h) in [(40, 14), (80, 24), (120, 36), (190, 55)] {
             for view in ["cmd", "scan", "inspect", "portfolio", "backtest", "system"] {
                 let txt = render_snapshot(app.clone(), view, w, h).unwrap();
                 assert!(!txt.is_empty(), "empty render on {view} at {w}x{h}");
             }
         }
+    }
+
+    #[test]
+    fn ergonomics_filter_mouse_and_kill_switch_pin_work() {
+        let dir = tempdir().unwrap();
+        let app = make_test_app(dir.path());
+        let mut state = TuiState::new(app.clone(), TuiBackendMode::Local);
+
+        // Tab & BackTab cycle workspaces
+        handle_key(&mut state, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(state.screen, Screen::Scan);
+        handle_key(&mut state, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(state.screen, Screen::Cmd);
+
+        // CMD [f] cycles universe
+        assert_eq!(state.cmd_universe, CmdUniverse::All);
+        handle_key(&mut state, KeyCode::Char('f'), KeyModifiers::NONE);
+        assert_eq!(state.cmd_universe, CmdUniverse::LiveOnly);
+        handle_key(&mut state, KeyCode::Char('f'), KeyModifiers::NONE);
+        assert_eq!(state.cmd_universe, CmdUniverse::Idx500);
+        handle_key(&mut state, KeyCode::Char('f'), KeyModifiers::NONE);
+        assert_eq!(state.cmd_universe, CmdUniverse::All);
+
+        // Live incremental '/' filter & Esc clear
+        handle_key(&mut state, KeyCode::Char('/'), KeyModifiers::NONE);
+        handle_key(&mut state, KeyCode::Char('b'), KeyModifiers::NONE);
+        handle_key(&mut state, KeyCode::Char('b'), KeyModifiers::NONE);
+        assert_eq!(state.filter_query, "bb");
+        handle_key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!state.prompt_mode);
+        handle_key(&mut state, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(state.filter_query.is_empty());
+
+        // Driver pair parsing
+        let pairs = parse_driver_pairs(Some(r#"["ret_1d:+0.10","vol:-0.05"]"#));
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].0, "ret_1d");
+        assert!((pairs[1].1 + 0.05).abs() < 1e-9);
+
+        // Mouse click on topbar tab hitbox switches screen
+        let hitboxes = tab_hitboxes(120, false);
+        let (_, bx0, _) = hitboxes.iter().find(|(s, _, _)| *s == Screen::System).unwrap();
+        handle_mouse(
+            &mut state,
+            MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: *bx0 + 1,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            120,
+        );
+        assert_eq!(state.screen, Screen::System);
+
+        // KILL-SWITCH stays visible even at 40x14!
+        app.set_kill_switch(true, "test", "narrow viewport pin");
+        let tiny = render_snapshot(app, "cmd", 40, 14).unwrap();
+        assert!(tiny.contains("KILL-SWITCH"), "KILL-SWITCH hidden on 40x14: {tiny}");
     }
 
     #[test]

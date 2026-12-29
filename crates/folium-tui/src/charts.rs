@@ -1,16 +1,108 @@
-//! Native Spotify Dark Ratatui chart renderers using Unicode half-blocks (`▀`, `▄`, `█`, `│`).
-//! Strictly locked to Spotify Dark palette tokens; safe on all viewport dimensions.
+//! High-craft Spotify Dark Ratatui chart renderers:
+//! - Unicode Braille 2x4 subpixel canvas with integer Bresenham interpolation
+//! - Polished OHLC candlesticks with subtle #282828 gridlines & volume separator
+//! - Dual-plane Equity vs Benchmark + underwater drawdown
+//! - Single-row stacked probability bar, diverging SHAP driver bars, confidence pips, micro-sparks
+//!
+//! Safe on all viewport dimensions down to 0x0.
 
 use folium_backtest::EquityPoint;
 use folium_domain::{KseiFlowDelta, OhlcvBar};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::theme::SpotifyTheme;
+
+const BRAILLE_DOT: [[u8; 4]; 2] = [
+    [0x01, 0x02, 0x04, 0x40], // left column: dots 1, 2, 3, 7
+    [0x08, 0x10, 0x20, 0x80], // right column: dots 4, 5, 6, 8
+];
+
+const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// 2x4 subpixel Unicode Braille drawing surface (`U+2800..U+28FF`).
+pub struct BrailleCanvas {
+    pub w: usize,
+    pub h: usize,
+    cells: Vec<u8>,
+}
+
+impl BrailleCanvas {
+    pub fn new(w: usize, h: usize) -> Self {
+        Self {
+            w,
+            h,
+            cells: vec![0; w.saturating_mul(h)],
+        }
+    }
+
+    pub fn pixel_w(&self) -> usize {
+        self.w.saturating_mul(2)
+    }
+
+    pub fn pixel_h(&self) -> usize {
+        self.h.saturating_mul(4)
+    }
+
+    pub fn set(&mut self, px: usize, py: usize) {
+        let cx = px / 2;
+        let cy = py / 4;
+        if cx < self.w && cy < self.h {
+            self.cells[cy * self.w + cx] |= BRAILLE_DOT[px % 2][py % 4];
+        }
+    }
+
+    pub fn line(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32) {
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let pw = self.pixel_w() as i32;
+        let ph = self.pixel_h() as i32;
+        if pw == 0 || ph == 0 {
+            return;
+        }
+        loop {
+            if x0 >= 0 && y0 >= 0 && x0 < pw && y0 < ph {
+                self.set(x0 as usize, y0 as usize);
+            }
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+
+    pub fn bits(&self, cx: usize, cy: usize) -> u8 {
+        if cx < self.w && cy < self.h {
+            self.cells[cy * self.w + cx]
+        } else {
+            0
+        }
+    }
+
+    pub fn glyph(&self, cx: usize, cy: usize) -> char {
+        let b = self.bits(cx, cy);
+        if b == 0 {
+            ' '
+        } else {
+            char::from_u32(0x2800 | (b as u32)).unwrap_or(' ')
+        }
+    }
+}
 
 fn set_cell(buf: &mut Buffer, x: u16, y: u16, ch: char, style: Style) {
     if x < buf.area.x + buf.area.width && y < buf.area.y + buf.area.height {
@@ -30,6 +122,17 @@ fn fill_bg(buf: &mut Buffer, rect: Rect, bg: Color) {
             if x < buf.area.x + buf.area.width && y < buf.area.y + buf.area.height {
                 buf[(x, y)].set_bg(bg);
             }
+        }
+    }
+}
+
+fn write_str_clip(buf: &mut Buffer, x: u16, y: u16, max_x: u16, s: &str, st: Style) {
+    for (i, ch) in s.chars().enumerate() {
+        let px = x.saturating_add(i as u16);
+        if px < max_x {
+            set_cell(buf, px, y, ch, st);
+        } else {
+            break;
         }
     }
 }
@@ -60,7 +163,25 @@ fn fmt_compact_idr(v: f64) -> String {
     }
 }
 
-/// Render a horizontal progress/utilization gauge bar as spans.
+fn resample_f64(vals: &[f64], width: usize) -> Vec<f64> {
+    if vals.is_empty() || width == 0 {
+        return Vec::new();
+    }
+    if vals.len() == 1 {
+        return vec![vals[0]; width];
+    }
+    (0..width)
+        .map(|i| {
+            let pos = (i as f64) * ((vals.len() - 1) as f64) / ((width - 1).max(1) as f64);
+            let lo = pos.floor() as usize;
+            let hi = (lo + 1).min(vals.len() - 1);
+            let frac = pos - (lo as f64);
+            vals[lo] * (1.0 - frac) + vals[hi] * frac
+        })
+        .collect()
+}
+
+/// Render a horizontal progress/utilization gauge bar string (`█`/`░`).
 pub fn gauge_bar_string(pct: f64, width: usize) -> String {
     let w = width.clamp(4, 40);
     let filled = (((pct.clamp(0.0, 100.0) / 100.0) * (w as f64)).round() as usize).min(w);
@@ -68,7 +189,7 @@ pub fn gauge_bar_string(pct: f64, width: usize) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
-/// Render a high-contrast two-span gauge bar (`━` filled, `─` track) with distinct colors.
+/// Render a high-contrast two-span gauge bar (`━` filled, `─` track).
 pub fn gauge_bar_spans(
     pct: f64,
     width: usize,
@@ -88,7 +209,291 @@ pub fn gauge_bar_spans(
     spans
 }
 
-/// Borderless half-block mini price area curve for the CMD spotlight card.
+/// Single-row 3-segment stacked probability bar (`PROFIT | NEUTRAL | LOSS`) summing to exact `width`.
+pub fn stacked_prob_bar_spans(
+    profit: f64,
+    neutral: f64,
+    loss: f64,
+    width: usize,
+    theme: &SpotifyTheme,
+) -> Vec<Span<'static>> {
+    let w = width.clamp(6, 60);
+    let p = if profit.is_finite() { profit.max(0.0) } else { 0.0 };
+    let n = if neutral.is_finite() { neutral.max(0.0) } else { 0.0 };
+    let l = if loss.is_finite() { loss.max(0.0) } else { 0.0 };
+    let total = p + n + l;
+    if total <= 1e-9 {
+        return vec![Span::styled("─".repeat(w), theme.track_style())];
+    }
+
+    let raw = [(p / total) * (w as f64), (n / total) * (w as f64), (l / total) * (w as f64)];
+    let mut counts = [
+        raw[0].floor() as usize,
+        raw[1].floor() as usize,
+        raw[2].floor() as usize,
+    ];
+    let mut rem = w.saturating_sub(counts[0] + counts[1] + counts[2]);
+    let mut fracs = [
+        (0usize, raw[0] - raw[0].floor()),
+        (1usize, raw[1] - raw[1].floor()),
+        (2usize, raw[2] - raw[2].floor()),
+    ];
+    fracs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut k = 0usize;
+    while rem > 0 {
+        counts[fracs[k % 3].0] += 1;
+        rem -= 1;
+        k += 1;
+    }
+
+    let styles = [
+        Style::default().fg(theme.accent),
+        theme.track_style(),
+        theme.negative_glyph(),
+    ];
+    let glyphs = if theme.no_color {
+        ['█', '▒', '░']
+    } else {
+        ['━', '━', '━']
+    };
+    let mut out = Vec::with_capacity(3);
+    for idx in 0..3 {
+        if counts[idx] > 0 {
+            out.push(Span::styled(glyphs[idx].to_string().repeat(counts[idx]), styles[idx]));
+        }
+    }
+    out
+}
+
+/// Zero-centered diverging SHAP driver impact bar (`label  ━━━│     -0.06`).
+pub fn shap_driver_line(
+    name: &str,
+    value: f64,
+    max_abs: f64,
+    label_w: usize,
+    half_bar_w: usize,
+    theme: &SpotifyTheme,
+) -> Line<'static> {
+    let lw = label_w.clamp(4, 24);
+    let hw = half_bar_w.clamp(2, 16);
+    let trunc_name: String = if name.chars().count() > lw {
+        let mut s: String = name.chars().take(lw.saturating_sub(1)).collect();
+        s.push('.');
+        s
+    } else {
+        name.to_string()
+    };
+    let lbl = format!("{trunc_name:<lw$} ");
+
+    let val = if value.is_finite() { value } else { 0.0 };
+    let denom = if max_abs.is_finite() && max_abs > 1e-9 {
+        max_abs
+    } else {
+        1.0
+    };
+    let len = (((val.abs() / denom) * (hw as f64)).round() as usize)
+        .min(hw)
+        .max(usize::from(val.abs() > 1e-9));
+
+    let mut spans = vec![Span::styled(lbl, theme.label())];
+    if val >= 0.0 {
+        spans.push(Span::raw(" ".repeat(hw)));
+        spans.push(Span::styled("│", theme.track_style()));
+        spans.push(Span::styled("━".repeat(len), Style::default().fg(theme.accent)));
+        spans.push(Span::raw(" ".repeat(hw.saturating_sub(len))));
+        spans.push(Span::styled(format!(" {val:+.2}"), theme.positive()));
+    } else {
+        spans.push(Span::raw(" ".repeat(hw.saturating_sub(len))));
+        spans.push(Span::styled("━".repeat(len), theme.negative_glyph()));
+        spans.push(Span::styled("│", theme.track_style()));
+        spans.push(Span::raw(" ".repeat(hw)));
+        spans.push(Span::styled(format!(" {val:+.2}"), theme.label()));
+    }
+    Line::from(spans)
+}
+
+/// 5-pip confidence indicator (`●●●●○`).
+pub fn confidence_pips_spans(level: u8, max_level: u8, theme: &SpotifyTheme) -> Vec<Span<'static>> {
+    let max_l = max_level.clamp(1, 5);
+    let lvl = level.min(max_l);
+    let mut spans = Vec::with_capacity(2);
+    if lvl > 0 {
+        spans.push(Span::styled("●".repeat(lvl as usize), theme.warning()));
+    }
+    if lvl < max_l {
+        spans.push(Span::styled(
+            "○".repeat((max_l - lvl) as usize),
+            theme.track_style(),
+        ));
+    }
+    spans
+}
+
+/// Compact inline micro-sparkline (`▁▂▃▄▅▆▇█`) for table rows.
+pub fn micro_spark_string(vals: &[f64], width: usize) -> String {
+    let finite: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() || width == 0 {
+        return " ".repeat(width);
+    }
+    let resampled = resample_f64(&finite, width);
+    let mut mn = f64::INFINITY;
+    let mut mx = f64::NEG_INFINITY;
+    for &v in &resampled {
+        mn = mn.min(v);
+        mx = mx.max(v);
+    }
+    let span = mx - mn;
+    resampled
+        .into_iter()
+        .map(|v| {
+            if span.abs() < 1e-9 {
+                SPARK_CHARS[3]
+            } else {
+                let idx = (((v - mn) / span).clamp(0.0, 1.0) * 7.0).round() as usize;
+                SPARK_CHARS[idx.min(7)]
+            }
+        })
+        .collect()
+}
+
+/// High-resolution 2x4 Braille line chart supporting single and dual-plane series with zero bg artifacts.
+#[allow(clippy::too_many_arguments)]
+pub fn render_braille_line_chart(
+    f: &mut Frame<'_>,
+    area: Rect,
+    primary: &[f64],
+    secondary: Option<&[f64]>,
+    primary_fg: Color,
+    secondary_fg: Color,
+    theme: &SpotifyTheme,
+) {
+    if area.width < 4 || area.height == 0 {
+        return;
+    }
+    let prim_clean: Vec<f64> = primary.iter().copied().filter(|v| v.is_finite()).collect();
+    if prim_clean.is_empty() {
+        f.render_widget(
+            Paragraph::new(" No series data cached").style(theme.muted()),
+            area,
+        );
+        return;
+    }
+    let sec_clean: Vec<f64> = secondary
+        .map(|s| s.iter().copied().filter(|v| v.is_finite()).collect())
+        .unwrap_or_default();
+
+    let axis_w: u16 = if area.width >= 20 { 8 } else { 0 };
+    let plot_w = area.width.saturating_sub(axis_w).max(1) as usize;
+    let plot_h = area.height as usize;
+
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &v in prim_clean.iter().chain(sec_clean.iter()) {
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    if (max_v - min_v).abs() < 1e-6 {
+        min_v = (min_v - 1.0).max(0.0);
+        max_v += 1.0;
+    }
+    let span = (max_v - min_v).max(1e-6);
+
+    let mut c_prim = BrailleCanvas::new(plot_w, plot_h);
+    let mut c_sec = BrailleCanvas::new(plot_w, plot_h);
+    let pw = c_prim.pixel_w();
+    let ph = c_prim.pixel_h();
+
+    let to_py = |v: f64| -> i32 {
+        let norm = ((max_v - v) / span).clamp(0.0, 1.0);
+        (norm * (ph.saturating_sub(1) as f64)).round() as i32
+    };
+
+    let p_pts = resample_f64(&prim_clean, pw);
+    let mut last_dot: Option<(usize, usize)> = None;
+    for (x, &v) in p_pts.iter().enumerate() {
+        let y = to_py(v);
+        if x == 0 {
+            c_prim.set(0, y.clamp(0, ph.saturating_sub(1) as i32) as usize);
+        } else {
+            let prev_y = to_py(p_pts[x - 1]);
+            c_prim.line((x - 1) as i32, prev_y, x as i32, y);
+        }
+        if x + 1 == p_pts.len() {
+            last_dot = Some((x / 2, (y.clamp(0, ph.saturating_sub(1) as i32) as usize) / 4));
+        }
+    }
+
+    if !sec_clean.is_empty() {
+        let s_pts = resample_f64(&sec_clean, pw);
+        for (x, &v) in s_pts.iter().enumerate() {
+            let y = to_py(v);
+            if x == 0 {
+                c_sec.set(0, y.clamp(0, ph.saturating_sub(1) as i32) as usize);
+            } else {
+                let prev_y = to_py(s_pts[x - 1]);
+                c_sec.line((x - 1) as i32, prev_y, x as i32, y);
+            }
+        }
+    }
+
+    let buf = f.buffer_mut();
+    fill_bg(buf, area, theme.panel);
+
+    let bg = theme.panel;
+    let term_dot = if sec_clean.is_empty() { last_dot } else { None };
+    for cy in 0..plot_h {
+        for cx in 0..plot_w {
+            let pb = c_prim.bits(cx, cy);
+            let sb = c_sec.bits(cx, cy);
+            let combined = pb | sb;
+            if combined == 0 {
+                continue;
+            }
+            let ch = char::from_u32(0x2800 | (combined as u32)).unwrap_or(' ');
+            let fg = if theme.no_color {
+                Color::Reset
+            } else if term_dot == Some((cx, cy)) && primary_fg == theme.accent {
+                theme.accent_hover
+            } else if pb != 0 {
+                primary_fg
+            } else {
+                secondary_fg
+            };
+            set_cell(
+                buf,
+                area.x + cx as u16,
+                area.y + cy as u16,
+                ch,
+                Style::default().fg(fg).bg(bg),
+            );
+        }
+    }
+
+    if axis_w > 0 {
+        let ax_x = area.x + plot_w as u16 + 1;
+        let max_x = area.x + area.width;
+        write_str_clip(
+            buf,
+            ax_x,
+            area.y,
+            max_x,
+            &format!("{:>7}", fmt_compact_idr(max_v)),
+            theme.muted(),
+        );
+        if plot_h >= 2 {
+            write_str_clip(
+                buf,
+                ax_x,
+                area.y + area.height - 1,
+                max_x,
+                &format!("{:>7}", fmt_compact_idr(min_v)),
+                theme.muted(),
+            );
+        }
+    }
+}
+
+/// Borderless Braille price curve for the CMD spotlight card.
 pub fn render_mini_price_sparkline(
     f: &mut Frame<'_>,
     area: Rect,
@@ -100,98 +505,23 @@ pub fn render_mini_price_sparkline(
     }
     if bars.is_empty() {
         f.render_widget(
-            Paragraph::new("  No local OHLCV bars for sparkline (PIT snapshot only)")
-                .style(theme.muted()),
+            Paragraph::new(" No local OHLCV bars (press [/] for live symbol)").style(theme.muted()),
             area,
         );
         return;
     }
-
-    let axis_w: u16 = if area.width >= 20 { 8 } else { 0 };
-    let plot_w = area.width.saturating_sub(axis_w).max(1) as usize;
-    let start = bars.len().saturating_sub(plot_w);
-    let slice = &bars[start..];
-
-    let mut min_px = f64::INFINITY;
-    let mut max_px = f64::NEG_INFINITY;
-    for b in slice {
-        if b.close.is_finite() {
-            min_px = min_px.min(b.close);
-            max_px = max_px.max(b.close);
-        }
-    }
-    if !min_px.is_finite() || !max_px.is_finite() {
-        return;
-    }
-    if (max_px - min_px).abs() < 1e-6 {
-        min_px = (min_px - 1.0).max(0.0);
-        max_px += 1.0;
-    }
-    let span = (max_px - min_px).max(1e-6);
-
-    let first_c = slice.first().map(|b| b.close).unwrap_or(0.0);
-    let last_c = slice.last().map(|b| b.close).unwrap_or(0.0);
-    let line_fg = if last_c >= first_c {
+    let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+    let first_c = closes.first().copied().unwrap_or(0.0);
+    let last_c = closes.last().copied().unwrap_or(0.0);
+    let fg = if last_c >= first_c {
         theme.accent
     } else {
         theme.negative
     };
-    let line_style = Style::default().fg(line_fg).bg(theme.panel);
-    let sub_h = (area.height as usize) * 2;
-
-    let buf = f.buffer_mut();
-    fill_bg(buf, area, theme.panel);
-
-    let n = slice.len().max(1);
-    let x_offset = plot_w.saturating_sub(n);
-    for (i, b) in slice.iter().enumerate() {
-        if !b.close.is_finite() {
-            continue;
-        }
-        let norm = ((b.close - min_px) / span).clamp(0.0, 1.0);
-        let filled_sub = (norm * (sub_h.saturating_sub(1) as f64)).round() as usize + 1;
-        let top_sr = sub_h.saturating_sub(filled_sub.min(sub_h));
-        let cx = area.x + (x_offset + i) as u16;
-        if cx >= area.x + plot_w as u16 {
-            break;
-        }
-        for ry in 0..(area.height as usize) {
-            let sr_t = ry * 2;
-            let sr_b = sr_t + 1;
-            let t_on = sr_t >= top_sr;
-            let b_on = sr_b >= top_sr;
-            let cy = area.y + ry as u16;
-            if t_on && b_on {
-                set_cell(buf, cx, cy, '█', line_style);
-            } else if b_on {
-                set_cell(buf, cx, cy, '▄', line_style);
-            }
-        }
-    }
-
-    if axis_w > 0 {
-        let ax_x = area.x + plot_w as u16 + 1;
-        let top_lbl = format!("{:>7}", fmt_compact_idr(max_px));
-        let bot_lbl = format!("{:>7}", fmt_compact_idr(min_px));
-        let st = theme.muted();
-        for (i, ch) in top_lbl.chars().enumerate() {
-            let px = ax_x + i as u16;
-            if px < area.x + area.width {
-                set_cell(buf, px, area.y, ch, st);
-            }
-        }
-        if area.height >= 2 {
-            for (i, ch) in bot_lbl.chars().enumerate() {
-                let px = ax_x + i as u16;
-                if px < area.x + area.width {
-                    set_cell(buf, px, area.y + area.height - 1, ch, st);
-                }
-            }
-        }
-    }
+    render_braille_line_chart(f, area, &closes, None, fg, theme.text_dim, theme);
 }
 
-/// Render half-block OHLC candlestick chart + bottom volume bars + SMA20 overlay + crosshair cursor.
+/// Render half-block OHLC candlestick chart + `#282828` gridlines + SMA20 dots + volume divider + crosshair.
 #[allow(clippy::too_many_arguments)]
 pub fn render_candlestick_chart(
     f: &mut Frame<'_>,
@@ -203,7 +533,11 @@ pub fn render_candlestick_chart(
     theme: &SpotifyTheme,
     focused: bool,
 ) {
-    let block = theme.panel_block_widget(title.trim(), focused);
+    let block = if focused {
+        theme.panel_frame_widget(title.trim(), true)
+    } else {
+        theme.panel_card_widget(title.trim())
+    };
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -212,7 +546,8 @@ pub fn render_candlestick_chart(
     }
     if bars.is_empty() {
         f.render_widget(
-            Paragraph::new("  No local OHLCV bars stored for this symbol.").style(theme.muted()),
+            Paragraph::new(" No local OHLCV bars stored. Press [/] to jump to a live symbol.")
+                .style(theme.muted()),
             inner,
         );
         return;
@@ -228,7 +563,6 @@ pub fn render_candlestick_chart(
         .map(|i| i.min(bars.len() - 1))
         .unwrap_or(bars.len() - 1);
 
-    // Compute visible window keeping selected_idx in view
     let (vis_start, vis_end) = if bars.len() <= plot_w {
         (0, bars.len())
     } else if selected_idx + 1 >= plot_w {
@@ -242,6 +576,7 @@ pub fn render_candlestick_chart(
     let tooltip_h: u16 = if show_tooltip { 1 } else { 0 };
     let date_h: u16 = if show_dates { 1 } else { 0 };
     let body_total_h = inner.height.saturating_sub(tooltip_h + date_h).max(1);
+    let vol_sep_h: u16 = if body_total_h >= 7 { 1 } else { 0 };
     let vol_h: u16 = if body_total_h >= 6 {
         (body_total_h / 4).clamp(1, 5)
     } else if body_total_h >= 4 {
@@ -249,7 +584,7 @@ pub fn render_candlestick_chart(
     } else {
         0
     };
-    let price_h = body_total_h.saturating_sub(vol_h).max(1);
+    let price_h = body_total_h.saturating_sub(vol_h + vol_sep_h).max(1);
 
     let price_rect = Rect::new(
         inner.x,
@@ -257,14 +592,14 @@ pub fn render_candlestick_chart(
         inner.width.saturating_sub(axis_w),
         price_h,
     );
+    let vol_sep_y = price_rect.y + price_h;
     let vol_rect = Rect::new(
         inner.x,
-        inner.y + tooltip_h + price_h,
+        vol_sep_y + vol_sep_h,
         inner.width.saturating_sub(axis_w),
         vol_h,
     );
 
-    // Tooltip row
     if show_tooltip {
         let sel = &bars[selected_idx];
         let sma_val = sma20.get(selected_idx).copied().flatten();
@@ -289,22 +624,31 @@ pub fn render_candlestick_chart(
                     "O:{:.0} H:{:.0} L:{:.0} C:{:.0} ",
                     sel.open, sel.high, sel.low, sel.close
                 ),
-                if bull { theme.positive() } else { theme.negative() },
+                theme.label(),
             ),
             Span::styled(
-                format!("({:+.1}%) ", chg_pct),
-                if bull { theme.positive() } else { theme.negative() },
+                if bull { "▲" } else { "▼" },
+                if bull {
+                    theme.positive()
+                } else {
+                    theme.negative_glyph()
+                },
             ),
-            Span::styled(format!("V:{} ", fmt_compact_vol(sel.volume)), theme.label()),
+            Span::styled(
+                format!("{chg_pct:+.1}% "),
+                if bull { theme.positive() } else { theme.label() },
+            ),
+            Span::styled(format!("V:{} ", fmt_compact_vol(sel.volume)), theme.muted()),
         ];
         if let Some(sv) = sma_val {
             spans.push(Span::styled(format!("SMA20:{sv:.0}"), theme.warning()));
         }
-        let tip_rect = Rect::new(inner.x, inner.y, inner.width, 1);
-        f.render_widget(Paragraph::new(Line::from(spans)), tip_rect);
+        f.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
     }
 
-    // Price range across visible bars and SMA20
     let mut min_px = f64::INFINITY;
     let mut max_px = f64::NEG_INFINITY;
     for (offset, b) in vis_bars.iter().enumerate() {
@@ -347,16 +691,34 @@ pub fn render_candlestick_chart(
 
     let buf = f.buffer_mut();
 
-    // Paint subtle crosshair vertical band first
+    // Subtle #282828 dashed horizontal gridlines at 25% / 50% / 75%
+    if price_h >= 6 {
+        let grid_st = Style::default().fg(theme.border).bg(theme.panel);
+        for pct in [0.25_f64, 0.50, 0.75] {
+            let gy = price_rect.y + (((price_h - 1) as f64) * pct).round() as u16;
+            for gx in price_rect.x..price_rect.x + price_rect.width {
+                set_cell(buf, gx, gy, '┈', grid_st);
+            }
+        }
+    }
+
+    // Volume hairline divider
+    if vol_sep_h > 0 {
+        let sep_st = Style::default().fg(theme.border).bg(theme.panel);
+        for gx in price_rect.x..price_rect.x + price_rect.width {
+            set_cell(buf, gx, vol_sep_y, '─', sep_st);
+        }
+    }
+
+    // Crosshair vertical highlight band
     if let Some(ci) = crosshair_idx {
         if ci >= vis_start && ci < vis_end {
             let cx = price_rect.x + (ci - vis_start) as u16;
-            let band_h = price_h + vol_h;
+            let band_h = price_h + vol_sep_h + vol_h;
             fill_bg(buf, Rect::new(cx, price_rect.y, 1, band_h), theme.raised);
         }
     }
 
-    // Draw candles, SMA20, and volume bars
     for (offset, bar) in vis_bars.iter().enumerate() {
         let bar_idx = vis_start + offset;
         let cx = price_rect.x + offset as u16;
@@ -371,6 +733,7 @@ pub fn render_candlestick_chart(
         };
 
         let bull = bar.close >= bar.open;
+        let doji = (bar.close - bar.open).abs() < 1e-6;
         let candle_fg = if bull { theme.accent } else { theme.negative };
         let candle_style = Style::default().fg(candle_fg).bg(cell_bg);
         let sma_style = Style::default().fg(theme.warning).bg(cell_bg);
@@ -394,7 +757,9 @@ pub fn render_candlestick_chart(
             let b_wick = sr_b >= wick_top && sr_b <= wick_bot;
 
             let cy = price_rect.y + ry as u16;
-            if t_body && b_body {
+            if doji && (t_body || b_body) {
+                set_cell(buf, cx, cy, '─', candle_style);
+            } else if t_body && b_body {
                 set_cell(buf, cx, cy, '█', candle_style);
             } else if t_body {
                 set_cell(buf, cx, cy, '▀', candle_style);
@@ -405,7 +770,7 @@ pub fn render_candlestick_chart(
             }
         }
 
-        // SMA20 overlay on non-body cells
+        // Minimal amber SMA20 dot strictly on empty/grid cells (no wick collisions)
         if let Some(Some(sv)) = sma20.get(bar_idx) {
             if sv.is_finite() {
                 let sma_sr = to_sub(*sv);
@@ -413,24 +778,14 @@ pub fn render_candlestick_chart(
                 let cy = price_rect.y + ry as u16;
                 let sr_t = ry * 2;
                 let sr_b = sr_t + 1;
-                let has_body = (sr_t >= body_top && sr_t <= body_bot)
-                    || (sr_b >= body_top && sr_b <= body_bot);
-                if !has_body {
-                    let has_wick = (sr_t >= wick_top && sr_t <= wick_bot)
-                        || (sr_b >= wick_top && sr_b <= wick_bot);
-                    let ch = if has_wick {
-                        '┼'
-                    } else if sma_sr % 2 == 0 {
-                        '▀'
-                    } else {
-                        '▄'
-                    };
-                    set_cell(buf, cx, cy, ch, sma_style);
+                let occupied = (sr_t >= wick_top && sr_t <= wick_bot)
+                    || (sr_b >= wick_top && sr_b <= wick_bot);
+                if !occupied {
+                    set_cell(buf, cx, cy, '·', sma_style);
                 }
             }
         }
 
-        // Volume bars
         if vol_h > 0 && bar.volume > 0 {
             let vol_sub = (vol_h as usize) * 2;
             let vh = (((bar.volume as f64) / (max_vol as f64)) * (vol_sub as f64))
@@ -452,90 +807,71 @@ pub fn render_candlestick_chart(
         }
     }
 
-    // Price axis labels on right
     if show_axis {
-        let ax_x = inner.x + inner.width.saturating_sub(axis_w);
-        let top_lbl = format!("{:>7}", fmt_compact_idr(max_px));
-        let mid_lbl = format!("{:>7}", fmt_compact_idr((max_px + min_px) * 0.5));
-        let bot_lbl = format!("{:>7}", fmt_compact_idr(min_px));
-        let axis_style = theme.muted();
-
-        let write_str = |buf: &mut Buffer, x: u16, y: u16, s: &str, st: Style| {
-            for (i, ch) in s.chars().enumerate() {
-                let px = x + i as u16;
-                if px < inner.x + inner.width {
-                    set_cell(buf, px, y, ch, st);
-                }
-            }
-        };
-
-        write_str(buf, ax_x + 1, price_rect.y, &top_lbl, axis_style);
+        let ax_x = inner.x + inner.width.saturating_sub(axis_w) + 1;
+        let max_x = inner.x + inner.width;
+        write_str_clip(buf, ax_x, price_rect.y, max_x, &format!("{:>7}", fmt_compact_idr(max_px)), theme.muted());
         if price_h >= 3 {
-            write_str(
+            write_str_clip(
                 buf,
-                ax_x + 1,
+                ax_x,
                 price_rect.y + price_h / 2,
-                &mid_lbl,
-                axis_style,
+                max_x,
+                &format!("{:>7}", fmt_compact_idr((max_px + min_px) * 0.5)),
+                theme.muted(),
             );
         }
         if price_h >= 2 {
-            write_str(
+            write_str_clip(
                 buf,
-                ax_x + 1,
+                ax_x,
                 price_rect.y + price_h - 1,
-                &bot_lbl,
-                axis_style,
+                max_x,
+                &format!("{:>7}", fmt_compact_idr(min_px)),
+                theme.muted(),
             );
         }
         if vol_h > 0 {
-            let v_lbl = format!("{:>7}", fmt_compact_vol(max_vol));
-            write_str(buf, ax_x + 1, vol_rect.y, &v_lbl, axis_style);
+            write_str_clip(
+                buf,
+                ax_x,
+                vol_rect.y,
+                max_x,
+                &format!("{:>7}", fmt_compact_vol(max_vol)),
+                theme.muted(),
+            );
         }
     }
 
-    // Bottom date axis
     if show_dates {
         let dy = inner.y + inner.height - 1;
         let first_d = vis_bars.first().map(|b| b.date.as_str()).unwrap_or("");
         let last_d = vis_bars.last().map(|b| b.date.as_str()).unwrap_or("");
-        let date_rect = Rect::new(inner.x, dy, inner.width.saturating_sub(axis_w), 1);
-        let avail = date_rect.width as usize;
+        let avail = inner.width.saturating_sub(axis_w) as usize;
         let line_str = if avail >= first_d.len() + last_d.len() + 2 {
-            let gap = avail - first_d.len() - last_d.len();
-            format!("{first_d}{}{last_d}", " ".repeat(gap))
+            format!("{first_d}{}{last_d}", " ".repeat(avail - first_d.len() - last_d.len()))
         } else {
             last_d.chars().take(avail).collect()
         };
-        f.render_widget(Paragraph::new(line_str).style(theme.muted()), date_rect);
+        f.render_widget(
+            Paragraph::new(line_str).style(theme.muted()),
+            Rect::new(inner.x, dy, avail as u16, 1),
+        );
     }
 }
 
-fn resample_values(pts: &[EquityPoint], width: usize, use_drawdown: bool) -> Vec<f64> {
+fn resample_equity(pts: &[EquityPoint], width: usize, use_drawdown: bool) -> Vec<f64> {
     if pts.is_empty() || width == 0 {
         return Vec::new();
     }
-    if pts.len() == 1 {
-        let v = if use_drawdown {
-            pts[0].drawdown_pct
-        } else {
-            pts[0].equity_idr
-        };
-        return vec![v; width];
-    }
-    (0..width)
-        .map(|col| {
-            let idx = ((col * (pts.len() - 1)) / (width - 1).max(1)).min(pts.len() - 1);
-            if use_drawdown {
-                pts[idx].drawdown_pct
-            } else {
-                pts[idx].equity_idr
-            }
-        })
-        .collect()
+    let src: Vec<f64> = pts
+        .iter()
+        .map(|p| if use_drawdown { p.drawdown_pct } else { p.equity_idr })
+        .collect();
+    resample_f64(&src, width)
 }
 
-/// Render Equity Curve vs Benchmark Curve + Underwater Drawdown Chart.
+/// Render dual-plane Braille Equity vs Benchmark curve above a half-block underwater drawdown chart.
 pub fn render_equity_drawdown_chart(
     f: &mut Frame<'_>,
     area: Rect,
@@ -545,7 +881,11 @@ pub fn render_equity_drawdown_chart(
     theme: &SpotifyTheme,
     focused: bool,
 ) {
-    let block = theme.panel_block_widget(title.trim(), focused);
+    let block = if focused {
+        theme.panel_frame_widget(title.trim(), true)
+    } else {
+        theme.panel_card_widget(title.trim())
+    };
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -554,7 +894,8 @@ pub fn render_equity_drawdown_chart(
     }
     if equity.is_empty() {
         f.render_widget(
-            Paragraph::new("  No backtest equity curve available.").style(theme.muted()),
+            Paragraph::new(" No backtest equity curve yet. Press [r] to run selected strategy.")
+                .style(theme.muted()),
             inner,
         );
         return;
@@ -563,61 +904,32 @@ pub fn render_equity_drawdown_chart(
     let show_legend = inner.height >= 5;
     let legend_h: u16 = if show_legend { 1 } else { 0 };
     let body_h = inner.height.saturating_sub(legend_h).max(2);
-    let has_sep = body_h >= 5;
     let dd_h: u16 = if body_h >= 4 {
         (body_h / 3).clamp(1, 5)
     } else {
         0
     };
-    let sep_h: u16 = if has_sep && dd_h > 0 { 1 } else { 0 };
+    let sep_h: u16 = if body_h >= 5 && dd_h > 0 { 1 } else { 0 };
     let eq_h = body_h.saturating_sub(dd_h + sep_h).max(1);
 
-    let axis_w: u16 = if inner.width >= 26 { 9 } else { 0 };
-    let plot_w = inner.width.saturating_sub(axis_w).max(1) as usize;
-
-    let eq_vals = resample_values(equity, plot_w, false);
-    let bm_vals = if benchmark.is_empty() {
-        Vec::new()
-    } else {
-        resample_values(benchmark, plot_w, false)
-    };
-    let dd_vals = resample_values(equity, plot_w, true);
-
-    let mut min_eq = f64::INFINITY;
-    let mut max_eq = f64::NEG_INFINITY;
-    for &v in eq_vals.iter().chain(bm_vals.iter()) {
-        if v.is_finite() {
-            min_eq = min_eq.min(v);
-            max_eq = max_eq.max(v);
-        }
-    }
-    if !min_eq.is_finite() || !max_eq.is_finite() {
-        min_eq = 0.0;
-        max_eq = 1.0;
-    }
-    if (max_eq - min_eq).abs() < 1e-6 {
-        min_eq = (min_eq - 1.0).max(0.0);
-        max_eq += 1.0;
-    }
-    let eq_span = (max_eq - min_eq).max(1e-6);
-
-    let min_dd = dd_vals
+    let eq_vals: Vec<f64> = equity.iter().map(|p| p.equity_idr).collect();
+    let bm_vals: Vec<f64> = benchmark.iter().map(|p| p.equity_idr).collect();
+    let dd_min = equity
         .iter()
-        .copied()
+        .map(|p| p.drawdown_pct)
         .filter(|v| v.is_finite())
-        .fold(0.0_f64, f64::min)
-        .min(-0.5);
+        .fold(0.0_f64, f64::min);
 
     if show_legend {
         let start_d = equity.first().map(|p| p.date.as_str()).unwrap_or("");
         let end_d = equity.last().map(|p| p.date.as_str()).unwrap_or("");
         let spans = vec![
-            Span::styled(" ━ ", theme.positive()),
+            Span::styled("━ ", Style::default().fg(theme.accent)),
             Span::styled("Equity  ", theme.label()),
-            Span::styled("┈ ", theme.label()),
+            Span::styled("┈ ", theme.muted()),
             Span::styled("Benchmark  ", theme.muted()),
-            Span::styled("▌ ", theme.negative()),
-            Span::styled(format!("MaxDD {min_dd:.1}%  "), theme.negative()),
+            Span::styled("▌ ", if dd_min < -0.05 { theme.negative_glyph() } else { theme.muted() }),
+            Span::styled(format!("MaxDD {dd_min:.1}%  "), theme.label()),
             Span::styled(format!("{start_d}..{end_d}"), theme.muted()),
         ];
         f.render_widget(
@@ -626,146 +938,75 @@ pub fn render_equity_drawdown_chart(
         );
     }
 
-    let eq_y0 = inner.y + legend_h;
-    let sep_y = eq_y0 + eq_h;
-    let dd_y0 = sep_y + sep_h;
-    let eq_sub = (eq_h as usize) * 2;
-    let to_eq_sub = |v: f64| -> usize {
-        let norm = ((max_eq - v) / eq_span).clamp(0.0, 1.0);
-        ((norm * (eq_sub.saturating_sub(1) as f64)).round() as usize)
-            .min(eq_sub.saturating_sub(1))
+    let eq_rect = Rect::new(inner.x, inner.y + legend_h, inner.width, eq_h);
+    let bm_opt = if bm_vals.is_empty() {
+        None
+    } else {
+        Some(bm_vals.as_slice())
     };
+    render_braille_line_chart(
+        f,
+        eq_rect,
+        &eq_vals,
+        bm_opt,
+        theme.accent,
+        theme.text_dim,
+        theme,
+    );
+
+    if dd_h == 0 {
+        return;
+    }
+
+    let axis_w: u16 = if inner.width >= 20 { 8 } else { 0 };
+    let plot_w = inner.width.saturating_sub(axis_w).max(1) as usize;
+    let sep_y = eq_rect.y + eq_h;
+    let dd_y0 = sep_y + sep_h;
+    let dd_resampled = resample_equity(equity, plot_w, true);
+    let dd_span = dd_min.abs().max(0.5);
 
     let buf = f.buffer_mut();
-
-    // Plot benchmark + strategy equity
-    for col in 0..plot_w {
-        let cx = inner.x + col as u16;
-        let bm_sr = bm_vals.get(col).copied().map(to_eq_sub);
-        let eq_sr = eq_vals.get(col).copied().map(to_eq_sub);
-
-        if let Some(bs) = bm_sr {
-            let cy = eq_y0 + (bs / 2) as u16;
-            let ch = if bs % 2 == 0 { '▀' } else { '▄' };
-            set_cell(
-                buf,
-                cx,
-                cy,
-                ch,
-                Style::default().fg(theme.text_secondary).bg(theme.panel),
-            );
-        }
-        if let Some(es) = eq_sr {
-            let cy = eq_y0 + (es / 2) as u16;
-            match bm_sr {
-                Some(bs) if bs / 2 == es / 2 && bs != es && !theme.no_color => {
-                    // Top half vs bottom half distinct colors
-                    if es < bs {
-                        set_cell(
-                            buf,
-                            cx,
-                            cy,
-                            '▀',
-                            Style::default().fg(theme.accent).bg(theme.text_secondary),
-                        );
-                    } else {
-                        set_cell(
-                            buf,
-                            cx,
-                            cy,
-                            '▄',
-                            Style::default().fg(theme.accent).bg(theme.text_secondary),
-                        );
-                    }
-                }
-                _ => {
-                    let ch = if es % 2 == 0 { '▀' } else { '▄' };
-                    set_cell(
-                        buf,
-                        cx,
-                        cy,
-                        ch,
-                        Style::default().fg(theme.accent).bg(theme.panel),
-                    );
-                }
-            }
-        }
-    }
-
-    // Separator
     if sep_h > 0 {
-        let sep_style = Style::default().fg(theme.border).bg(theme.panel);
+        let sep_st = Style::default().fg(theme.border).bg(theme.panel);
         for col in 0..plot_w {
-            set_cell(buf, inner.x + col as u16, sep_y, '─', sep_style);
+            set_cell(buf, inner.x + col as u16, sep_y, '─', sep_st);
         }
     }
 
-    // Underwater drawdown area
-    if dd_h > 0 {
-        let dd_sub = (dd_h as usize) * 2;
-        let dd_span = min_dd.abs().max(1e-6);
-        let dd_style = Style::default().fg(theme.negative).bg(theme.panel);
-        for col in 0..plot_w {
-            let d = dd_vals.get(col).copied().unwrap_or(0.0).min(0.0);
-            if d >= -1e-6 {
-                continue;
-            }
-            let depth = (((d.abs() / dd_span) * (dd_sub as f64)).round() as usize).min(dd_sub);
-            if depth == 0 {
-                continue;
-            }
-            let cx = inner.x + col as u16;
-            for ry in 0..(dd_h as usize) {
-                let sr_t = ry * 2;
-                let sr_b = sr_t + 1;
-                let t_on = sr_t < depth;
-                let b_on = sr_b < depth;
-                let cy = dd_y0 + ry as u16;
-                if t_on && b_on {
-                    set_cell(buf, cx, cy, '█', dd_style);
-                } else if t_on {
-                    set_cell(buf, cx, cy, '▀', dd_style);
-                }
+    let dd_sub = (dd_h as usize) * 2;
+    let dd_style = Style::default().fg(theme.negative).bg(theme.panel);
+    for (col, &d_raw) in dd_resampled.iter().enumerate() {
+        let d = d_raw.min(0.0);
+        if d >= -1e-6 {
+            continue;
+        }
+        let depth = (((d.abs() / dd_span) * (dd_sub as f64)).round() as usize).min(dd_sub);
+        if depth == 0 {
+            continue;
+        }
+        let cx = inner.x + col as u16;
+        for ry in 0..(dd_h as usize) {
+            let sr_t = ry * 2;
+            let sr_b = sr_t + 1;
+            let cy = dd_y0 + ry as u16;
+            if sr_t < depth && sr_b < depth {
+                set_cell(buf, cx, cy, '█', dd_style);
+            } else if sr_t < depth {
+                set_cell(buf, cx, cy, '▀', dd_style);
             }
         }
     }
 
-    // Axis labels
-    if show_legend && axis_w > 0 {
-        let ax_x = inner.x + inner.width.saturating_sub(axis_w);
-        let write_str = |buf: &mut Buffer, x: u16, y: u16, s: &str, st: Style| {
-            for (i, ch) in s.chars().enumerate() {
-                let px = x + i as u16;
-                if px < inner.x + inner.width {
-                    set_cell(buf, px, y, ch, st);
-                }
-            }
-        };
-        write_str(
+    if axis_w > 0 {
+        let ax_x = inner.x + plot_w as u16 + 1;
+        write_str_clip(
             buf,
-            ax_x + 1,
-            eq_y0,
-            &format!("{:>8}", fmt_compact_idr(max_eq)),
+            ax_x,
+            dd_y0 + dd_h - 1,
+            inner.x + inner.width,
+            &format!("{:>6.1}%", dd_min),
             theme.muted(),
         );
-        if eq_h >= 2 {
-            write_str(
-                buf,
-                ax_x + 1,
-                eq_y0 + eq_h - 1,
-                &format!("{:>8}", fmt_compact_idr(min_eq)),
-                theme.muted(),
-            );
-        }
-        if dd_h > 0 {
-            write_str(
-                buf,
-                ax_x + 1,
-                dd_y0 + dd_h - 1,
-                &format!("{:>7.1}%", min_dd),
-                theme.negative(),
-            );
-        }
     }
 }
 
@@ -778,7 +1019,11 @@ pub fn render_ksei_bar_chart(
     theme: &SpotifyTheme,
     focused: bool,
 ) {
-    let block = theme.panel_block_widget(title.trim(), focused);
+    let block = if focused {
+        theme.panel_frame_widget(title.trim(), true)
+    } else {
+        theme.panel_card_widget(title.trim())
+    };
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -787,7 +1032,7 @@ pub fn render_ksei_bar_chart(
     }
     if ksei_rows.is_empty() {
         f.render_widget(
-            Paragraph::new("  No KSEI flow delta rows for this symbol.").style(theme.muted()),
+            Paragraph::new(" No KSEI flow delta rows for this symbol.").style(theme.muted()),
             inner,
         );
         return;
@@ -806,19 +1051,23 @@ pub fn render_ksei_bar_chart(
         if let Some(last) = rows.last() {
             let spread = last.smart_vs_retail_d3m.unwrap_or(0.0) * 100.0;
             let fi = last.foreign_d3m.unwrap_or(0.0) * 100.0;
-            let sp_st = if spread >= 0.0 {
-                theme.positive()
-            } else {
-                theme.negative()
-            };
+            let sp_pos = spread >= 0.0;
             let spans = vec![
-                Span::styled(format!(" PIT {} ", last.avail_date), theme.muted()),
-                Span::styled("│ Smart-Retail 3M: ", theme.label()),
+                Span::styled(format!("PIT {} ", last.avail_date), theme.muted()),
+                Span::styled("S-R 3M ", theme.muted()),
                 Span::styled(
-                    format!("{} {spread:+.2}%", if spread >= 0.0 { "▲" } else { "▼" }),
-                    sp_st,
+                    if sp_pos { "▲" } else { "▼" },
+                    if sp_pos {
+                        theme.positive()
+                    } else {
+                        theme.negative_glyph()
+                    },
                 ),
-                Span::styled(format!(" │ Foreign 3M: {fi:+.2}%"), theme.label()),
+                Span::styled(
+                    format!("{spread:+.2}% "),
+                    if sp_pos { theme.positive() } else { theme.label() },
+                ),
+                Span::styled(format!("F3M {fi:+.2}%"), theme.muted()),
             ];
             f.render_widget(
                 Paragraph::new(Line::from(spans)),
@@ -829,12 +1078,7 @@ pub fn render_ksei_bar_chart(
 
     let vals: Vec<f64> = rows
         .iter()
-        .map(|r| {
-            r.smart_vs_retail_d3m
-                .or(r.foreign_d3m)
-                .unwrap_or(0.0)
-                * 100.0
-        })
+        .map(|r| r.smart_vs_retail_d3m.or(r.foreign_d3m).unwrap_or(0.0) * 100.0)
         .collect();
     let max_abs = vals
         .iter()
@@ -851,17 +1095,9 @@ pub fn render_ksei_bar_chart(
     let down_rows = (plot_h as usize).saturating_sub(zero_row + 1);
 
     let buf = f.buffer_mut();
-
-    // Zero axis line
     let axis_style = Style::default().fg(theme.border_strong).bg(theme.panel);
     for col in 0..plot_w {
-        set_cell(
-            buf,
-            inner.x + col as u16,
-            plot_y0 + zero_row as u16,
-            '─',
-            axis_style,
-        );
+        set_cell(buf, inner.x + col as u16, plot_y0 + zero_row as u16, '─', axis_style);
     }
 
     let n = vals.len().max(1);
@@ -888,12 +1124,10 @@ pub fn render_ksei_bar_chart(
                     break;
                 }
                 for step in 0..up_rows {
-                    let sr_b = step * 2 + 1;
-                    let sr_t = step * 2 + 2;
                     let cy = plot_y0 + (zero_row - 1 - step) as u16;
-                    if h >= sr_t {
+                    if h >= step * 2 + 2 {
                         set_cell(buf, cx, cy, '█', st);
-                    } else if h >= sr_b {
+                    } else if h > step * 2 {
                         set_cell(buf, cx, cy, '▄', st);
                     }
                 }
@@ -907,12 +1141,10 @@ pub fn render_ksei_bar_chart(
                     break;
                 }
                 for step in 0..down_rows {
-                    let sr_t = step * 2 + 1;
-                    let sr_b = step * 2 + 2;
                     let cy = plot_y0 + (zero_row + 1 + step) as u16;
-                    if h >= sr_b {
+                    if h >= step * 2 + 2 {
                         set_cell(buf, cx, cy, '█', st);
-                    } else if h >= sr_t {
+                    } else if h > step * 2 {
                         set_cell(buf, cx, cy, '▀', st);
                     }
                 }
@@ -933,33 +1165,20 @@ pub fn render_ksei_bar_chart(
 
     if axis_w > 0 {
         let ax_x = inner.x + inner.width.saturating_sub(axis_w);
-        let write_str = |buf: &mut Buffer, x: u16, y: u16, s: &str, st: Style| {
-            for (i, ch) in s.chars().enumerate() {
-                let px = x + i as u16;
-                if px < inner.x + inner.width {
-                    set_cell(buf, px, y, ch, st);
-                }
-            }
-        };
-        write_str(
-            buf,
-            ax_x,
-            plot_y0,
-            &format!("{:+5.1}%", max_abs),
-            theme.positive(),
-        );
-        write_str(buf, ax_x, plot_y0 + zero_row as u16, "  0.0%", theme.muted());
+        let max_x = inner.x + inner.width;
+        write_str_clip(buf, ax_x, plot_y0, max_x, &format!("{:+5.1}%", max_abs), theme.muted());
+        write_str_clip(buf, ax_x, plot_y0 + zero_row as u16, max_x, "  0.0%", theme.muted());
         if plot_h >= 3 {
-            write_str(
+            write_str_clip(
                 buf,
                 ax_x,
                 plot_y0 + plot_h - 1,
+                max_x,
                 &format!("{:-5.1}%", -max_abs),
-                theme.negative(),
+                theme.muted(),
             );
         }
     }
-    let _ = Modifier::BOLD;
 }
 
 #[cfg(test)]
@@ -1028,48 +1247,35 @@ mod tests {
     }
 
     #[test]
-    fn charts_render_normal_and_tiny_viewports_without_panics() {
+    fn braille_canvas_and_micro_viz_contracts() {
         let theme = SpotifyTheme::new(false);
-        let bars = sample_ohlcv(80);
-        let sma20: Vec<Option<f64>> = bars.iter().map(|b| Some(b.close * 0.99)).collect();
-        let (eq, bm) = sample_equity(60);
-        let ksei = sample_ksei();
+        let mut c = BrailleCanvas::new(10, 4);
+        c.line(0, 0, 19, 15);
+        assert_ne!(c.glyph(0, 0), ' ');
+        assert_ne!(c.glyph(9, 3), ' ');
+        c.set(999, 999); // silent OOB no-op
 
-        for (w, h) in [(120, 36), (40, 14), (12, 5), (0, 0)] {
-            let backend = TestBackend::new(w, h);
-            let mut term = Terminal::new(backend).unwrap();
-            term.draw(|f| {
-                render_candlestick_chart(
-                    f,
-                    f.area(),
-                    " CANDLES ",
-                    &bars,
-                    &sma20,
-                    Some(40),
-                    &theme,
-                    true,
-                );
-            })
-            .unwrap();
-
-            term.draw(|f| {
-                render_equity_drawdown_chart(
-                    f,
-                    f.area(),
-                    " EQUITY ",
-                    &eq,
-                    &bm,
-                    &theme,
-                    true,
-                );
-            })
-            .unwrap();
-
-            term.draw(|f| {
-                render_ksei_bar_chart(f, f.area(), " KSEI ", &ksei, &theme, false);
-            })
-            .unwrap();
+        // Largest-remainder rounding sums to exact width
+        for width in [6, 17, 30, 44] {
+            let spans = stacked_prob_bar_spans(0.423, 0.093, 0.484, width, &theme);
+            let total_chars: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+            assert_eq!(total_chars, width);
         }
+        assert_eq!(stacked_prob_bar_spans(0.0, 0.0, 0.0, 12, &theme).len(), 1);
+
+        let pos = shap_driver_line("ret_1d", 0.10, 0.10, 10, 6, &theme);
+        let neg = shap_driver_line("debt_to_equity_long", -0.05, 0.10, 10, 6, &theme);
+        assert!(pos.to_string().contains("+0.10"));
+        assert!(neg.to_string().contains("-0.05"));
+
+        let pips = confidence_pips_spans(4, 5, &theme);
+        assert_eq!(pips.len(), 2);
+        assert_eq!(pips[0].content.chars().count(), 4);
+        assert_eq!(pips[1].content.chars().count(), 1);
+
+        let spark = micro_spark_string(&[1.0, 2.0, 3.0, 4.0, 5.0], 5);
+        assert_eq!(spark.chars().count(), 5);
+        assert_eq!(micro_spark_string(&[], 4).len(), 4);
     }
 
     #[test]
@@ -1084,13 +1290,39 @@ mod tests {
         assert_eq!(half[1].content.chars().count(), 6);
 
         let bars = sample_ohlcv(40);
-        for (w, h) in [(60, 4), (20, 2), (4, 1), (0, 0)] {
+        for (w, h) in [(60, 6), (20, 2), (4, 1), (0, 0)] {
             let backend = TestBackend::new(w, h);
             let mut term = Terminal::new(backend).unwrap();
             term.draw(|f| render_mini_price_sparkline(f, f.area(), &bars, &theme))
                 .unwrap();
             term.draw(|f| render_mini_price_sparkline(f, f.area(), &[], &theme))
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn charts_render_normal_and_tiny_viewports_without_panics() {
+        let theme = SpotifyTheme::new(false);
+        let bars = sample_ohlcv(80);
+        let sma20: Vec<Option<f64>> = bars.iter().map(|b| Some(b.close * 0.99)).collect();
+        let (eq, bm) = sample_equity(60);
+        let ksei = sample_ksei();
+
+        for (w, h) in [(120, 36), (40, 14), (12, 5), (0, 0)] {
+            let backend = TestBackend::new(w, h);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| {
+                render_candlestick_chart(f, f.area(), "CANDLES", &bars, &sma20, Some(40), &theme, true);
+            })
+            .unwrap();
+            term.draw(|f| {
+                render_equity_drawdown_chart(f, f.area(), "EQUITY", &eq, &bm, &theme, true);
+            })
+            .unwrap();
+            term.draw(|f| {
+                render_ksei_bar_chart(f, f.area(), "KSEI", &ksei, &theme, false);
+            })
+            .unwrap();
         }
     }
 
@@ -1110,19 +1342,19 @@ mod tests {
         let backend = TestBackend::new(80, 20);
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| {
-            render_candlestick_chart(f, f.area(), " FLAT ", &flat_bars, &[None], Some(0), &theme, true);
+            render_candlestick_chart(f, f.area(), "FLAT", &flat_bars, &[None], Some(0), &theme, true);
         })
         .unwrap();
         term.draw(|f| {
-            render_candlestick_chart(f, f.area(), " EMPTY ", &[], &[], None, &theme, true);
+            render_candlestick_chart(f, f.area(), "EMPTY", &[], &[], None, &theme, true);
         })
         .unwrap();
         term.draw(|f| {
-            render_equity_drawdown_chart(f, f.area(), " EMPTY ", &[], &[], &theme, false);
+            render_equity_drawdown_chart(f, f.area(), "EMPTY", &[], &[], &theme, false);
         })
         .unwrap();
         term.draw(|f| {
-            render_ksei_bar_chart(f, f.area(), " EMPTY ", &[], &theme, false);
+            render_ksei_bar_chart(f, f.area(), "EMPTY", &[], &theme, false);
         })
         .unwrap();
     }

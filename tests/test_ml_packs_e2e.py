@@ -110,7 +110,7 @@ def test_ml_packs_bundle_layout_sizes_and_pre_upload_gate() -> None:
         meta_path = pack_dir / "dataset-metadata.json"
         assert meta_path.exists()
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        assert meta["id"] == f"<username>/{slug}"
+        assert meta["id"].endswith(f"/{slug}") and meta["id"].split("/")[0].strip() != ""
         assert isinstance(meta.get("title"), str) and meta["title"].strip()
         assert isinstance(meta.get("licenses"), list) and len(meta["licenses"]) >= 1
 

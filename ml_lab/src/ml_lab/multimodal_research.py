@@ -23,7 +23,7 @@ import polars as pl
 from sklearn.metrics import f1_score, log_loss, roc_auc_score
 
 from ml_lab.labeling import label_triple_barrier
-from ml_lab.registry import REGISTRY_DDL
+from ml_lab.registry import upsert_research_bundle
 from ml_lab.validation import PurgedWalkForwardCV
 
 DEFAULT_CUTOFF_DATE = "2026-12-28"
@@ -632,77 +632,21 @@ def register_research_bundle(
     config: dict[str, Any],
 ) -> None:
     """Idempotently register research-track model in folium_state.db (never promoted)."""
-    now = dt.datetime.now(dt.timezone.utc).isoformat()
-    state_db.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(state_db), timeout=30.0, isolation_level=None)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=FULL;")
-        conn.execute("PRAGMA busy_timeout=30000;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        conn.executescript(REGISTRY_DDL)
-        conn.execute("BEGIN IMMEDIATE")
-
-        existing = conn.execute(
-            "SELECT version_num FROM model_versions WHERE version_id = ?",
-            (model_id,),
-        ).fetchone()
-        if existing is not None:
-            version_num = int(existing[0])
-        else:
-            row = conn.execute(
-                "SELECT COALESCE(MAX(version_num), 1000) FROM model_versions WHERE model_type = 'lightgbm'"
-            ).fetchone()
-            version_num = max(1000, int(row[0])) + 1
-
-        conn.execute(
-            """
-            INSERT INTO model_versions (
-                version_id, model_type, version_num, track, stage, runtime_format,
-                opset_version, bundle_dir, manifest_sha256, artifact_sha256,
-                feature_schema_hash, created_at, promoted_at, oos_f1_macro,
-                oos_auc_ovr, oos_log_loss, description, metrics_json, config_json, tags_json
-            ) VALUES (?, 'lightgbm', ?, 'research', 'staging', 'pkl_legacy', 0, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(version_id) DO UPDATE SET
-                track = 'research',
-                stage = 'staging',
-                bundle_dir = excluded.bundle_dir,
-                manifest_sha256 = excluded.manifest_sha256,
-                artifact_sha256 = excluded.artifact_sha256,
-                feature_schema_hash = excluded.feature_schema_hash,
-                created_at = excluded.created_at,
-                promoted_at = NULL,
-                oos_f1_macro = excluded.oos_f1_macro,
-                oos_auc_ovr = excluded.oos_auc_ovr,
-                oos_log_loss = excluded.oos_log_loss,
-                description = excluded.description,
-                metrics_json = excluded.metrics_json,
-                config_json = excluded.config_json,
-                tags_json = excluded.tags_json
-            """,
-            (
-                model_id,
-                version_num,
-                bundle_rel_dir,
-                manifest_sha256,
-                artifact_sha256,
-                feature_schema_hash,
-                now,
-                metrics.get("oos_f1_macro"),
-                metrics.get("oos_auc_ovr"),
-                metrics.get("oos_log_loss"),
-                "IDX multimodal LightGBM research model (OHLCV + KSEI + PIT fundamentals + macro)",
-                json.dumps(metrics),
-                json.dumps(config),
-                json.dumps(["research", "multimodal", "ksei", "idx500"]),
-            ),
-        )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
+    upsert_research_bundle(
+        state_db,
+        model_id=model_id,
+        model_type="lightgbm",
+        bundle_rel_dir=bundle_rel_dir,
+        manifest_sha256=manifest_sha256,
+        artifact_sha256=artifact_sha256,
+        feature_schema_hash=feature_schema_hash,
+        opset_version=0,
+        runtime_format="pkl_legacy",
+        metrics=metrics,
+        config=config,
+        description="IDX multimodal LightGBM research model (OHLCV + KSEI + PIT fundamentals + macro)",
+        tags=["research", "multimodal", "ksei", "idx500"],
+    )
 
 
 def _make_lgbm_classifier(seed: int = 42) -> lgb.LGBMClassifier:

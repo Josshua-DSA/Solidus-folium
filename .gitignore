@@ -6,13 +6,14 @@ checkpoint.md
 context/
 .obsidian/
 graphify-out/
+.superpowers/
 
 # Outputs & Temporary runs
 outputs/
 *.whl
-*.json
-install_uv.sh
+user_profile.json
 scipy_pypi.json
+install_uv.sh
 dist/
 build/
 *.spec
@@ -26,13 +27,15 @@ data/ihsg_trading.db*
 data/*.db*
 .cache/
 
-# MLOps artifacts
+# MLOps & Model Artifacts
 mlruns/
 mlflow.db*
 .dvc/cache/
 artifacts/registry.db*
 artifacts/*.db*
 artifacts/saved_models/*.pkl
+artifacts/models/
+artifacts/research/
 
 # Secrets & Harvested External Data
 .env
@@ -41,14 +44,6 @@ artifacts/saved_models/*.pkl
 data/eulerpool/
 data/folium_snapshot.db*
 data/folium_state.db*
-artifacts/models/*/*.onnx
-artifacts/models/*/oos_predictions.parquet
-artifacts/research/
-!spec/*.json
-!web/*.json
-!web/tsconfig*.json
-!ml_lab/pyproject.toml
-!ml_lab/**/*.json
 ml_lab/.venv/
 ml_lab/data/
 target/

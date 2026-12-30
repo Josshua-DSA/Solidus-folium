@@ -20,7 +20,7 @@ import onnxruntime as ort
 import polars as pl
 
 from ml_lab.features import FEATURE_NAMES, FEATURE_SCHEMA_HASH
-from ml_lab.registry import _connect, next_version, register_bundle
+from ml_lab.registry import _connect, next_version, register_bundle, upsert_research_bundle
 
 ALLOWED_MODEL_TYPES = ("xgboost", "lightgbm", "ensemble", "autoencoder", "neural")
 ALLOWED_TRACKS = ("production", "research")
@@ -278,95 +278,6 @@ def _parse_version_num(version_id: str, model_type: str, state_db: pathlib.Path)
     return num
 
 
-def _upsert_research_model(
-    state_db: pathlib.Path,
-    *,
-    model_id: str,
-    model_type: str,
-    bundle_rel_dir: str,
-    manifest_sha256: str,
-    artifact_sha256: str,
-    feature_schema_hash: str,
-    opset_version: int,
-    runtime_format: str,
-    metrics: dict[str, Any],
-    config: dict[str, Any],
-    description: str,
-    tags: list[str],
-) -> None:
-    now = dt.datetime.now(dt.timezone.utc).isoformat()
-    conn = _connect(state_db)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        existing = conn.execute(
-            "SELECT version_num FROM model_versions WHERE version_id = ?",
-            (model_id,),
-        ).fetchone()
-        if existing is not None:
-            version_num = int(existing[0])
-        else:
-            row = conn.execute(
-                "SELECT COALESCE(MAX(version_num), 1000) FROM model_versions WHERE model_type = ?",
-                (model_type,),
-            ).fetchone()
-            version_num = max(1000, int(row[0])) + 1
-
-        conn.execute(
-            """
-            INSERT INTO model_versions (
-                version_id, model_type, version_num, track, stage, runtime_format,
-                opset_version, bundle_dir, manifest_sha256, artifact_sha256,
-                feature_schema_hash, created_at, promoted_at, oos_f1_macro,
-                oos_auc_ovr, oos_log_loss, description, metrics_json, config_json, tags_json
-            ) VALUES (?, ?, ?, 'research', 'staging', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(version_id) DO UPDATE SET
-                track = 'research',
-                stage = 'staging',
-                runtime_format = excluded.runtime_format,
-                opset_version = excluded.opset_version,
-                bundle_dir = excluded.bundle_dir,
-                manifest_sha256 = excluded.manifest_sha256,
-                artifact_sha256 = excluded.artifact_sha256,
-                feature_schema_hash = excluded.feature_schema_hash,
-                created_at = excluded.created_at,
-                promoted_at = NULL,
-                oos_f1_macro = excluded.oos_f1_macro,
-                oos_auc_ovr = excluded.oos_auc_ovr,
-                oos_log_loss = excluded.oos_log_loss,
-                description = excluded.description,
-                metrics_json = excluded.metrics_json,
-                config_json = excluded.config_json,
-                tags_json = excluded.tags_json
-            """,
-            (
-                model_id,
-                model_type,
-                version_num,
-                runtime_format,
-                opset_version,
-                bundle_rel_dir,
-                manifest_sha256,
-                artifact_sha256,
-                feature_schema_hash,
-                now,
-                metrics.get("oos_f1_macro"),
-                metrics.get("oos_auc_ovr"),
-                metrics.get("oos_log_loss"),
-                description,
-                json.dumps(metrics),
-                json.dumps(config),
-                json.dumps(tags),
-            ),
-        )
-        conn.execute("COMMIT")
-    except Exception:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
-
-
 def _rebuild_snapshot(
     artifacts_dir: pathlib.Path,
     snapshot_out: pathlib.Path,
@@ -565,7 +476,7 @@ def import_kaggle_bundle(
 
         dest_dir = artifacts_dir / "research" / model_id
         _atomic_copy_dir(bundle_root, dest_dir)
-        _upsert_research_model(
+        upsert_research_bundle(
             state_db,
             model_id=model_id,
             model_type=model_type,

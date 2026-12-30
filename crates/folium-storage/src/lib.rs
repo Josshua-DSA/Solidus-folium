@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS model_version_seq (
 
 CREATE TABLE IF NOT EXISTS model_versions (
     version_id          TEXT PRIMARY KEY,
-    model_type          TEXT NOT NULL CHECK (model_type IN ('xgboost', 'lightgbm', 'ensemble', 'autoencoder')),
+    model_type          TEXT NOT NULL CHECK (model_type IN ('xgboost', 'lightgbm', 'ensemble', 'autoencoder', 'neural')),
     version_num         INTEGER NOT NULL,
     track               TEXT NOT NULL DEFAULT 'production'
                         CHECK (track IN ('production', 'research')),
@@ -567,7 +567,7 @@ impl StateRepo {
     }
 
     pub fn migrate(&self) -> StorageResult<()> {
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
         conn.execute_batch(STATE_SCHEMA_SQL)?;
         // Ensure track column exists if DB was created before Wave 1 integration
         let mut stmt = conn.prepare("PRAGMA table_info(model_versions)")?;
@@ -581,6 +581,80 @@ impl StateRepo {
                 "ALTER TABLE model_versions ADD COLUMN track TEXT NOT NULL DEFAULT 'production' CHECK (track IN ('production', 'research'))",
                 [],
             )?;
+        }
+        // Rebuild model_versions idempotently if CHECK constraint predates 'neural'.
+        let ddl: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='model_versions'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(sql) = ddl {
+            if !sql.contains("'neural'") {
+                conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+                let rebuild_res = (|| -> StorageResult<()> {
+                    let tx = conn
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    tx.execute_batch(
+                        "CREATE TABLE model_versions_new (
+                            version_id          TEXT PRIMARY KEY,
+                            model_type          TEXT NOT NULL CHECK (model_type IN ('xgboost', 'lightgbm', 'ensemble', 'autoencoder', 'neural')),
+                            version_num         INTEGER NOT NULL,
+                            track               TEXT NOT NULL DEFAULT 'production'
+                                                CHECK (track IN ('production', 'research')),
+                            stage               TEXT NOT NULL DEFAULT 'staging'
+                                                CHECK (stage IN ('staging', 'production', 'archived', 'rejected')),
+                            runtime_format      TEXT NOT NULL DEFAULT 'onnx' CHECK (runtime_format IN ('onnx', 'pkl_legacy')),
+                            opset_version       INTEGER NOT NULL,
+                            bundle_dir          TEXT NOT NULL,
+                            manifest_sha256     TEXT NOT NULL,
+                            artifact_sha256     TEXT NOT NULL,
+                            feature_schema_hash TEXT NOT NULL,
+                            created_at          TEXT NOT NULL,
+                            promoted_at         TEXT,
+                            oos_f1_macro        REAL,
+                            oos_auc_ovr         REAL,
+                            oos_log_loss        REAL,
+                            description         TEXT NOT NULL DEFAULT '',
+                            metrics_json        TEXT NOT NULL DEFAULT '{}',
+                            config_json         TEXT NOT NULL DEFAULT '{}',
+                            tags_json           TEXT NOT NULL DEFAULT '[]',
+                            UNIQUE (model_type, version_num)
+                        );
+                        INSERT INTO model_versions_new (
+                            version_id, model_type, version_num, track, stage, runtime_format,
+                            opset_version, bundle_dir, manifest_sha256, artifact_sha256,
+                            feature_schema_hash, created_at, promoted_at, oos_f1_macro,
+                            oos_auc_ovr, oos_log_loss, description, metrics_json, config_json, tags_json
+                        )
+                        SELECT
+                            version_id, model_type, version_num, track, stage, runtime_format,
+                            opset_version, bundle_dir, manifest_sha256, artifact_sha256,
+                            feature_schema_hash, created_at, promoted_at, oos_f1_macro,
+                            oos_auc_ovr, oos_log_loss, description, metrics_json, config_json, tags_json
+                        FROM model_versions;
+                        DROP TABLE model_versions;
+                        ALTER TABLE model_versions_new RENAME TO model_versions;
+                        CREATE UNIQUE INDEX IF NOT EXISTS uq_production_per_type
+                            ON model_versions (model_type) WHERE stage = 'production';
+                        CREATE INDEX IF NOT EXISTS idx_model_type_stage
+                            ON model_versions (model_type, stage, created_at DESC);",
+                    )?;
+                    tx.commit()?;
+                    Ok(())
+                })();
+                let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+                rebuild_res?;
+                let fk_violation: Option<String> = conn
+                    .query_row("PRAGMA foreign_key_check", [], |r| r.get(0))
+                    .optional()?;
+                if let Some(tbl) = fk_violation {
+                    return Err(StorageError::Conflict(format!(
+                        "foreign key violation after model_versions migration in table {tbl}"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -860,6 +934,21 @@ impl StateRepo {
             "SELECT version_id, model_type, version_num, track, stage, runtime_format, opset_version, bundle_dir, manifest_sha256, artifact_sha256, feature_schema_hash, created_at, promoted_at, oos_f1_macro, oos_auc_ovr, oos_log_loss, description
              FROM model_versions WHERE model_type = ?1 AND stage = 'production' LIMIT 1",
             params![model_type],
+            map_model_version,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    pub fn get_active_production_model(&self) -> StorageResult<Option<ModelVersion>> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT version_id, model_type, version_num, track, stage, runtime_format, opset_version, bundle_dir, manifest_sha256, artifact_sha256, feature_schema_hash, created_at, promoted_at, oos_f1_macro, oos_auc_ovr, oos_log_loss, description
+             FROM model_versions
+             WHERE track = 'production' AND stage = 'production'
+             ORDER BY COALESCE(promoted_at, created_at) DESC, created_at DESC
+             LIMIT 1",
+            [],
             map_model_version,
         )
         .optional()
@@ -1577,5 +1666,91 @@ mod tests {
 
         let all_rows = snap.research_oos_rows(None).unwrap();
         assert_eq!(all_rows.len(), 2);
+    }
+
+    #[test]
+    fn migrates_legacy_model_versions_to_allow_neural_and_picks_latest_active() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_state.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE model_version_seq (model_type TEXT PRIMARY KEY, next_num INTEGER NOT NULL DEFAULT 1);
+             CREATE TABLE model_versions (
+               version_id TEXT PRIMARY KEY,
+               model_type TEXT NOT NULL CHECK (model_type IN ('xgboost', 'lightgbm', 'ensemble', 'autoencoder')),
+               version_num INTEGER NOT NULL,
+               track TEXT NOT NULL DEFAULT 'production' CHECK (track IN ('production', 'research')),
+               stage TEXT NOT NULL DEFAULT 'staging' CHECK (stage IN ('staging', 'production', 'archived', 'rejected')),
+               runtime_format TEXT NOT NULL DEFAULT 'onnx' CHECK (runtime_format IN ('onnx', 'pkl_legacy')),
+               opset_version INTEGER NOT NULL,
+               bundle_dir TEXT NOT NULL,
+               manifest_sha256 TEXT NOT NULL,
+               artifact_sha256 TEXT NOT NULL,
+               feature_schema_hash TEXT NOT NULL,
+               created_at TEXT NOT NULL,
+               promoted_at TEXT,
+               oos_f1_macro REAL,
+               oos_auc_ovr REAL,
+               oos_log_loss REAL,
+               description TEXT NOT NULL DEFAULT '',
+               metrics_json TEXT NOT NULL DEFAULT '{}',
+               config_json TEXT NOT NULL DEFAULT '{}',
+               tags_json TEXT NOT NULL DEFAULT '[]',
+               UNIQUE (model_type, version_num)
+             );
+             CREATE TABLE promotion_audit_log (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               version_id TEXT NOT NULL REFERENCES model_versions(version_id),
+               from_stage TEXT, to_stage TEXT NOT NULL, actor TEXT NOT NULL,
+               reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+             );
+             INSERT INTO model_versions VALUES (
+               'xgboost_v001','xgboost',1,'production','production','onnx',15,
+               'models/xgboost_v001','a','b','c','2026-01-01T00:00:00Z','2026-01-01T01:00:00Z',
+               0.42,0.64,0.98,'legacy xgb','{}','{}','[]'
+             );
+             INSERT INTO promotion_audit_log (version_id, from_stage, to_stage, actor, reason, created_at)
+             VALUES ('xgboost_v001', 'staging', 'production', 'init', 'seed', '2026-01-01T01:00:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let repo = StateRepo::new(db_path);
+        repo.migrate().unwrap();
+        // Calling migrate twice must stay idempotent
+        repo.migrate().unwrap();
+
+        assert!(repo.get_model("xgboost_v001").unwrap().is_some());
+        assert_eq!(
+            repo.get_active_production_model().unwrap().unwrap().version_id,
+            "xgboost_v001"
+        );
+
+        let neural = ModelVersion {
+            version_id: "neural_v001".into(),
+            model_type: "neural".into(),
+            version_num: 1,
+            track: ModelTrack::Production,
+            stage: "staging".into(),
+            runtime_format: "onnx".into(),
+            opset_version: 15,
+            bundle_dir: "models/neural_v001".into(),
+            manifest_sha256: "d".repeat(64),
+            artifact_sha256: "e".repeat(64),
+            feature_schema_hash: "f".repeat(64),
+            created_at: "2026-01-02T00:00:00Z".into(),
+            promoted_at: None,
+            oos_f1_macro: Some(0.46),
+            oos_auc_ovr: Some(0.67),
+            oos_log_loss: Some(0.92),
+            description: "kaggle hybrid net".into(),
+        };
+        repo.insert_model_for_test(&neural).unwrap();
+        repo.promote_model("neural_v001", "qa", "beats xgb").unwrap();
+        assert_eq!(
+            repo.get_active_production_model().unwrap().unwrap().version_id,
+            "neural_v001"
+        );
     }
 }

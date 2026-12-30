@@ -321,8 +321,7 @@ impl FoliumApp {
                 return Some(m.clone());
             }
         }
-        let rec = self.state.get_production_model("xgboost").ok().flatten()
-            .or_else(|| self.state.get_production_model("lightgbm").ok().flatten())?;
+        let rec = self.state.get_active_production_model().ok().flatten()?;
         match ProductionModel::load_verified(&rec, &self.config.artifacts_dir, false) {
             Ok(loaded) => {
                 let arc = Arc::new(loaded);
@@ -345,10 +344,9 @@ impl FoliumApp {
         };
         let prod_model = self
             .state
-            .get_production_model("xgboost")
+            .get_active_production_model()
             .ok()
             .flatten()
-            .or_else(|| self.state.get_production_model("lightgbm").ok().flatten())
             .map(|m| m.version_id);
         let (label, open, clock) = jats_session_status(Utc::now());
         HealthStatus {
@@ -811,30 +809,31 @@ impl FoliumApp {
                     .collect();
                 (mapped, name)
             } else {
+                let active_model = self.state.get_active_production_model().ok().flatten();
                 let candidate_id = req
                     .model_id
                     .clone()
-                    .or_else(|| {
-                        self.state
-                            .get_production_model("xgboost")
-                            .ok()
-                            .flatten()
-                            .map(|m| m.version_id)
-                    })
-                    .or_else(|| {
-                        self.state
-                            .get_production_model("lightgbm")
-                            .ok()
-                            .flatten()
-                            .map(|m| m.version_id)
-                    })
+                    .or_else(|| active_model.as_ref().map(|m| m.version_id.clone()))
                     .unwrap_or_else(|| "xgboost_v001".to_string());
                 let parquet_path = self
-                    .config
-                    .artifacts_dir
-                    .join("models")
-                    .join(&candidate_id)
-                    .join("oos_predictions.parquet");
+                    .state
+                    .get_model(&candidate_id)
+                    .ok()
+                    .flatten()
+                    .map(|m| {
+                        self.config
+                            .artifacts_dir
+                            .join(&m.bundle_dir)
+                            .join("oos_predictions.parquet")
+                    })
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| {
+                        self.config
+                            .artifacts_dir
+                            .join("models")
+                            .join(&candidate_id)
+                            .join("oos_predictions.parquet")
+                    });
                 if parquet_path.is_file() {
                     let rows = load_oos_parquet(&parquet_path).map_err(|e| {
                         AppError::Rejected(format!("failed to load OOS parquet: {e}"))
@@ -883,25 +882,61 @@ impl FoliumApp {
             "20-bar causal price momentum over top 25 tickers",
         ));
 
-        // 2 & 3. Production parquet models
+        // 2. Dynamically discover registered production models, with legacy fallback entries
+        let mut prod_candidates: Vec<(String, String, std::path::PathBuf)> = Vec::new();
+        let mut seen_ids: Vec<String> = Vec::new();
+        let mut reg_prod: Vec<ModelVersion> = self
+            .state
+            .list_models()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.track == ModelTrack::Production)
+            .collect();
+        reg_prod.sort_by(|a, b| a.version_id.cmp(&b.version_id));
+        for m in reg_prod {
+            let primary = self
+                .config
+                .artifacts_dir
+                .join(&m.bundle_dir)
+                .join("oos_predictions.parquet");
+            let p = if primary.is_file() {
+                primary
+            } else {
+                self.config
+                    .artifacts_dir
+                    .join("models")
+                    .join(&m.version_id)
+                    .join("oos_predictions.parquet")
+            };
+            let label = format!("{} (Prod)", Self::humanize_model_label(&m.version_id));
+            seen_ids.push(m.version_id.clone());
+            prod_candidates.push((m.version_id, label, p));
+        }
         for (id, label) in [
             ("xgboost_v001", "XGBoost v001 (Prod)"),
             ("lightgbm_v001", "LightGBM v001 (Prod)"),
         ] {
-            let p = self
-                .config
-                .artifacts_dir
-                .join("models")
-                .join(id)
-                .join("oos_predictions.parquet");
+            if !seen_ids.iter().any(|s| s == id) {
+                prod_candidates.push((
+                    id.to_string(),
+                    label.to_string(),
+                    self.config
+                        .artifacts_dir
+                        .join("models")
+                        .join(id)
+                        .join("oos_predictions.parquet"),
+                ));
+            }
+        }
+        for (id, label, p) in prod_candidates {
             if p.is_file() {
                 match load_oos_parquet(&p) {
                     Ok(rows) if !rows.is_empty() => {
                         let bars = self.load_bars_for_oos(&rows);
                         let rep = replay_oos_predictions(&bars, &rows, &cfg, 0.45);
                         entries.push(report_to_arena_entry(
-                            id,
-                            label,
+                            &id,
+                            &label,
                             "production",
                             true,
                             &rep,
@@ -909,39 +944,44 @@ impl FoliumApp {
                         ));
                     }
                     Ok(_) => entries.push(unavailable_arena_entry(
-                        id,
-                        label,
+                        &id,
+                        &label,
                         "production",
                         "oos_predictions.parquet has 0 rows",
                     )),
                     Err(e) => entries.push(unavailable_arena_entry(
-                        id,
-                        label,
+                        &id,
+                        &label,
                         "production",
                         &format!("Failed to read OOS parquet: {e}"),
                     )),
                 }
             } else {
                 entries.push(unavailable_arena_entry(
-                    id,
-                    label,
+                    &id,
+                    &label,
                     "production",
                     &format!("Artifact not found: {}", p.display()),
                 ));
             }
         }
 
-        // 4. Research model from snapshot
+        // 3. Research model from snapshot
         let meta = self.snapshot_meta()?;
         let res_id = meta
             .active_research_model_id
             .clone()
             .unwrap_or_else(|| "idx_multimodal_lgbm_v1".to_string());
+        let res_label = if res_id == "idx_multimodal_lgbm_v1" {
+            "IDX Multimodal LGBM (Research)".to_string()
+        } else {
+            format!("{res_id} (Research)")
+        };
         let res_rows = self.snapshot.research_oos_rows(Some(&res_id))?;
         if res_rows.is_empty() {
             entries.push(unavailable_arena_entry(
                 &res_id,
-                "IDX Multimodal LGBM (Research)",
+                &res_label,
                 "research",
                 "No research_oos_replay rows in folium_snapshot.db",
             ));
@@ -962,7 +1002,7 @@ impl FoliumApp {
             let rep = replay_oos_predictions(&bars, &mapped, &cfg, 0.45);
             entries.push(report_to_arena_entry(
                 &res_id,
-                "IDX Multimodal LGBM (Research)",
+                &res_label,
                 "research",
                 true,
                 &rep,
@@ -972,6 +1012,33 @@ impl FoliumApp {
 
         Ok(entries)
     }
+
+    fn humanize_model_label(version_id: &str) -> String {
+    let mut parts = version_id.split('_');
+    let Some(first) = parts.next() else {
+        return version_id.to_string();
+    };
+    let head = match first {
+        "xgboost" => "XGBoost".to_string(),
+        "lightgbm" => "LightGBM".to_string(),
+        "neural" => "Neural".to_string(),
+        "ensemble" => "Ensemble".to_string(),
+        "autoencoder" => "Autoencoder".to_string(),
+        other => {
+            let mut ch = other.chars();
+            match ch.next() {
+                Some(c) => c.to_uppercase().collect::<String>() + ch.as_str(),
+                None => String::new(),
+            }
+        }
+    };
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        head
+    } else {
+        format!("{head} {}", rest.join(" "))
+    }
+}
 
     pub fn export_ledger_csv(&self) -> AppResult<String> {
         let entries = self.state.load_ledger_entries("paper_default")?;

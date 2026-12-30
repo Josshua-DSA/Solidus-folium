@@ -209,3 +209,63 @@ fn load_real_xgboost_oos_parquet_if_present() {
     assert!(!rows.is_empty());
     assert!(rows[0].p_profit.is_finite());
 }
+
+#[test]
+fn arena_and_health_pick_up_promoted_neural_model() {
+    let real_oos = repo_root()
+        .join("artifacts")
+        .join("models")
+        .join("xgboost_v001")
+        .join("oos_predictions.parquet");
+    if !real_oos.is_file() {
+        return;
+    }
+
+    let dir = tempdir().unwrap();
+    let cfg = FoliumConfig::load_from_home(dir.path());
+    let app = FoliumApp::new(cfg).unwrap();
+    app.market.migrate().unwrap();
+    app.market
+        .save_prices("BBCA.JK", &make_bars("BBCA.JK", 35))
+        .unwrap();
+
+    let neural_dir = dir.path().join("artifacts").join("models").join("neural_v001");
+    std::fs::create_dir_all(&neural_dir).unwrap();
+    std::fs::copy(&real_oos, neural_dir.join("oos_predictions.parquet")).unwrap();
+
+    app.state
+        .insert_model_for_test(&folium_domain::ModelVersion {
+            version_id: "neural_v001".into(),
+            model_type: "neural".into(),
+            version_num: 1,
+            track: folium_domain::ModelTrack::Production,
+            stage: "staging".into(),
+            runtime_format: "onnx".into(),
+            opset_version: 15,
+            bundle_dir: "models/neural_v001".into(),
+            manifest_sha256: "a".repeat(64),
+            artifact_sha256: "b".repeat(64),
+            feature_schema_hash: "c".repeat(64),
+            created_at: "2026-12-30T00:00:00Z".into(),
+            promoted_at: None,
+            oos_f1_macro: Some(0.46),
+            oos_auc_ovr: Some(0.67),
+            oos_log_loss: Some(0.92),
+            description: "Kaggle hybrid seq-tab neural model".into(),
+        })
+        .unwrap();
+    app.promote_model("neural_v001", "qa", "test neural promotion")
+        .unwrap();
+
+    let health = app.health();
+    assert_eq!(health.prod_model.as_deref(), Some("neural_v001"));
+
+    let arena = app.run_arena().unwrap();
+    let entry = arena
+        .iter()
+        .find(|e| e.strategy_id == "neural_v001")
+        .expect("neural_v001 should appear dynamically in Arena");
+    assert!(entry.available);
+    assert_eq!(entry.track, "production");
+    assert_eq!(entry.label, "Neural v001 (Prod)");
+}

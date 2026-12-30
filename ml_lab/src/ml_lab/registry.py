@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS model_version_seq (
 
 CREATE TABLE IF NOT EXISTS model_versions (
     version_id          TEXT PRIMARY KEY,
-    model_type          TEXT NOT NULL CHECK (model_type IN ('xgboost', 'lightgbm', 'ensemble', 'autoencoder')),
+    model_type          TEXT NOT NULL CHECK (model_type IN ('xgboost', 'lightgbm', 'ensemble', 'autoencoder', 'neural')),
     version_num         INTEGER NOT NULL,
     track               TEXT NOT NULL DEFAULT 'production'
                         CHECK (track IN ('production', 'research')),
@@ -57,6 +57,86 @@ CREATE TABLE IF NOT EXISTS promotion_audit_log (
 """
 
 
+def _migrate_model_versions_if_needed(conn: sqlite3.Connection) -> None:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='model_versions'"
+    ).fetchone()
+    if row is None or not row[0] or "'neural'" in row[0]:
+        return
+    conn.execute("PRAGMA foreign_keys=OFF;")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            CREATE TABLE model_versions_new (
+                version_id          TEXT PRIMARY KEY,
+                model_type          TEXT NOT NULL CHECK (model_type IN ('xgboost', 'lightgbm', 'ensemble', 'autoencoder', 'neural')),
+                version_num         INTEGER NOT NULL,
+                track               TEXT NOT NULL DEFAULT 'production'
+                                    CHECK (track IN ('production', 'research')),
+                stage               TEXT NOT NULL DEFAULT 'staging'
+                                    CHECK (stage IN ('staging', 'production', 'archived', 'rejected')),
+                runtime_format      TEXT NOT NULL DEFAULT 'onnx' CHECK (runtime_format IN ('onnx', 'pkl_legacy')),
+                opset_version       INTEGER NOT NULL,
+                bundle_dir          TEXT NOT NULL,
+                manifest_sha256     TEXT NOT NULL,
+                artifact_sha256     TEXT NOT NULL,
+                feature_schema_hash TEXT NOT NULL,
+                created_at          TEXT NOT NULL,
+                promoted_at         TEXT,
+                oos_f1_macro        REAL,
+                oos_auc_ovr         REAL,
+                oos_log_loss        REAL,
+                description         TEXT NOT NULL DEFAULT '',
+                metrics_json        TEXT NOT NULL DEFAULT '{}',
+                config_json         TEXT NOT NULL DEFAULT '{}',
+                tags_json           TEXT NOT NULL DEFAULT '[]',
+                UNIQUE (model_type, version_num)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO model_versions_new (
+                version_id, model_type, version_num, track, stage, runtime_format,
+                opset_version, bundle_dir, manifest_sha256, artifact_sha256,
+                feature_schema_hash, created_at, promoted_at, oos_f1_macro,
+                oos_auc_ovr, oos_log_loss, description, metrics_json, config_json, tags_json
+            )
+            SELECT
+                version_id, model_type, version_num, track, stage, runtime_format,
+                opset_version, bundle_dir, manifest_sha256, artifact_sha256,
+                feature_schema_hash, created_at, promoted_at, oos_f1_macro,
+                oos_auc_ovr, oos_log_loss, description, metrics_json, config_json, tags_json
+            FROM model_versions
+            """
+        )
+        conn.execute("DROP TABLE model_versions")
+        conn.execute("ALTER TABLE model_versions_new RENAME TO model_versions")
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_production_per_type
+                ON model_versions (model_type) WHERE stage = 'production'
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_model_type_stage
+                ON model_versions (model_type, stage, created_at DESC)
+            """
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON;")
+    fk_err = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if fk_err:
+        raise RuntimeError(f"Foreign key violations after model_versions migration: {fk_err}")
+
+
 def _connect(state_db: pathlib.Path) -> sqlite3.Connection:
     state_db.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(state_db), timeout=30.0, isolation_level=None)
@@ -65,6 +145,7 @@ def _connect(state_db: pathlib.Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=30000;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.executescript(REGISTRY_DDL)
+    _migrate_model_versions_if_needed(conn)
     return conn
 
 
@@ -97,12 +178,17 @@ def register_bundle(
     track: str = "production",
     promote: bool = False,
     actor: str = "ml_lab",
+    runtime_format: str = "onnx",
+    description: str | None = None,
+    tags: list[str] | None = None,
 ) -> None:
     if track not in ("production", "research"):
         raise ValueError(f"Invalid track: {track!r}")
     if promote and track != "production":
         raise PermissionError("Research track models cannot be promoted to production")
 
+    desc = description if description is not None else f"Trained via ml_lab ({model_type}, opset {opset_version})"
+    tags_json = json.dumps(tags if tags is not None else [])
     now = dt.datetime.now(dt.timezone.utc).isoformat()
     conn = _connect(state_db)
     try:
@@ -122,13 +208,14 @@ def register_bundle(
                 opset_version, bundle_dir, manifest_sha256, artifact_sha256,
                 feature_schema_hash, created_at, promoted_at, oos_f1_macro,
                 oos_auc_ovr, oos_log_loss, description, metrics_json, config_json, tags_json
-            ) VALUES (?, ?, ?, ?, 'staging', 'onnx', ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, '[]')
+            ) VALUES (?, ?, ?, ?, 'staging', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 version_id,
                 model_type,
                 version_num,
                 track,
+                runtime_format,
                 opset_version,
                 bundle_rel_dir,
                 manifest_sha256,
@@ -138,9 +225,10 @@ def register_bundle(
                 metrics.get("oos_f1_macro"),
                 metrics.get("oos_auc_ovr"),
                 metrics.get("oos_log_loss"),
-                f"Trained via ml_lab ({model_type}, opset {opset_version})",
+                desc,
                 json.dumps(metrics),
                 json.dumps(config),
+                tags_json,
             ),
         )
         if promote:

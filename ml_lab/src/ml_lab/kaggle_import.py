@@ -282,6 +282,7 @@ def _rebuild_snapshot(
     artifacts_dir: pathlib.Path,
     snapshot_out: pathlib.Path,
     clean_dir: pathlib.Path | None,
+    active_bundle: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     repo_root = pathlib.Path(__file__).resolve().parents[3]
     script_path = repo_root / "scripts" / "build_folium_snapshot.py"
@@ -301,7 +302,14 @@ def _rebuild_snapshot(
                 and (child / "oos_predictions.parquet").is_file()
             ):
                 bundles.append(child)
-    return mod.build_snapshot(snapshot_out, research_bundles=bundles, clean_dir=clean_dir)
+    try:
+        return mod.build_snapshot(snapshot_out, research_bundles=bundles, clean_dir=clean_dir)
+    except ValueError as exc:
+        if active_bundle is not None and "exceeds limit" in str(exc) and len(bundles) > 1:
+            return mod.build_snapshot(
+                snapshot_out, research_bundles=[active_bundle], clean_dir=clean_dir
+            )
+        raise
 
 
 def import_kaggle_bundle(
@@ -510,5 +518,7 @@ def import_kaggle_bundle(
         if rebuild_snapshot:
             repo_root = pathlib.Path(__file__).resolve().parents[3]
             out_snap = snapshot_out or (repo_root / "data" / "folium_snapshot.db")
-            result["snapshot"] = _rebuild_snapshot(artifacts_dir, out_snap, clean_dir)
+            result["snapshot"] = _rebuild_snapshot(
+                artifacts_dir, out_snap, clean_dir, active_bundle=dest_dir
+            )
         return result

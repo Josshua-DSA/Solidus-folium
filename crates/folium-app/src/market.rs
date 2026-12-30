@@ -21,16 +21,18 @@ impl FoliumApp {
 
             let (signal, score_pct, p_l, p_n, p_p, track, model_id) = if let Some(ref m) = model {
                 if let Ok(probs) = m.predict_single(f_last) {
-                    let (sig, sc) = if probs[2] >= probs[0] && probs[2] >= probs[1] {
-                        ("BUY", probs[2] * 100.0)
-                    } else if probs[0] >= probs[1] {
-                        ("SELL", probs[0] * 100.0)
+                    let edge = probs[2] - probs[0];
+                    let sig = if probs[2] >= 0.55 && edge >= 0.05 {
+                        "BUY"
+                    } else if probs[0] >= 0.50 && edge <= -0.05 {
+                        "SELL"
                     } else {
-                        ("HOLD", probs[1] * 100.0)
+                        "HOLD"
                     };
+                    let sc = ((edge as f64) * 50.0 + 50.0).clamp(0.0, 99.9);
                     (
                         sig.to_string(),
-                        sc as f64,
+                        sc,
                         Some(probs[0] as f64),
                         Some(probs[1] as f64),
                         Some(probs[2] as f64),

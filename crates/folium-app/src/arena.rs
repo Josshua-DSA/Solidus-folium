@@ -8,6 +8,8 @@ use folium_domain::{ModelTrack, ModelVersion, OhlcvBar};
 
 use crate::{AppError, AppResult, BacktestRequest, FoliumApp};
 
+const DEFAULT_OOS_THRESHOLD: f64 = 0.55;
+
 impl FoliumApp {
     pub fn run_backtest(&self, cfg: &BacktestConfig) -> AppResult<BacktestReport> {
         let tickers = self.market.get_available_tickers().unwrap_or_default();
@@ -33,7 +35,7 @@ impl FoliumApp {
             return self.run_backtest(&req.config);
         }
         if mode == "oos_replay" || mode == "oos" {
-            let threshold = req.threshold.unwrap_or(0.45);
+            let threshold = req.threshold.unwrap_or(DEFAULT_OOS_THRESHOLD);
             let snap_rows = self.snapshot.research_oos_rows(req.model_id.as_deref())?;
             let (oos_rows, strategy_name) = if !snap_rows.is_empty() {
                 let name = snap_rows[0].model_id.clone();
@@ -175,7 +177,8 @@ impl FoliumApp {
                 match load_oos_parquet(&p) {
                     Ok(rows) if !rows.is_empty() => {
                         let bars = self.load_bars_for_oos(&rows);
-                        let rep = replay_oos_predictions(&bars, &rows, &cfg, 0.45);
+                        let rep =
+                            replay_oos_predictions(&bars, &rows, &cfg, DEFAULT_OOS_THRESHOLD);
                         entries.push(report_to_arena_entry(
                             &id,
                             &label,
@@ -241,7 +244,7 @@ impl FoliumApp {
                 })
                 .collect();
             let bars = self.load_bars_for_oos(&mapped);
-            let rep = replay_oos_predictions(&bars, &mapped, &cfg, 0.45);
+            let rep = replay_oos_predictions(&bars, &mapped, &cfg, DEFAULT_OOS_THRESHOLD);
             entries.push(report_to_arena_entry(
                 &res_id,
                 &res_label,

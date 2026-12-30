@@ -635,8 +635,8 @@ pub fn replay_oos_predictions(
             let held_tickers: Vec<String> = shares_held.keys().cloned().collect();
             for tk in held_tickers {
                 if let Some(p) = pred_map.get(tk.as_str()) {
-                    let bearish = p.p_loss > p.p_profit
-                        || (p.p_profit < threshold * 0.85
+                    let bearish = p.p_loss > p.p_profit + 0.03
+                        || (p.p_profit < threshold * 0.75
                             && p.alpha_z.map(|z| z <= 0.0).unwrap_or(true));
                     if bearish {
                         let held = *shares_held.get(&tk).unwrap_or(&0);
@@ -681,7 +681,7 @@ pub fn replay_oos_predictions(
                 .filter(|p| {
                     !shares_held.contains_key(&p.ticker)
                         && p.p_profit >= threshold
-                        && p.p_profit > p.p_loss
+                        && (p.p_profit - p.p_loss) >= 0.05
                         && p.alpha_z.map(|z| z > 0.0).unwrap_or(true)
                 })
                 .map(|p| {
@@ -1318,5 +1318,50 @@ mod tests {
         assert!(html.contains("#1DB954"));
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn replay_oos_rejects_high_beta_coinflip_and_accepts_conviction_spread() {
+        let mut bars_map = HashMap::new();
+        bars_map.insert("BETA.JK".into(), sample_bars("BETA.JK", 6));
+        bars_map.insert("ALFA.JK".into(), sample_bars("ALFA.JK", 6));
+        let oos = vec![
+            OosPredRow {
+                date: "2026-01-01".into(),
+                ticker: "BETA.JK".into(),
+                fold_id: 0,
+                p_loss: 0.48,
+                p_neutral: 0.04,
+                p_profit: 0.48,
+                alpha_z: None,
+            },
+            OosPredRow {
+                date: "2026-01-02".into(),
+                ticker: "BETA.JK".into(),
+                fold_id: 0,
+                p_loss: 0.45,
+                p_neutral: 0.07,
+                p_profit: 0.48,
+                alpha_z: None,
+            },
+            OosPredRow {
+                date: "2026-01-03".into(),
+                ticker: "ALFA.JK".into(),
+                fold_id: 0,
+                p_loss: 0.18,
+                p_neutral: 0.20,
+                p_profit: 0.62,
+                alpha_z: None,
+            },
+        ];
+        // Both thresholds reject high-beta coin-flip/thin-spread rows while accepting conviction spread.
+        let rep = replay_oos_predictions(&bars_map, &oos, &BacktestConfig::default(), 0.55);
+        assert_eq!(rep.metrics.n_trades, 1);
+        assert_eq!(rep.trades[0].ticker, "ALFA.JK");
+        assert_eq!(rep.trades[0].side, "BUY");
+
+        let rep_45 = replay_oos_predictions(&bars_map, &oos, &BacktestConfig::default(), 0.45);
+        assert_eq!(rep_45.metrics.n_trades, 1);
+        assert_eq!(rep_45.trades[0].ticker, "ALFA.JK");
     }
 }

@@ -1,67 +1,51 @@
 # =============================================================================
-# QUANT TRADING IDX v7 — Multi-stage Dockerfile
+# Folium Terminal v2 - 3-stage Docker build (Svelte 5 + Rust + slim runtime)
 # =============================================================================
 
-# --- Stage 1: Build Dependencies ---
-FROM python:3.11-slim-bookworm AS builder
+# --- Stage 1: Build Svelte 5 Web UI ---
+FROM node:22-slim AS web-builder
 
-WORKDIR /build
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
 
-# Install build tools for native extensions (e.g. C++ compiler for LightGBM/XGBoost if needed)
+# --- Stage 2: Build Rust CLI / Server / TUI binary ---
+FROM rust:1.85-bookworm AS rust-builder
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
+COPY --from=web-builder /web/dist ./web/dist
+RUN cargo build --release -p folium-cli --locked
+
+# --- Stage 3: Minimal non-root runtime ---
+FROM debian:bookworm-slim AS runner
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    curl \
-    git \
+    ca-certificates \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements & install dependencies into wheels
-COPY requirements.txt pyproject.toml ./
-RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
-    pip wheel --no-cache-dir --wheel-dir /build/wheels -r requirements.txt pytest pytest-cov
-
-# --- Stage 2: Runtime Image ---
-FROM python:3.11-slim-bookworm AS runner
+RUN groupadd -g 1000 folium && \
+    useradd -u 1000 -g folium -m -s /bin/bash folium
 
 WORKDIR /app
+COPY --from=rust-builder /src/target/release/folium /usr/local/bin/folium
+COPY config/ ./config/
 
-# Install runtime C libraries needed by LightGBM & Rich terminal
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgomp1 \
-    curl \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /app/data /app/artifacts && \
+    chown -R folium:folium /app
 
-# Copy pre-built wheels from builder stage
-COPY --from=builder /build/wheels /wheels
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir /wheels/* && \
-    rm -rf /wheels
+USER folium
 
-# Environment variables for terminal color, UTF-8, and Python behavior
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONPATH=/app \
-    TERM=xterm-256color \
+ENV TERM=xterm-256color \
     COLORTERM=truecolor \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
-# Create non-root user for security
-RUN groupadd -g 1000 quantuser && \
-    useradd -u 1000 -g quantuser -m -s /bin/bash quantuser
-
-# Copy application source code
-COPY . /app
-
-# Create persistent directories and set ownership
-RUN mkdir -p /app/data /app/outputs/logs /app/outputs/backtest_results /app/outputs/models /app/.cache && \
-    chown -R quantuser:quantuser /app
-
-USER quantuser
-
-# Default port for FastAPI Web API
+# folium daemon binds 127.0.0.1:8000 (local-only ephemeral token bootstrap)
 EXPOSE 8000
 
-# Default command: launch interactive master selector main.py
-CMD ["python", "main.py"]
+CMD ["folium", "daemon", "--port", "8000"]

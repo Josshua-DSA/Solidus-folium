@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "folium-ml-lab"
+version = "0.1.0"
+description = "Isolated Python/Jupyter ML research & ONNX export lab for Folium Terminal"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "polars>=1.0",
+    "pyarrow>=15.0",
+    "scikit-learn>=1.4",
+    "xgboost>=2.0",
+    "lightgbm>=4.0",
+    "onnx>=1.16",
+    "onnxmltools>=1.12",
+    "skl2onnx>=1.16",
+    "onnxruntime>=1.18",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+torch = ["torch>=2.3"]
+notebooks = ["jupyterlab>=4.2", "matplotlib>=3.8"]
+
+[project.scripts]
+folium-ml = "ml_lab.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ml_lab"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

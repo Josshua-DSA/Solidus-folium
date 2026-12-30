@@ -331,7 +331,15 @@ def _load_and_validate_research_bundles(
                 f"Research bundle {model_id!r} missing required columns: {sorted(missing_cols)}"
             )
 
-        df = df.with_columns(pl.col("date").cast(pl.Date))
+        date_dtype = df.schema["date"]
+        if date_dtype in (pl.String, pl.Categorical):
+            df = df.with_columns(
+                pl.col("date").cast(pl.String).str.slice(0, 10).str.to_date("%Y-%m-%d", strict=True)
+            )
+        elif isinstance(date_dtype, pl.Datetime):
+            df = df.with_columns(pl.col("date").dt.date())
+        else:
+            df = df.with_columns(pl.col("date").cast(pl.Date))
         if df.height > 0:
             max_date = df["date"].max()
             if max_date is not None and max_date > cutoff_dt:

@@ -1,1 +1,0 @@
-# Frontend GUI Components Package

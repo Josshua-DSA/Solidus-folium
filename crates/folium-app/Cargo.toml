@@ -1,0 +1,24 @@
+[package]
+name = "folium-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+folium-domain.workspace = true
+folium-storage.workspace = true
+folium-features.workspace = true
+folium-ml.workspace = true
+folium-market-feed.workspace = true
+folium-risk.workspace = true
+folium-execution.workspace = true
+folium-backtest.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

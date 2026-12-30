@@ -1,0 +1,23 @@
+[package]
+name = "folium-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "folium"
+path = "src/main.rs"
+
+[dependencies]
+folium-domain.workspace = true
+folium-app.workspace = true
+folium-server.workspace = true
+folium-tui.workspace = true
+folium-backtest.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true
+open.workspace = true
+anyhow.workspace = true

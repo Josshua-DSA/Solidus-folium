@@ -1,0 +1,223 @@
+use std::collections::HashMap;
+
+use folium_domain::{
+    round_half_even_i64, validate_idx_quantity, validate_idx_tick_sen, DomainError, LedgerEntry,
+    Side,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ExecutionError {
+    #[error("domain error: {0}")]
+    Domain(#[from] DomainError),
+    #[error("storage error: {0}")]
+    Storage(#[from] folium_storage::StorageError),
+    #[error("live broker execution is disabled in this release")]
+    LiveDisabled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CostBreakdown {
+    pub execution_price_sen: i64,
+    pub notional_sen: i64,
+    pub commission_sen: i64,
+    pub tax_sen: i64,
+    pub levy_sen: i64,
+    /// Audit-only attribution; already embedded inside execution_price_sen.
+    pub slippage_sen: i64,
+    pub cash_impact_sen: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransactionCostModel {
+    pub commission_buy_pct: f64,
+    pub commission_sell_pct: f64,
+    pub sell_tax_pct: f64,
+    pub bei_levy_pct: f64,
+    pub slippage_pct: f64,
+}
+
+impl Default for TransactionCostModel {
+    fn default() -> Self {
+        Self {
+            commission_buy_pct: 0.0015,
+            commission_sell_pct: 0.0015,
+            sell_tax_pct: 0.0010,
+            bei_levy_pct: 0.00043,
+            slippage_pct: 0.0005,
+        }
+    }
+}
+
+impl TransactionCostModel {
+    /// Single-slippage accounting contract:
+    /// execution_price_sen embeds slippage; slippage_sen is audit-only.
+    pub fn compute(
+        &self,
+        side: Side,
+        quantity_shares: i64,
+        requested_price_sen: i64,
+    ) -> Result<CostBreakdown, ExecutionError> {
+        validate_idx_quantity(quantity_shares)?;
+        validate_idx_tick_sen(requested_price_sen)?;
+
+        let slip_mult = match side {
+            Side::Buy => 1.0 + self.slippage_pct,
+            Side::Sell => 1.0 - self.slippage_pct,
+        };
+        let execution_price_sen = round_half_even_i64((requested_price_sen as f64) * slip_mult);
+        let notional_sen = execution_price_sen.saturating_mul(quantity_shares);
+        let slippage_sen =
+            (execution_price_sen - requested_price_sen).abs().saturating_mul(quantity_shares);
+
+        let (commission_sen, tax_sen, levy_sen, cash_impact_sen) = match side {
+            Side::Buy => {
+                let comm = round_half_even_i64((notional_sen as f64) * self.commission_buy_pct);
+                (comm, 0, 0, -(notional_sen + comm))
+            }
+            Side::Sell => {
+                let comm = round_half_even_i64((notional_sen as f64) * self.commission_sell_pct);
+                let tax = round_half_even_i64((notional_sen as f64) * self.sell_tax_pct);
+                let levy = round_half_even_i64((notional_sen as f64) * self.bei_levy_pct);
+                (comm, tax, levy, notional_sen - comm - tax - levy)
+            }
+        };
+
+        Ok(CostBreakdown {
+            execution_price_sen,
+            notional_sen,
+            commission_sen,
+            tax_sen,
+            levy_sen,
+            slippage_sen,
+            cash_impact_sen,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayedPosition {
+    pub ticker: String,
+    pub shares: i64,
+    pub avg_price_sen: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReplayedAccountState {
+    pub cash_sen: i64,
+    pub realized_pnl_sen: i64,
+    pub positions: HashMap<String, ReplayedPosition>,
+}
+
+/// Pure deterministic replay of append-only ledger entries in seq order.
+pub fn replay_ledger(entries: &[LedgerEntry]) -> ReplayedAccountState {
+    let mut state = ReplayedAccountState::default();
+    for e in entries {
+        state.cash_sen = state.cash_sen.saturating_add(e.cash_delta_sen);
+        if e.shares_delta == 0 {
+            continue;
+        }
+        let Some(ref ticker) = e.ticker else {
+            continue;
+        };
+        let unit_px = e.unit_price_sen.unwrap_or(0);
+        if e.shares_delta > 0 {
+            let entry = state.positions.entry(ticker.clone()).or_insert(ReplayedPosition {
+                ticker: ticker.clone(),
+                shares: 0,
+                avg_price_sen: 0,
+            });
+            let old_cost = (entry.shares as i128) * (entry.avg_price_sen as i128);
+            let add_cost = (e.shares_delta as i128) * (unit_px as i128);
+            let new_shares = entry.shares + e.shares_delta;
+            entry.avg_price_sen = if new_shares > 0 {
+                ((old_cost + add_cost) / (new_shares as i128)) as i64
+            } else {
+                0
+            };
+            entry.shares = new_shares;
+        } else {
+            let sell_qty = -e.shares_delta;
+            if let Some(pos) = state.positions.get_mut(ticker) {
+                let pnl = (unit_px - pos.avg_price_sen).saturating_mul(sell_qty.min(pos.shares));
+                state.realized_pnl_sen = state.realized_pnl_sen.saturating_add(pnl);
+                pos.shares -= sell_qty;
+                if pos.shares <= 0 {
+                    state.positions.remove(ticker);
+                }
+            }
+        }
+    }
+    state
+}
+
+pub trait BrokerAdapter: Send + Sync {
+    fn mode(&self) -> &'static str;
+    fn preview_cost(
+        &self,
+        side: Side,
+        quantity_shares: i64,
+        requested_price_sen: i64,
+    ) -> Result<CostBreakdown, ExecutionError>;
+}
+
+pub struct PaperBrokerAdapter {
+    pub cost_model: TransactionCostModel,
+}
+
+impl BrokerAdapter for PaperBrokerAdapter {
+    fn mode(&self) -> &'static str {
+        "PAPER"
+    }
+
+    fn preview_cost(
+        &self,
+        side: Side,
+        quantity_shares: i64,
+        requested_price_sen: i64,
+    ) -> Result<CostBreakdown, ExecutionError> {
+        self.cost_model.compute(side, quantity_shares, requested_price_sen)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folium_domain::SEN_PER_IDR;
+
+    #[test]
+    fn single_slippage_accounting_contract() {
+        let model = TransactionCostModel::default();
+        let cb = model.compute(Side::Buy, 100, 10_000 * SEN_PER_IDR).unwrap();
+        assert_eq!(cb.execution_price_sen, 10_005 * SEN_PER_IDR);
+        // cash_impact = -(notional_at_exec + comm), NEVER subtracts slippage_sen a second time
+        assert_eq!(cb.cash_impact_sen, -(cb.notional_sen + cb.commission_sen));
+        assert!(cb.slippage_sen > 0);
+    }
+
+    #[test]
+    fn replay_ledger_handles_buy_and_partial_sell() {
+        let entries = vec![
+            LedgerEntry {
+                seq: 1, entry_id: "1".into(), account_id: "a".into(), fill_id: None,
+                entry_type: "DEPOSIT".into(), ticker: None, shares_delta: 0,
+                cash_delta_sen: 10_000_000 * SEN_PER_IDR, unit_price_sen: None, notes: "".into(), created_at: "".into(),
+            },
+            LedgerEntry {
+                seq: 2, entry_id: "2".into(), account_id: "a".into(), fill_id: None,
+                entry_type: "BUY_NOTIONAL".into(), ticker: Some("BBCA.JK".into()), shares_delta: 200,
+                cash_delta_sen: -1_800_000 * SEN_PER_IDR, unit_price_sen: Some(9_000 * SEN_PER_IDR), notes: "".into(), created_at: "".into(),
+            },
+            LedgerEntry {
+                seq: 3, entry_id: "3".into(), account_id: "a".into(), fill_id: None,
+                entry_type: "SELL_PROCEEDS".into(), ticker: Some("BBCA.JK".into()), shares_delta: -100,
+                cash_delta_sen: 950_000 * SEN_PER_IDR, unit_price_sen: Some(9_500 * SEN_PER_IDR), notes: "".into(), created_at: "".into(),
+            },
+        ];
+        let st = replay_ledger(&entries);
+        assert_eq!(st.cash_sen, 9_150_000 * SEN_PER_IDR);
+        assert_eq!(st.positions["BBCA.JK"].shares, 100);
+        assert_eq!(st.realized_pnl_sen, 50_000 * SEN_PER_IDR);
+    }
+}

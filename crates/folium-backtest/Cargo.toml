@@ -1,0 +1,18 @@
+[package]
+name = "folium-backtest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+folium-domain.workspace = true
+folium-features.workspace = true
+folium-execution.workspace = true
+arrow.workspace = true
+parquet.workspace = true
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

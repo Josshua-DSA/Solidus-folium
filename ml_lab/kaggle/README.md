@@ -11,6 +11,7 @@ Clean, zero-leakage 4-phase workflow for training multi-architecture PyTorch Dee
    - **Track 1 (Live Drop-in Production ONNX `[batch, 29]`):** `01_idx_production_dl_onnx.ipynb` (`neural_v002`, 3-arch ensemble: Conv+GRU, Dilated TCN, explicit dot-product Self-Attention + GRN; auto-installs `onnx` and `onnxruntime` in Cell 0 if missing) -> outputs `/kaggle/working/neural_v002_bundle.zip`
    - **Track 2 (Multimodal 60-Bar Sequence Research):** `02_idx_multimodal_sequence_research.ipynb` (`idx_multimodal_dl_v2`, 2-arch ensemble: Conv+GRU+Attn, Dilated TCN+Transformer with cross-modal gated fusion; no extra pip installs needed) -> outputs `/kaggle/working/idx_multimodal_dl_v2_bundle.zip`
    - **Track 3 (Pretrained Chronos-Bolt TSFM + Cross-Stock Alpha Transformer):** `03_idx_tsfm_cross_stock_alpha.ipynb` (`idx_tsfm_master_v2`, `amazon/chronos-bolt-small` 48M pretrained backbone + 3-member Cross-Stock Transformer/Mixer ensemble with volatility-adjusted `excess_ret / vol_20d` ListNet + Pearson IC loss and `p_profit - p_loss` `alpha_z` export; Internet On, auto-installs `chronos-forecasting`, use `GPU P100`, ~25-45 min) -> outputs `/kaggle/working/idx_tsfm_master_v2_bundle.zip`
+   - **Track 4 (Foundation Multimodal v2.0.0 Production ONNX, ~30 MB FP32):** `04_idx_foundation_v3_onnx.ipynb` (`neural_v003`, dual-input `seq_in [batch, 120, 12]` + `tab_in [batch, 48]`, `FEATURE_SCHEMA_HASH_V2 = a8900c1c0004c6529b5c9e8a28042d579bdfe6b63dfe033f804be4894002754e`, 5 heterogeneous backbones `MultiScalePatchTST` + `ModernTCN` + `ConvBiGRUAttn` + `TFTGatedFusion` + `SAE_ResMixer` + Stage-2 `RegimeMetaGater`, Profile A High-WR `+1.5 ATR14 TP / -3.0 ATR14 SL` 10D + `min_breadth_50d = 0.45`, strict expanding 4-fold walk-forward, entry-only `ADV20 >= Rp 1B/day` & `close_adj >= 200`; attach `folium-idx-alpha`, `folium-us-sp500-survfree`, and optional `folium-cross-asset-macro-fx`; use `GPU T4 x2` ~75-105 min or `GPU P100` ~115-150 min) -> outputs `/kaggle/working/neural_v003_foundation_bundle.zip`
 3. **Download the `.zip` artifact bundle** from Kaggle Output (place in `ml_lab/`).
 4. **Validate & Import via the fail-closed CLI gate:**
 
@@ -26,6 +27,9 @@ ml_lab/.venv/bin/folium-ml import-kaggle ml_lab/idx_multimodal_dl_v2_bundle.zip 
 
 # Track 3 (pretrained Chronos-Bolt + Cross-Stock Transformer research replay)
 ml_lab/.venv/bin/folium-ml import-kaggle ml_lab/idx_tsfm_master_v2_bundle.zip --rebuild-snapshot
+
+# Track 4 (v2.0.0 dual-input ~30 MB FP32 ONNX production model, stage first)
+ml_lab/.venv/bin/folium-ml import-kaggle ml_lab/neural_v003_foundation_bundle.zip
 ```
 
 > Research-track bundles are always blocked from live order execution and promotion (`403 / ResearchTrackBlocked`).

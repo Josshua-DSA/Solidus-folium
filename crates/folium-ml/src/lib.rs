@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use folium_domain::{ModelTrack, ModelVersion};
-use folium_features::{FEATURE_COUNT, FEATURE_SCHEMA_HASH};
+use folium_features::{v2, FeatureContract, FEATURE_COUNT};
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
@@ -53,7 +53,12 @@ pub struct Manifest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ManifestRuntime {
+    #[serde(default)]
     pub input_name: String,
+    #[serde(default)]
+    pub seq_input_name: Option<String>,
+    #[serde(default)]
+    pub tab_input_name: Option<String>,
     pub opset_version: i64,
 }
 
@@ -89,9 +94,21 @@ struct GoldenFile {
 
 #[derive(Debug, Deserialize)]
 struct GoldenVector {
+    #[serde(default)]
     input: Vec<f32>,
+    #[serde(default)]
+    seq_in: Vec<Vec<f32>>,
+    #[serde(default)]
+    tab_in: Vec<f32>,
     expected_probabilities: Vec<f32>,
     expected_label: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct V2Prediction {
+    pub probabilities: [f32; 3],
+    pub meta_confidence: Option<f32>,
+    pub uncertainty: Option<f32>,
 }
 
 static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
@@ -166,11 +183,18 @@ pub struct ProductionModel {
     pub version_id: String,
     pub model_type: String,
     pub opset_version: i64,
+    contract: FeatureContract,
     input_name: String,
+    seq_input_name: String,
+    tab_input_name: String,
     session: Mutex<Session>,
 }
 
 impl ProductionModel {
+    pub fn contract(&self) -> FeatureContract {
+        self.contract
+    }
+
     /// Fail-closed load gate enforcing track==production, stage==production,
     /// SHA-256 checksums, canonical feature_schema_hash, and golden vector parity.
     pub fn load_verified(
@@ -203,12 +227,16 @@ impl ProductionModel {
         if manifest.track != "production" {
             return Err(MlError::ResearchTrackBlocked(manifest.version_id));
         }
-        if manifest.feature_contract.feature_schema_hash != FEATURE_SCHEMA_HASH {
-            return Err(MlError::SchemaHashMismatch {
-                expected: FEATURE_SCHEMA_HASH.to_string(),
-                actual: manifest.feature_contract.feature_schema_hash,
-            });
-        }
+        let contract =
+            FeatureContract::from_schema_hash(&manifest.feature_contract.feature_schema_hash)
+                .ok_or_else(|| MlError::SchemaHashMismatch {
+                    expected: format!(
+                        "{} | {}",
+                        FeatureContract::V1Flat29.schema_hash(),
+                        FeatureContract::V2Foundation.schema_hash()
+                    ),
+                    actual: manifest.feature_contract.feature_schema_hash.clone(),
+                })?;
 
         let onnx_path = bundle_dir.join(&manifest.artifacts.model.path);
         let actual_onnx_sha = sha256_file(&onnx_path)?;
@@ -231,12 +259,30 @@ impl ProductionModel {
         }
 
         let golden: GoldenFile = serde_json::from_str(&std::fs::read_to_string(&golden_path)?)?;
-        if golden.feature_schema_hash != FEATURE_SCHEMA_HASH {
+        if golden.feature_schema_hash != manifest.feature_contract.feature_schema_hash {
             return Err(MlError::SchemaHashMismatch {
-                expected: FEATURE_SCHEMA_HASH.to_string(),
+                expected: manifest.feature_contract.feature_schema_hash.clone(),
                 actual: golden.feature_schema_hash,
             });
         }
+        if golden.vectors.is_empty() {
+            return Err(MlError::Inference(
+                "golden_vectors.json must contain at least 1 vector".to_string(),
+            ));
+        }
+
+        let seq_input_name = manifest
+            .runtime
+            .seq_input_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "seq_in".to_string());
+        let tab_input_name = manifest
+            .runtime
+            .tab_input_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "tab_in".to_string());
 
         let env = ensure_ort_initialized(artifacts_dir)?;
         let mut session = Session::builder(env)
@@ -247,17 +293,62 @@ impl ProductionModel {
         // Run startup golden vector verification
         let mut max_diff = 0.0_f32;
         for vec_item in &golden.vectors {
-            if vec_item.input.len() != FEATURE_COUNT || vec_item.expected_probabilities.len() != 3 {
+            if vec_item.expected_probabilities.len() != 3 {
                 return Err(MlError::Inference("invalid golden vector shape".to_string()));
             }
-            let probs = run_session_batch(
-                &mut session,
-                &manifest.runtime.input_name,
-                &vec_item.input,
-                1,
-            )?;
+            let probs = match contract {
+                FeatureContract::V1Flat29 => {
+                    if vec_item.input.len() != FEATURE_COUNT {
+                        return Err(MlError::Inference("invalid golden vector shape".to_string()));
+                    }
+                    let out = run_session_batch(
+                        &mut session,
+                        &manifest.runtime.input_name,
+                        &vec_item.input,
+                        1,
+                    )?;
+                    [out[0], out[1], out[2]]
+                }
+                FeatureContract::V2Foundation => {
+                    if vec_item.seq_in.len() != v2::SEQ_LEN
+                        || vec_item.seq_in.iter().any(|r| r.len() != v2::SEQ_CHANNELS)
+                        || vec_item.tab_in.len() != v2::TAB_DIM
+                    {
+                        return Err(MlError::Inference(
+                            "invalid v2 golden vector shape".to_string(),
+                        ));
+                    }
+                    let mut seq_flat = Vec::with_capacity(v2::SEQ_LEN * v2::SEQ_CHANNELS);
+                    for row in &vec_item.seq_in {
+                        for &val in row {
+                            if !val.is_finite() {
+                                return Err(MlError::Inference(
+                                    "non-finite value in v2 golden seq_in".to_string(),
+                                ));
+                            }
+                            seq_flat.push(val);
+                        }
+                    }
+                    if vec_item.tab_in.iter().any(|v| !v.is_finite()) {
+                        return Err(MlError::Inference(
+                            "non-finite value in v2 golden tab_in".to_string(),
+                        ));
+                    }
+                    run_session_v2_single(
+                        &mut session,
+                        &seq_input_name,
+                        &tab_input_name,
+                        &seq_flat,
+                        &vec_item.tab_in,
+                    )?
+                    .probabilities
+                }
+            };
             let mut best_idx = 0usize;
             for c in 0..3 {
+                if !probs[c].is_finite() {
+                    return Err(MlError::Inference("non-finite golden output".to_string()));
+                }
                 let d = (probs[c] - vec_item.expected_probabilities[c]).abs();
                 if d > max_diff {
                     max_diff = d;
@@ -286,12 +377,20 @@ impl ProductionModel {
             version_id: manifest.version_id,
             model_type: manifest.model_type,
             opset_version: manifest.runtime.opset_version,
+            contract,
             input_name: manifest.runtime.input_name,
+            seq_input_name,
+            tab_input_name,
             session: Mutex::new(session),
         })
     }
 
     pub fn predict_single(&self, features: &[f64; FEATURE_COUNT]) -> MlResult<[f32; 3]> {
+        if self.contract != FeatureContract::V1Flat29 {
+            return Err(MlError::Inference(
+                "predict_single requires a v1 flat-29 model".to_string(),
+            ));
+        }
         let mut buf = [0.0_f32; FEATURE_COUNT];
         for i in 0..FEATURE_COUNT {
             if !features[i].is_finite() {
@@ -309,6 +408,92 @@ impl ProductionModel {
         let out = run_session_batch(&mut sess, &self.input_name, &buf, 1)?;
         Ok([out[0], out[1], out[2]])
     }
+
+    pub fn predict_v2(&self, seq_flat: &[f32], tab: &[f32]) -> MlResult<V2Prediction> {
+        if self.contract != FeatureContract::V2Foundation {
+            return Err(MlError::Inference(
+                "predict_v2 requires a v2 dual-input model".to_string(),
+            ));
+        }
+        let expected_seq = v2::SEQ_LEN * v2::SEQ_CHANNELS;
+        if seq_flat.len() != expected_seq || tab.len() != v2::TAB_DIM {
+            return Err(MlError::Inference(format!(
+                "invalid v2 tensor shape: seq={} (expected {expected_seq}), tab={} (expected {})",
+                seq_flat.len(),
+                tab.len(),
+                v2::TAB_DIM
+            )));
+        }
+        if seq_flat.iter().any(|v| !v.is_finite()) || tab.iter().any(|v| !v.is_finite()) {
+            return Err(MlError::Inference(
+                "non-finite input in predict_v2".to_string(),
+            ));
+        }
+        let mut sess = self
+            .session
+            .lock()
+            .map_err(|_| MlError::Inference("session mutex poisoned".to_string()))?;
+        run_session_v2_single(&mut sess, &self.seq_input_name, &self.tab_input_name, seq_flat, tab)
+    }
+}
+
+fn run_session_v2_single(
+    session: &mut Session,
+    seq_name: &str,
+    tab_name: &str,
+    seq_flat: &[f32],
+    tab: &[f32],
+) -> MlResult<V2Prediction> {
+    let seq_tensor = Tensor::<f32>::from_array((
+        vec![1usize, v2::SEQ_LEN, v2::SEQ_CHANNELS],
+        seq_flat.to_vec(),
+    ))
+    .map_err(|e| MlError::Inference(e.to_string()))?;
+    let tab_tensor = Tensor::<f32>::from_array((vec![1usize, v2::TAB_DIM], tab.to_vec()))
+        .map_err(|e| MlError::Inference(e.to_string()))?;
+    let inputs = ort::inputs![seq_name => seq_tensor, tab_name => tab_tensor];
+    let outputs = session
+        .run(inputs)
+        .map_err(|e| MlError::Inference(e.to_string()))?;
+    if outputs.len() < 2 {
+        return Err(MlError::Inference(
+            "expected [label, probabilities] ONNX outputs".to_string(),
+        ));
+    }
+    let probabilities = {
+        let (_shape, probs) = outputs[1]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| MlError::Inference(e.to_string()))?;
+        if probs.len() != 3 || probs.iter().any(|v| !v.is_finite()) {
+            return Err(MlError::Inference(
+                "invalid v2 probabilities output".to_string(),
+            ));
+        }
+        [probs[0], probs[1], probs[2]]
+    };
+    let meta_confidence = if outputs.len() >= 3 {
+        outputs[2]
+            .try_extract_tensor::<f32>()
+            .ok()
+            .and_then(|(_, s)| s.first().copied())
+            .filter(|v| v.is_finite())
+    } else {
+        None
+    };
+    let uncertainty = if outputs.len() >= 4 {
+        outputs[3]
+            .try_extract_tensor::<f32>()
+            .ok()
+            .and_then(|(_, s)| s.first().copied())
+            .filter(|v| v.is_finite())
+    } else {
+        None
+    };
+    Ok(V2Prediction {
+        probabilities,
+        meta_confidence,
+        uncertainty,
+    })
 }
 
 fn run_session_batch(
@@ -352,7 +537,7 @@ mod tests {
             bundle_dir: "models/research_idx_v1".into(),
             manifest_sha256: "0".repeat(64),
             artifact_sha256: "0".repeat(64),
-            feature_schema_hash: FEATURE_SCHEMA_HASH.into(),
+            feature_schema_hash: FeatureContract::V1Flat29.schema_hash().into(),
             created_at: "2026-12-28T00:00:00Z".into(),
             promoted_at: None,
             oos_f1_macro: None,
@@ -364,5 +549,154 @@ mod tests {
             .err()
             .expect("must fail");
         assert!(matches!(err, MlError::ResearchTrackBlocked(_)));
+    }
+
+    #[test]
+    fn manifest_v2_and_golden_v2_deserialize_without_v1_fields() {
+        let manifest_json = format!(
+            r#"{{
+                "version_id": "neural_v003",
+                "model_type": "neural",
+                "track": "production",
+                "runtime": {{
+                    "opset_version": 15,
+                    "seq_input_name": "seq_in",
+                    "tab_input_name": "tab_in"
+                }},
+                "artifacts": {{ "model": {{ "path": "model.onnx", "sha256": "{}" }} }},
+                "feature_contract": {{ "feature_schema_hash": "{}" }},
+                "golden_verification": {{
+                    "path": "golden_vectors.json",
+                    "sha256": "{}",
+                    "max_abs_tol": 1e-5,
+                    "argmax_must_match": true
+                }}
+            }}"#,
+            "a".repeat(64),
+            v2::FEATURE_SCHEMA_HASH_V2,
+            "b".repeat(64),
+        );
+        let m: Manifest = serde_json::from_str(&manifest_json).expect("v2 manifest deserializes");
+        assert!(m.runtime.input_name.is_empty());
+        assert_eq!(m.runtime.seq_input_name.as_deref(), Some("seq_in"));
+        assert_eq!(m.runtime.tab_input_name.as_deref(), Some("tab_in"));
+
+        let golden_json = format!(
+            r#"{{
+                "feature_schema_hash": "{}",
+                "vectors": [{{
+                    "seq_in": [[0.0]],
+                    "tab_in": [1.0],
+                    "expected_probabilities": [0.2, 0.3, 0.5],
+                    "expected_label": 2
+                }}]
+            }}"#,
+            v2::FEATURE_SCHEMA_HASH_V2,
+        );
+        let g: GoldenFile = serde_json::from_str(&golden_json).expect("v2 golden deserializes");
+        assert!(g.vectors[0].input.is_empty());
+        assert_eq!(g.vectors[0].seq_in.len(), 1);
+        assert_eq!(g.vectors[0].tab_in.len(), 1);
+    }
+
+    #[test]
+    fn rejects_unknown_schema_hash() {
+        let dir = std::env::temp_dir().join(format!(
+            "folium_ml_unknown_hash_{}",
+            std::process::id()
+        ));
+        let bundle_dir = dir.join("models/bad_v001");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        let manifest_path = bundle_dir.join("manifest.json");
+        std::fs::write(
+            &manifest_path,
+            format!(
+                r#"{{
+                    "version_id": "bad_v001",
+                    "model_type": "neural",
+                    "track": "production",
+                    "runtime": {{ "opset_version": 15 }},
+                    "artifacts": {{ "model": {{ "path": "model.onnx", "sha256": "{}" }} }},
+                    "feature_contract": {{ "feature_schema_hash": "{}" }},
+                    "golden_verification": {{
+                        "path": "golden_vectors.json",
+                        "sha256": "{}",
+                        "max_abs_tol": 1e-5,
+                        "argmax_must_match": true
+                    }}
+                }}"#,
+                "a".repeat(64),
+                "f".repeat(64),
+                "b".repeat(64),
+            ),
+        )
+        .unwrap();
+        let manifest_sha = sha256_file(&manifest_path).unwrap();
+        let model = ModelVersion {
+            version_id: "bad_v001".into(),
+            model_type: "neural".into(),
+            version_num: 1,
+            track: ModelTrack::Production,
+            stage: "production".into(),
+            runtime_format: "onnx".into(),
+            opset_version: 15,
+            bundle_dir: "models/bad_v001".into(),
+            manifest_sha256: manifest_sha,
+            artifact_sha256: "a".repeat(64),
+            feature_schema_hash: "f".repeat(64),
+            created_at: "2026-12-28T00:00:00Z".into(),
+            promoted_at: None,
+            oos_f1_macro: None,
+            oos_auc_ovr: None,
+            oos_log_loss: None,
+            description: String::new(),
+        };
+        let err = ProductionModel::load_verified(&model, &dir, false)
+            .err()
+            .expect("unknown schema hash must fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(err, MlError::SchemaHashMismatch { .. }));
+    }
+
+    #[test]
+    fn live_neural_v002_loads_v1_contract_and_blocks_predict_v2() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let artifacts_dir = root.join("artifacts");
+        let manifest_path = artifacts_dir.join("models/neural_v002/manifest.json");
+        if !manifest_path.is_file() || find_onnxruntime_dylib(&artifacts_dir).is_none() {
+            return;
+        }
+        let manifest_sha = sha256_file(&manifest_path).unwrap();
+        let manifest: Manifest =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let model = ModelVersion {
+            version_id: manifest.version_id.clone(),
+            model_type: manifest.model_type.clone(),
+            version_num: 2,
+            track: ModelTrack::Production,
+            stage: "production".into(),
+            runtime_format: "onnx".into(),
+            opset_version: manifest.runtime.opset_version,
+            bundle_dir: "models/neural_v002".into(),
+            manifest_sha256: manifest_sha,
+            artifact_sha256: manifest.artifacts.model.sha256.clone(),
+            feature_schema_hash: manifest.feature_contract.feature_schema_hash.clone(),
+            created_at: "2026-12-30T00:00:00Z".into(),
+            promoted_at: None,
+            oos_f1_macro: None,
+            oos_auc_ovr: None,
+            oos_log_loss: None,
+            description: String::new(),
+        };
+        let prod = ProductionModel::load_verified(&model, &artifacts_dir, false)
+            .expect("neural_v002 must load with v1 contract");
+        assert_eq!(prod.contract(), FeatureContract::V1Flat29);
+        let seq = vec![0.0_f32; v2::SEQ_LEN * v2::SEQ_CHANNELS];
+        let tab = vec![0.0_f32; v2::TAB_DIM];
+        assert!(matches!(
+            prod.predict_v2(&seq, &tab),
+            Err(MlError::Inference(_))
+        ));
     }
 }

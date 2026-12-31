@@ -20,6 +20,7 @@ import onnxruntime as ort
 import polars as pl
 
 from ml_lab.features import FEATURE_NAMES, FEATURE_SCHEMA_HASH
+from ml_lab.features_v2 import FEATURE_SCHEMA_HASH_V2, SEQ_CHANNELS, SEQ_LEN, TAB_DIM
 from ml_lab.registry import _connect, next_version, register_bundle, upsert_research_bundle
 
 ALLOWED_MODEL_TYPES = ("xgboost", "lightgbm", "ensemble", "autoencoder", "neural")
@@ -147,20 +148,36 @@ def _validate_oos_parquet(
 def _validate_production_onnx(
     bundle_root: pathlib.Path,
     manifest: dict[str, Any],
-) -> tuple[int, float]:
+) -> tuple[int, float, str]:
     fc = manifest.get("feature_contract")
-    if not isinstance(fc, dict) or fc.get("feature_schema_hash") != FEATURE_SCHEMA_HASH:
-        actual = fc.get("feature_schema_hash") if isinstance(fc, dict) else None
+    schema_hash = fc.get("feature_schema_hash") if isinstance(fc, dict) else None
+    schema_versions = {
+        FEATURE_SCHEMA_HASH: "v1",
+        FEATURE_SCHEMA_HASH_V2: "v2",
+    }
+    contract_ver = schema_versions.get(schema_hash)
+    if contract_ver is None or not isinstance(schema_hash, str):
         raise ValueError(
-            f"feature_schema_hash mismatch: expected {FEATURE_SCHEMA_HASH}, got {actual!r}"
+            f"feature_schema_hash mismatch: expected {FEATURE_SCHEMA_HASH} or {FEATURE_SCHEMA_HASH_V2}, "
+            f"got {schema_hash!r}"
         )
 
     runtime = manifest.get("runtime")
     if not isinstance(runtime, dict):
         raise ValueError("Missing 'runtime' section in production manifest.json")
-    input_name = runtime.get("input_name")
-    if not isinstance(input_name, str) or not input_name:
-        raise ValueError("Missing 'runtime.input_name' in production manifest.json")
+    if contract_ver == "v1":
+        input_name = runtime.get("input_name")
+        if not isinstance(input_name, str) or not input_name:
+            raise ValueError("Missing 'runtime.input_name' in production manifest.json")
+        seq_name = tab_name = ""
+    else:
+        input_name = ""
+        seq_name = runtime.get("seq_input_name", "seq_in")
+        tab_name = runtime.get("tab_input_name", "tab_in")
+        if not isinstance(seq_name, str) or not seq_name or not isinstance(tab_name, str) or not tab_name:
+            raise ValueError("Invalid v2 seq_input_name/tab_input_name in manifest.json")
+        if seq_name == tab_name:
+            raise ValueError("v2 seq_input_name and tab_input_name must be distinct")
 
     artifacts = manifest.get("artifacts", {})
     model_entry = artifacts.get("model")
@@ -183,9 +200,9 @@ def _validate_production_onnx(
     golden_path = (bundle_root / str(golden_meta["path"])).resolve()
     golden_path.relative_to(bundle_root.resolve())
     golden = json.loads(golden_path.read_text(encoding="utf-8"))
-    if golden.get("feature_schema_hash") != FEATURE_SCHEMA_HASH:
+    if golden.get("feature_schema_hash") != schema_hash:
         raise ValueError(
-            f"golden_vectors.json schema hash mismatch: expected {FEATURE_SCHEMA_HASH}, "
+            f"golden_vectors.json schema hash mismatch: expected {schema_hash}, "
             f"got {golden.get('feature_schema_hash')!r}"
         )
     vectors = golden.get("vectors")
@@ -200,35 +217,72 @@ def _validate_production_onnx(
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     inputs = sess.get_inputs()
     outputs = sess.get_outputs()
-    if len(inputs) != 1 or inputs[0].name != input_name:
-        raise ValueError(
-            f"ONNX input mismatch: expected single input named {input_name!r}, got {[i.name for i in inputs]}"
-        )
-    in_shape = inputs[0].shape
-    if len(in_shape) != 2 or in_shape[1] != len(FEATURE_NAMES):
-        raise ValueError(
-            f"ONNX input shape mismatch: expected [batch, {len(FEATURE_NAMES)}], got {in_shape}"
-        )
     if len(outputs) < 2:
         raise ValueError("ONNX model must output [label, probabilities] (at least 2 outputs)")
     prob_shape = outputs[1].shape
     if len(prob_shape) != 2 or prob_shape[1] != 3:
         raise ValueError(f"ONNX probabilities output shape must be [batch, 3], got {prob_shape}")
 
+    if contract_ver == "v1":
+        if len(inputs) != 1 or inputs[0].name != input_name:
+            raise ValueError(
+                f"ONNX input mismatch: expected single input named {input_name!r}, got {[i.name for i in inputs]}"
+            )
+        in_shape = inputs[0].shape
+        if len(in_shape) != 2 or in_shape[1] != len(FEATURE_NAMES):
+            raise ValueError(
+                f"ONNX input shape mismatch: expected [batch, {len(FEATURE_NAMES)}], got {in_shape}"
+            )
+    else:
+        inputs_by_name = {i.name: i for i in inputs}
+        if len(inputs) != 2 or seq_name not in inputs_by_name or tab_name not in inputs_by_name:
+            raise ValueError(
+                f"ONNX v2 input mismatch: expected [{seq_name!r}, {tab_name!r}], got {[i.name for i in inputs]}"
+            )
+        seq_shape = inputs_by_name[seq_name].shape
+        tab_shape = inputs_by_name[tab_name].shape
+        if len(seq_shape) != 3 or seq_shape[1] != SEQ_LEN or seq_shape[2] != SEQ_CHANNELS:
+            raise ValueError(
+                f"ONNX v2 seq input shape mismatch: expected [batch, {SEQ_LEN}, {SEQ_CHANNELS}], got {seq_shape}"
+            )
+        if len(tab_shape) != 2 or tab_shape[1] != TAB_DIM:
+            raise ValueError(
+                f"ONNX v2 tab input shape mismatch: expected [batch, {TAB_DIM}], got {tab_shape}"
+            )
+
     max_diff = 0.0
     for idx, vec in enumerate(vectors):
-        inp = vec.get("input")
         exp_probs = vec.get("expected_probabilities")
         exp_lbl = int(vec.get("expected_label"))
-        if not isinstance(inp, list) or len(inp) != len(FEATURE_NAMES):
-            raise ValueError(f"Golden vector {idx} has invalid input length")
         if not isinstance(exp_probs, list) or len(exp_probs) != 3:
             raise ValueError(f"Golden vector {idx} has invalid probabilities length")
-        x = np.asarray([inp], dtype=np.float32)
         ep = np.asarray(exp_probs, dtype=np.float32)
-        if not (np.all(np.isfinite(x)) and np.all(np.isfinite(ep))):
-            raise ValueError(f"Golden vector {idx} contains non-finite values")
-        outs = sess.run(None, {input_name: x})
+        if not np.all(np.isfinite(ep)):
+            raise ValueError(f"Golden vector {idx} contains non-finite probabilities")
+        if contract_ver == "v1":
+            inp = vec.get("input")
+            if not isinstance(inp, list) or len(inp) != len(FEATURE_NAMES):
+                raise ValueError(f"Golden vector {idx} has invalid input length")
+            x = np.asarray([inp], dtype=np.float32)
+            if not np.all(np.isfinite(x)):
+                raise ValueError(f"Golden vector {idx} contains non-finite values")
+            outs = sess.run(None, {input_name: x})
+        else:
+            seq_raw = vec.get("seq_in")
+            tab_raw = vec.get("tab_in")
+            if (
+                not isinstance(seq_raw, list)
+                or len(seq_raw) != SEQ_LEN
+                or any(not isinstance(r, list) or len(r) != SEQ_CHANNELS for r in seq_raw)
+            ):
+                raise ValueError(f"Golden vector {idx} has invalid seq_in shape")
+            if not isinstance(tab_raw, list) or len(tab_raw) != TAB_DIM:
+                raise ValueError(f"Golden vector {idx} has invalid tab_in shape")
+            seq_x = np.asarray(seq_raw, dtype=np.float32).reshape(1, SEQ_LEN, SEQ_CHANNELS)
+            tab_x = np.asarray(tab_raw, dtype=np.float32).reshape(1, TAB_DIM)
+            if not (np.all(np.isfinite(seq_x)) and np.all(np.isfinite(tab_x))):
+                raise ValueError(f"Golden vector {idx} contains non-finite v2 values")
+            outs = sess.run(None, {seq_name: seq_x, tab_name: tab_x})
         got_probs = np.asarray(outs[1], dtype=np.float32).reshape(-1)
         if got_probs.shape != (3,) or not np.all(np.isfinite(got_probs)):
             raise ValueError(f"Golden vector {idx} ONNX output invalid: {got_probs!r}")
@@ -244,7 +298,7 @@ def _validate_production_onnx(
             )
 
     opset_version = int(runtime.get("opset_version", 15))
-    return opset_version, max_diff
+    return opset_version, max_diff, schema_hash
 
 
 def _atomic_copy_dir(src_dir: pathlib.Path, dst_dir: pathlib.Path) -> None:
@@ -389,7 +443,9 @@ def import_kaggle_bundle(
         manifest_sha = _sha256_file(manifest_path)
 
         if track == "production":
-            opset_version, max_golden_diff = _validate_production_onnx(bundle_root, manifest)
+            opset_version, max_golden_diff, schema_hash = _validate_production_onnx(
+                bundle_root, manifest
+            )
             raw_vid = manifest.get("version_id")
             if isinstance(raw_vid, str) and raw_vid.strip():
                 version_id = raw_vid.strip()
@@ -433,7 +489,7 @@ def import_kaggle_bundle(
                 bundle_rel_dir=f"models/{version_id}",
                 manifest_sha256=manifest_sha,
                 artifact_sha256=verified_shas["model"],
-                feature_schema_hash=FEATURE_SCHEMA_HASH,
+                feature_schema_hash=schema_hash,
                 opset_version=opset_version,
                 metrics=metrics,
                 config=manifest.get("training_provenance", {}),

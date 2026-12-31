@@ -18,6 +18,7 @@ import pytest
 from onnx import TensorProto, helper
 
 from ml_lab.features import FEATURE_NAMES, FEATURE_SCHEMA_HASH
+from ml_lab.features_v2 import FEATURE_SCHEMA_HASH_V2, SEQ_CHANNELS, SEQ_LEN, TAB_DIM
 from ml_lab.kaggle_import import import_kaggle_bundle
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -346,3 +347,160 @@ def test_kaggle_notebooks_valid_ast_and_embed_canonical_hash() -> None:
     assert FEATURE_SCHEMA_HASH in nb1_text
     assert "PurgedWalkForwardCV" in nb1_text
     assert "set_robust_norm" in nb1_text
+
+
+def _build_minimal_v2_onnx_bundle(
+    bundle_dir: pathlib.Path,
+    *,
+    version_id: str = "neural_v003",
+    seq_len_override: int | None = None,
+    corrupt_golden: bool = False,
+) -> pathlib.Path:
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    model_seq_len = SEQ_LEN if seq_len_override is None else seq_len_override
+    rng = np.random.default_rng(7)
+    w = rng.normal(0.0, 0.05, size=(SEQ_CHANNELS + TAB_DIM, 3)).astype(np.float32)
+    b = np.array([0.0, 0.05, 0.1], dtype=np.float32)
+
+    w_init = helper.make_tensor("W", TensorProto.FLOAT, [SEQ_CHANNELS + TAB_DIM, 3], w.flatten().tolist())
+    b_init = helper.make_tensor("B", TensorProto.FLOAT, [3], b.tolist())
+    seq_inp = helper.make_tensor_value_info("seq_in", TensorProto.FLOAT, [None, model_seq_len, SEQ_CHANNELS])
+    tab_inp = helper.make_tensor_value_info("tab_in", TensorProto.FLOAT, [None, TAB_DIM])
+    out_lbl = helper.make_tensor_value_info("label", TensorProto.INT64, [None])
+    out_prob = helper.make_tensor_value_info("probabilities", TensorProto.FLOAT, [None, 3])
+
+    nodes = [
+        helper.make_node("ReduceMean", ["seq_in"], ["seq_mean"], axes=[1], keepdims=0),
+        helper.make_node("Concat", ["seq_mean", "tab_in"], ["feat"], axis=1),
+        helper.make_node("MatMul", ["feat", "W"], ["mm"]),
+        helper.make_node("Add", ["mm", "B"], ["logits"]),
+        helper.make_node("Softmax", ["logits"], ["probabilities"], axis=1),
+        helper.make_node("ArgMax", ["probabilities"], ["label"], axis=1, keepdims=0),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "folium_test_v2_dual_input",
+        [seq_inp, tab_inp],
+        [out_lbl, out_prob],
+        [w_init, b_init],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 15)])
+    model.ir_version = 8
+    onnx.checker.check_model(model)
+    onnx_path = bundle_dir / "model.onnx"
+    onnx_path.write_bytes(model.SerializeToString())
+
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    sample_seq = rng.normal(0.0, 0.5, size=(3, model_seq_len, SEQ_CHANNELS)).astype(np.float32)
+    sample_tab = rng.normal(0.0, 0.5, size=(3, TAB_DIM)).astype(np.float32)
+    lbls, probs = sess.run(None, {"seq_in": sample_seq, "tab_in": sample_tab})
+    if corrupt_golden:
+        probs = probs.copy()
+        probs[0, 0] += 0.25
+
+    golden_path = bundle_dir / "golden_vectors.json"
+    golden_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "2.0.0",
+                "feature_schema_hash": FEATURE_SCHEMA_HASH_V2,
+                "vectors": [
+                    {
+                        "seq_in": sample_seq[i].tolist(),
+                        "tab_in": sample_tab[i].tolist(),
+                        "expected_probabilities": [float(p) for p in probs[i]],
+                        "expected_label": int(lbls[i]),
+                    }
+                    for i in range(len(sample_seq))
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    oos_path = bundle_dir / "oos_predictions.parquet"
+    pl.DataFrame(
+        {
+            "date": ["2026-12-15", "2026-12-15"],
+            "ticker": ["BBCA.JK", "BBRI.JK"],
+            "fold_id": [0, 0],
+            "p_loss": [0.2, 0.2],
+            "p_neutral": [0.3, 0.3],
+            "p_profit": [0.5, 0.5],
+        }
+    ).write_parquet(oos_path)
+
+    metrics = {"oos_f1_macro": 0.51, "oos_log_loss": 0.89, "oos_auc_ovr": 0.71}
+    (bundle_dir / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+
+    manifest = {
+        "schema_version": "2.0.0",
+        "version_id": version_id,
+        "model_type": "neural",
+        "track": "production",
+        "runtime": {
+            "format": "onnx",
+            "opset_version": 15,
+            "seq_input_name": "seq_in",
+            "tab_input_name": "tab_in",
+            "output_label_name": "label",
+            "output_prob_name": "probabilities",
+            "output_prob_shape": ["batch", 3],
+            "output_prob_dtype": "float32",
+        },
+        "artifacts": {
+            "model": {"path": "model.onnx", "sha256": _sha256(onnx_path)},
+            "oos_predictions": {"path": "oos_predictions.parquet", "sha256": _sha256(oos_path)},
+        },
+        "feature_contract": {
+            "feature_spec_version": "2.0.0",
+            "feature_schema_hash": FEATURE_SCHEMA_HASH_V2,
+            "lookback_bars_required": 180,
+        },
+        "golden_verification": {
+            "path": "golden_vectors.json",
+            "sha256": _sha256(golden_path),
+            "max_abs_tol": 1e-5,
+            "argmax_must_match": True,
+        },
+    }
+    (bundle_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return bundle_dir
+
+
+def test_import_production_v2_dual_input_zip_registers_v2_hash(tmp_path: pathlib.Path) -> None:
+    bundle = _build_minimal_v2_onnx_bundle(tmp_path / "src_v2")
+    zpath = _zip_dir(bundle, tmp_path / "neural_v003_bundle.zip")
+    artifacts = tmp_path / "artifacts"
+    state_db = tmp_path / "state.db"
+    _seed_legacy_state_db(state_db)
+
+    res = import_kaggle_bundle(zpath, artifacts_dir=artifacts, state_db=state_db, promote=False)
+    assert res["status"] == "imported"
+    assert res["version_id"] == "neural_v003"
+    assert (artifacts / "models" / "neural_v003" / "model.onnx").is_file()
+
+    conn = sqlite3.connect(str(state_db))
+    row = conn.execute(
+        "SELECT feature_schema_hash, stage FROM model_versions WHERE version_id = ?",
+        ("neural_v003",),
+    ).fetchone()
+    conn.close()
+    assert row == (FEATURE_SCHEMA_HASH_V2, "staging")
+
+
+@pytest.mark.parametrize("case", ["bad_golden", "bad_seq_shape"])
+def test_import_v2_rejects_bad_golden_and_wrong_seq_shape(tmp_path: pathlib.Path, case: str) -> None:
+    artifacts = tmp_path / "artifacts"
+    state_db = tmp_path / "state.db"
+    if case == "bad_golden":
+        src = _build_minimal_v2_onnx_bundle(tmp_path / case, corrupt_golden=True)
+    else:
+        src = _build_minimal_v2_onnx_bundle(tmp_path / case, seq_len_override=60)
+    zpath = _zip_dir(src, tmp_path / f"{case}.zip")
+
+    with pytest.raises(ValueError):
+        import_kaggle_bundle(zpath, artifacts_dir=artifacts, state_db=state_db)
+
+    assert not (artifacts / "models" / "neural_v003").exists()
+    assert not state_db.exists()

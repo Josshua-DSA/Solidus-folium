@@ -11,6 +11,40 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use thiserror::Error;
 
+pub mod v2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureContract {
+    V1Flat29,
+    V2Foundation,
+}
+
+impl FeatureContract {
+    pub fn from_schema_hash(hash: &str) -> Option<Self> {
+        if hash == FEATURE_SCHEMA_HASH {
+            Some(Self::V1Flat29)
+        } else if hash == v2::FEATURE_SCHEMA_HASH_V2 {
+            Some(Self::V2Foundation)
+        } else {
+            None
+        }
+    }
+
+    pub fn schema_hash(self) -> &'static str {
+        match self {
+            Self::V1Flat29 => FEATURE_SCHEMA_HASH,
+            Self::V2Foundation => v2::FEATURE_SCHEMA_HASH_V2,
+        }
+    }
+
+    pub fn lookback_bars(self) -> usize {
+        match self {
+            Self::V1Flat29 => LOOKBACK_BARS_REQUIRED,
+            Self::V2Foundation => v2::LOOKBACK_BARS_V2,
+        }
+    }
+}
+
 pub const FEATURE_SCHEMA_HASH: &str =
     "90016f7aa96659cd9fa7504c672933fac7de2671779fbb6b7cae52bb20a9d461";
 pub const FEATURE_COUNT: usize = 29;

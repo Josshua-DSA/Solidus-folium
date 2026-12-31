@@ -398,7 +398,12 @@ pub(crate) fn compute_idx_sizing(
     let rt_fee_pct =
         (cfg.commission_buy_pct + cfg.commission_sell_pct + cfg.sell_tax_pct + 2.0 * cfg.bei_levy_pct)
             * 100.0;
-    let cap = (nav_idr * cfg.risk.max_position_pct).min(cash_idr).max(0.0);
+    let fin_funds = nav_idr.is_finite() && cash_idr.is_finite();
+    let cap = if fin_funds {
+        (nav_idr * cfg.risk.max_position_pct).min(cash_idr).max(0.0)
+    } else {
+        0.0
+    };
     let lot_cost = price_idr * (LOT_SIZE as f64) * (1.0 + buy_fee);
     let max_lots = if lot_cost.is_finite() && lot_cost > 0.0 && cap.is_finite() {
         (cap / lot_cost).floor().max(0.0) as i64
@@ -412,7 +417,11 @@ pub(crate) fn compute_idx_sizing(
         est_vol_ann,
         0.20,
     );
-    let vk_cap = (nav_idr * vol_kelly_pct).min(cash_idr).max(0.0);
+    let vk_cap = if fin_funds {
+        (nav_idr * vol_kelly_pct).min(cash_idr).max(0.0)
+    } else {
+        0.0
+    };
     let vol_kelly_lots = if lot_cost.is_finite() && lot_cost > 0.0 && vk_cap.is_finite() {
         ((vk_cap / lot_cost).floor().max(0.0) as i64).min(max_lots)
     } else {

@@ -14,7 +14,7 @@ pub fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let t = &state.theme;
     let show_folds = area.height >= 18;
     let show_verdict = area.width >= 110;
-    let arena_h = if area.height >= 42 {
+    let arena_h = if area.height >= 36 {
         10
     } else if area.height >= 28 {
         9

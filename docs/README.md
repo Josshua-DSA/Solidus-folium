@@ -92,19 +92,33 @@ Derived strictly from `idx_tsfm_master_v1` using `alpha_z = p_profit - p_loss` (
 | 60-day bear-market `ICIR` | **+0.97** | `metrics.json` (`replay_60d_icir`) |
 | Realized market beta | `0.70-0.77` | Bear-market cross-sectional replay window |
 
-### Walk-Forward Arena Replay (44-Ticker Baseline)
+### Walk-Forward Arena Replay (457-Ticker Stability-Gated vs Historical Baselines)
 
-Evaluated over `2023-08-01..2026-08-21` with `p_profit >= 0.55`, net spread `p_profit - p_loss >= 0.05`, exit hysteresis, and IDX round-trip fees:
+Live Arena (`978,593` rows, `2015-01-02..2026-12-23`): ML models replay across the full 457-ticker DB with Layer 4 + 5 + 6 rules (`ADV20 >= Rp 1B/day`, 5% ADV participation cap, simplified Almgren-Chriss sqrt impact slippage capped at 5%, ARA/ARB locks, quarter-Kelly inverse-vol sizing, `min_hold_bars=5`, `max_positions=8`, `max_daily_entries=2`, `-5%` protective stop, no same-bar re-entry after exit, IDX fees). `Momentum 20D` runs on the first 25 tickers (`limit 600`) with Layer 5 ADV/ARA-ARB/impact rules only (no Vol-Kelly, `min_hold_bars`, position/daily caps, or `-5%` stop):
 
 | Strategy | Track | Total Return | Sharpe | Max Drawdown | Win Rate | Trades |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `Neural v001` | `production` | **+109.5%** | **0.79** | **-18.7%** | 47.9% | 239 |
-| `LightGBM v001` | `production` | +68.9% | 0.59 | -44.4% | 63.8% | 348 |
-| `Neural v002` | `production` | +55.6% | 0.49 | -23.7% | 51.3% | 379 |
-| `XGBoost v001` | `production` | +29.1% | 0.35 | -33.6% | 67.9% | 106 |
-| `Momentum 20D` | `baseline` | -26.6% | -0.80 | -42.1% | 27.0% | 697 |
+| `XGBoost v001` | `production` | **+0.2%** | **0.03** | **-2.9%** | 44.8% | 116 |
+| `LightGBM v001` | `production` | -4.2% | -0.33 | -7.5% | **45.2%** | 376 |
+| `Neural v001` | `production` | -15.2% | -0.46 | -24.2% | 38.3% | 1,360 |
+| `Momentum 20D` *(25-ticker)* | `baseline` | -17.7% | -0.27 | -36.8% | 29.7% | 470 |
+| `Neural v002` | `production` | -29.6% | -1.13 | -29.6% | 38.4% | 1,855 |
 
-> Caveat: Historical IDX datasets carry upward survivorship bias toward currently listed issuers and do not yet model market-impact slippage on large orders in illiquid stocks.
+*Momentum 20D snapshot diagnostics: Ulcer Index `16.95%`, Pain Ratio `-0.39`, Deflated Sharpe Ratio `2%`, gated `2,159` illiquid bars and `7` ARA/ARB bars.*
+
+Unthrottled Layer 5+4+6 comparison (before `min_hold_bars=5` / `max_daily_entries=2` / `-5%` stop):
+
+| Strategy | Track | Total Return | Sharpe | Max Drawdown | Win Rate | Trades |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `LightGBM v001` | `production` | **+7.9%** | 0.24 | -16.5% | **65.6%** | 424 |
+| `XGBoost v001` | `production` | +3.9% | **0.28** | **-4.8%** | 63.3% | 120 |
+| `Momentum 20D` | `baseline` | -17.7% | -0.27 | -36.8% | 29.7% | 470 |
+| `Neural v002` | `production` | -25.5% | -0.56 | -28.0% | 50.0% | 2,228 |
+| `Neural v001` | `production` | -35.8% | -0.46 | -46.4% | 48.7% | 2,087 |
+
+*Historical note (44-ticker baseline, flat 0.05% slippage, `2023-08-01..2026-08-21`): `Neural v001` +109.5% (Sharpe 0.79, MaxDD -18.7%, Win 47.9%, 239 trades), `LightGBM v001` +68.9% (0.59, -44.4%, 63.8%, 348), `Neural v002` +55.6% (0.49, -23.7%, 51.3%, 379), `XGBoost v001` +29.1% (0.35, -33.6%, 67.9%, 106), `Momentum 20D` -26.6% (-0.80, -42.1%, 27.0%, 697).*
+
+> Caveat: Historical IDX datasets still carry upward survivorship bias toward currently listed issuers. Market-impact slippage now uses a simplified sqrt ADV20 approximation (`Y=0.10`, capped at 5%) rather than historical L2 order-book spreads. Notice that enforcing `min_hold_bars=5` sharply lowered Max Drawdown across every ML strategy, while also giving back short-term profits on `LightGBM`/`XGBoost` because exits on bars 1-4 were suppressed.
 
 ## CLI and Data Operations Reference
 

@@ -527,8 +527,8 @@ pub fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                     )));
                     attr_lines.push(Line::from(Span::styled(
                         format!(
-                            "Max {} lots · Risk {:.2}% NAV · BE +{:.2}%",
-                            sz.max_lots, sz.risk_nav_pct, sz.rt_fee_pct
+                            "Max {} · VK {} · R {:.2}% · BE +{:.2}%",
+                            sz.max_lots, sz.vol_kelly_lots, sz.risk_nav_pct, sz.rt_fee_pct
                         ),
                         t.label(),
                     )));

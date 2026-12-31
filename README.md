@@ -65,8 +65,8 @@ Rendered directly from the live release binary (`./target/release/folium tui --s
 | `1` | `CMD` | Market regime summary, macro snapshot, spotlight ticker Braille curve, KSEI ownership movers, and pinned kill-switch status |
 | `2` | `SCAN` | IDX screener with PIT fundamentals, KSEI 12M smart-vs-retail ownership deltas, `ADV20 >= Rp 1B/day` liquidity filter, net-edge (`p_profit - p_loss`) conviction gating, and model signal ranking |
 | `3` | `INSPECT` | Interactive Unicode Braille OHLC + volume + SMA20 chart with crosshair, KSEI 12M flow delta bars, live ONNX probability distribution (`LOSS` / `NEUTRAL` / `PROFIT`), and Gradient x Input feature driver bars |
-| `4` | `PORTFOLIO` | Cash, holdings, mark-to-market P&L, lot/tick-validated paper order ticket, risk budget meters, and append-only ledger history |
-| `5` | `BACKTEST` | Walk-Forward Arena replay comparing production ONNX models and baselines under net-edge gating (`p_profit >= 0.55`, `p_profit - p_loss >= 0.05`), exit hysteresis, and IDX fees |
+| `4` | `PORTFOLIO` | Cash, holdings, mark-to-market P&L, lot/tick-validated paper order ticket, Vol-Kelly + hard-cap sizing preview, risk budget meters, and append-only ledger history |
+| `5` | `BACKTEST` | Walk-Forward Arena replay with `ADV20 >= Rp 1B/day` gating, 5% participation cap, sqrt ADV market-impact slippage, ARA/ARB locks, Vol-Kelly sizing, `min_hold=5` / `max_pos=8` / `top-2/day` caps, `-5%` protective stop, Ulcer Index, Pain Ratio, and Deflated Sharpe Ratio |
 | `6` | `SYSTEM` | Model registry, global single-active-production promotion across all `model_type`s, staged bundle inspection, risk policy settings, database health, survivorship notice, and one-key kill-switch toggle (`K`) |
 
 ## Verified Out-of-Sample Highlights
@@ -80,19 +80,19 @@ Chronological purged 4-fold walk-forward results (`label_end_date < test_start`,
 | `xgboost_v001` | `production` | 0.6420 AUC / 0.4277 F1 / 0.9806 LogLoss | Live ONNX opset 15 (`[batch, 29]`) |
 | `idx_tsfm_master_v1_edge` | `research` | 0.7278 AUC / **+0.1672** 60D RankIC / **+0.97** ICIR | `amazon/chronos-bolt-small` 48M backbone, beta `0.70-0.77` (replay only) |
 
-Walk-Forward Arena 44-ticker baseline (`2023-08-01..2026-08-21`, net-edge gated with IDX fees):
+Walk-Forward Arena live stability-gated replay (ML models over 457 tickers with `ADV20 >= Rp 1B/day`, 5% ADV cap, sqrt market-impact slippage, ARA/ARB locks, Vol-Kelly sizing, `min_hold=5`, `max_pos=8`, `max_daily_entries=2`, `-5%` protective stop, no same-bar stop re-entry, IDX fees; `Momentum 20D` runs on 25 tickers with ADV/ARA-ARB/impact rules only):
 
 | Strategy | Total Return | Sharpe | Max DD | Win Rate | Trades |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `Neural v001` | **+109.5%** | **0.79** | **-18.7%** | 47.9% | 239 |
-| `LightGBM v001` | +68.9% | 0.59 | -44.4% | 63.8% | 348 |
-| `Neural v002` | +55.6% | 0.49 | -23.7% | 51.3% | 379 |
-| `XGBoost v001` | +29.1% | 0.35 | -33.6% | 67.9% | 106 |
-| `Momentum 20D` | -26.6% | -0.80 | -42.1% | 27.0% | 697 |
+| `XGBoost v001` | **+0.2%** | **0.03** | **-2.9%** | 44.8% | 116 |
+| `LightGBM v001` | -4.2% | -0.33 | -7.5% | **45.2%** | 376 |
+| `Neural v001` | -15.2% | -0.46 | -24.2% | 38.3% | 1,360 |
+| `Momentum 20D` *(25-ticker baseline)* | -17.7% | -0.27 | -36.8% | 29.7% | 470 |
+| `Neural v002` | -29.6% | -1.13 | -29.6% | 38.4% | 1,855 |
 
-*Historical IDX datasets carry upward survivorship bias toward currently listed issuers and do not yet model market-impact slippage on large orders in illiquid names.*
+*Under unthrottled Layer 5+4+6 rules (before `min_hold=5`), `LightGBM v001` returned `+7.9%` (MaxDD `-16.5%`, Win `65.6%`) and `XGBoost v001` returned `+3.9%` (MaxDD `-4.8%`, Win `63.3%`), whereas `Neural v001/v002` lost `-35.8%` / `-25.5%` from heavy fee/impact turnover (`2,087` / `2,228` trades). Historical IDX datasets still carry upward survivorship bias toward currently listed issuers and use a simplified sqrt impact approximation rather than L2 order-book spreads.*
 
-See the full 8-model purged leaderboard, fold details, and operations commands in [docs/README.md](docs/README.md).
+See the full 8-model purged leaderboard, historical 44-ticker baseline, and operations commands in [docs/README.md](docs/README.md).
 
 ## 60-Second Quick Start
 

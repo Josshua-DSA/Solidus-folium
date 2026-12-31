@@ -43,6 +43,9 @@ pub struct BacktestConfig {
     pub use_vol_kelly_sizing: bool,
     pub target_annual_vol: f64,
     pub n_trials: usize,
+    pub min_hold_bars: usize,
+    pub max_positions: usize,
+    pub max_daily_entries: usize,
 }
 
 impl Default for BacktestConfig {
@@ -58,6 +61,9 @@ impl Default for BacktestConfig {
             use_vol_kelly_sizing: true,
             target_annual_vol: 0.20,
             n_trials: 9,
+            min_hold_bars: 5,
+            max_positions: 8,
+            max_daily_entries: 2,
         }
     }
 }
@@ -817,6 +823,7 @@ pub fn replay_oos_predictions(
     let mut cash_idr = cfg.initial_capital_idr;
     let mut shares_held: HashMap<String, i64> = HashMap::new();
     let mut avg_cost: HashMap<String, f64> = HashMap::new();
+    let mut entry_day_idx: HashMap<String, usize> = HashMap::new();
     let mut last_price: HashMap<String, f64> = HashMap::new();
     let mut trades = Vec::new();
     let mut equity_vals = Vec::new();
@@ -828,7 +835,7 @@ pub fn replay_oos_predictions(
     let mut blocked_illiquid = 0usize;
     let mut blocked_ara_arb = 0usize;
 
-    for date in date_set {
+    for (day_idx, date) in date_set.into_iter().enumerate() {
         for (tk, pmap) in &bar_index.by_ticker_date {
             if let Some(&px) = pmap.get(&date) {
                 if px.is_finite() && px > 0.0 {
@@ -837,72 +844,87 @@ pub fn replay_oos_predictions(
             }
         }
 
-        if let Some(day_preds) = preds_by_date.get(&date) {
-            let mut pred_map: HashMap<&str, &OosPredRow> = HashMap::with_capacity(day_preds.len());
-            for p in day_preds {
+        let day_preds = preds_by_date.get(&date);
+        let mut pred_map: HashMap<&str, &OosPredRow> =
+            HashMap::with_capacity(day_preds.map(|v| v.len()).unwrap_or(0));
+        if let Some(preds) = day_preds {
+            for p in preds {
                 pred_map.insert(p.ticker.as_str(), *p);
             }
+        }
 
-            // Exit held positions on bearish / weak prediction
-            let held_tickers: Vec<String> = shares_held.keys().cloned().collect();
-            for tk in held_tickers {
-                if let Some(p) = pred_map.get(tk.as_str()) {
-                    let bearish = p.p_loss > p.p_profit + 0.03
+        // Exit held positions on protective stop-loss or bearish signal after min_hold_bars.
+        let mut exited_today: BTreeSet<String> = BTreeSet::new();
+        let held_tickers: Vec<String> = shares_held.keys().cloned().collect();
+        for tk in held_tickers {
+            let Some(&(bar, prev_close, adv20, _)) = bar_index
+                .stats_by_ticker_date
+                .get(tk.as_str())
+                .and_then(|m| m.get(date.as_str()))
+            else {
+                continue;
+            };
+            let held = *shares_held.get(&tk).unwrap_or(&0);
+            let px = bar.close;
+            if held < 100 || !px.is_finite() || px <= 0.0 {
+                continue;
+            }
+            let entry = *avg_cost.get(&tk).unwrap_or(&px);
+            let bars_held = day_idx.saturating_sub(*entry_day_idx.get(&tk).unwrap_or(&0));
+            // shortcut: fixed -5% protective stop-loss independent of ATR; parameterize if sweep-tuning stops
+            let stop_hit = px <= entry * 0.95;
+            let bearish = pred_map
+                .get(tk.as_str())
+                .map(|p| {
+                    p.p_loss > p.p_profit + 0.03
                         || (p.p_profit < threshold * 0.75
-                            && p.alpha_z.map(|z| z <= 0.0).unwrap_or(true));
-                    if bearish {
-                        let Some(&(bar, prev_close, adv20, _)) = bar_index
-                            .stats_by_ticker_date
-                            .get(tk.as_str())
-                            .and_then(|m| m.get(date.as_str()))
-                        else {
-                            continue;
-                        };
-                        let held = *shares_held.get(&tk).unwrap_or(&0);
-                        let px = bar.close;
-                        if held >= 100 && px.is_finite() && px > 0.0 {
-                            if prev_close.map(|pc| is_idx_arb_locked(bar, pc)).unwrap_or(false) {
-                                blocked_ara_arb += 1;
-                                continue;
-                            }
-                            let rounded_px_sen = round_idx_px_sen(px);
-                            if let Ok(cb) =
-                                cost_model.compute_with_adv(Side::Sell, held, rounded_px_sen, adv20)
-                            {
-                                let proceeds = (cb.cash_impact_sen as f64) / (SEN_PER_IDR as f64);
-                                let exec_idr =
-                                    (cb.execution_price_sen as f64) / (SEN_PER_IDR as f64);
-                                let entry = *avg_cost.get(&tk).unwrap_or(&exec_idr);
-                                let pnl = proceeds - entry * (held as f64);
-                                cash_idr += proceeds;
-                                shares_held.remove(&tk);
-                                avg_cost.remove(&tk);
-                                closed += 1;
-                                if pnl > 0.0 {
-                                    gross_profit += pnl;
-                                    wins += 1;
-                                } else {
-                                    gross_loss += pnl.abs();
-                                }
-                                trades.push(BacktestTrade {
-                                    date: date.clone(),
-                                    ticker: tk,
-                                    side: "SELL".to_string(),
-                                    shares: held,
-                                    price_idr: exec_idr,
-                                    pnl_idr: Some(pnl),
-                                });
-                            }
-                        }
+                            && p.alpha_z.map(|z| z <= 0.0).unwrap_or(true))
+                })
+                .unwrap_or(false);
+            if stop_hit || (bars_held >= cfg.min_hold_bars && bearish) {
+                if prev_close.map(|pc| is_idx_arb_locked(bar, pc)).unwrap_or(false) {
+                    blocked_ara_arb += 1;
+                    continue;
+                }
+                let rounded_px_sen = round_idx_px_sen(px);
+                if let Ok(cb) =
+                    cost_model.compute_with_adv(Side::Sell, held, rounded_px_sen, adv20)
+                {
+                    let proceeds = (cb.cash_impact_sen as f64) / (SEN_PER_IDR as f64);
+                    let exec_idr = (cb.execution_price_sen as f64) / (SEN_PER_IDR as f64);
+                    let entry = *avg_cost.get(&tk).unwrap_or(&exec_idr);
+                    let pnl = proceeds - entry * (held as f64);
+                    cash_idr += proceeds;
+                    shares_held.remove(&tk);
+                    avg_cost.remove(&tk);
+                    entry_day_idx.remove(&tk);
+                    exited_today.insert(tk.clone());
+                    closed += 1;
+                    if pnl > 0.0 {
+                        gross_profit += pnl;
+                        wins += 1;
+                    } else {
+                        gross_loss += pnl.abs();
                     }
+                    trades.push(BacktestTrade {
+                        date: date.clone(),
+                        ticker: tk,
+                        side: "SELL".to_string(),
+                        shares: held,
+                        price_idr: exec_idr,
+                        pnl_idr: Some(pnl),
+                    });
                 }
             }
+        }
 
+        if let Some(day_preds) = day_preds {
             // Rank top-alpha / probability-threshold buy candidates
             let mut candidates: Vec<(&OosPredRow, f64)> = day_preds
                 .iter()
                 .filter(|p| {
                     !shares_held.contains_key(&p.ticker)
+                        && !exited_today.contains(&p.ticker)
                         && p.p_profit >= threshold
                         && (p.p_profit - p.p_loss) >= 0.05
                         && p.alpha_z.map(|z| z > 0.0).unwrap_or(true)
@@ -922,9 +944,13 @@ pub fn replay_oos_predictions(
                 .map(|(tk, &qty)| (*last_price.get(tk).unwrap_or(&0.0)) * (qty as f64))
                 .sum();
             let current_equity = cash_idr + current_mv;
+            let mut daily_entries = 0usize;
 
             for (cand, _) in candidates {
-                if cash_idr < 10_000.0 {
+                if (cfg.max_positions > 0 && shares_held.len() >= cfg.max_positions)
+                    || (cfg.max_daily_entries > 0 && daily_entries >= cfg.max_daily_entries)
+                    || cash_idr < 10_000.0
+                {
                     break;
                 }
                 let Some(&(bar, prev_close, adv20, vol20)) = bar_index
@@ -975,9 +1001,11 @@ pub fn replay_oos_predictions(
                     let req = (-cb.cash_impact_sen as f64) / (SEN_PER_IDR as f64);
                     if req <= cash_idr {
                         cash_idr -= req;
+                        daily_entries += 1;
                         let exec_idr = (cb.execution_price_sen as f64) / (SEN_PER_IDR as f64);
                         shares_held.insert(cand.ticker.clone(), qty);
                         avg_cost.insert(cand.ticker.clone(), exec_idr);
+                        entry_day_idx.insert(cand.ticker.clone(), day_idx);
                         trades.push(BacktestTrade {
                             date: date.clone(),
                             ticker: cand.ticker.clone(),
@@ -1869,5 +1897,136 @@ mod tests {
             );
         }
         assert!(draw_rep.metrics.ulcer_index > smooth_rep.metrics.ulcer_index);
+    }
+
+    #[test]
+    fn replay_oos_enforces_min_hold_bars_and_max_daily_entries() {
+        let mk_bar = |date: &str, ticker: &str, close: f64| OhlcvBar {
+            date: date.into(),
+            ticker: ticker.into(),
+            open: close,
+            high: close * 1.01,
+            low: close * 0.99,
+            close,
+            volume: 5_000_000,
+            log_return: None,
+        };
+        let bull = |date: &str, ticker: &str, score: f64| OosPredRow {
+            date: date.into(),
+            ticker: ticker.into(),
+            fold_id: 0,
+            p_loss: 0.15,
+            p_neutral: 0.15,
+            p_profit: 0.70,
+            alpha_z: Some(score),
+        };
+        let bear = |date: &str, ticker: &str| OosPredRow {
+            date: date.into(),
+            ticker: ticker.into(),
+            fold_id: 0,
+            p_loss: 0.70,
+            p_neutral: 0.15,
+            p_profit: 0.15,
+            alpha_z: Some(-1.5),
+        };
+
+        // 1. Mild next-day bearish flip on flat price must hold until bars_held >= min_hold_bars (5).
+        let mut hold_bars = HashMap::new();
+        let mut hold_oos = Vec::new();
+        for i in 0..8 {
+            let d = format!("2026-01-{:02}", i + 1);
+            hold_bars
+                .entry("HOLD.JK".into())
+                .or_insert_with(Vec::new)
+                .push(mk_bar(&d, "HOLD.JK", 1000.0));
+            hold_oos.push(if i == 0 {
+                bull(&d, "HOLD.JK", 1.5)
+            } else {
+                bear(&d, "HOLD.JK")
+            });
+        }
+        let cfg = BacktestConfig {
+            min_hold_bars: 5,
+            max_positions: 8,
+            max_daily_entries: 2,
+            ..BacktestConfig::default()
+        };
+        let hold_rep = replay_oos_predictions(&hold_bars, &hold_oos, &cfg, 0.55);
+        assert_eq!(hold_rep.metrics.n_trades, 2);
+        assert_eq!(hold_rep.trades[0].side, "BUY");
+        assert_eq!(hold_rep.trades[0].date, "2026-01-01");
+        assert_eq!(hold_rep.trades[1].side, "SELL");
+        assert_eq!(hold_rep.trades[1].date, "2026-01-06");
+
+        // 2. Sharp -6% drop within min_hold_bars exits immediately via protective stop, even without a pred row.
+        let mut stop_bars = HashMap::new();
+        stop_bars.insert(
+            "STOP.JK".into(),
+            vec![
+                mk_bar("2026-01-01", "STOP.JK", 1000.0),
+                mk_bar("2026-01-02", "STOP.JK", 940.0),
+                mk_bar("2026-01-03", "STOP.JK", 940.0),
+            ],
+        );
+        let stop_oos = vec![
+            bull("2026-01-01", "STOP.JK", 1.5),
+            OosPredRow {
+                date: "2026-01-03".into(),
+                ticker: "STOP.JK".into(),
+                fold_id: 0,
+                p_loss: 0.30,
+                p_neutral: 0.40,
+                p_profit: 0.30,
+                alpha_z: Some(0.0),
+            },
+        ];
+        let stop_rep = replay_oos_predictions(&stop_bars, &stop_oos, &cfg, 0.55);
+        assert_eq!(stop_rep.metrics.n_trades, 2);
+        assert_eq!(stop_rep.trades[0].side, "BUY");
+        assert_eq!(stop_rep.trades[1].side, "SELL");
+        assert_eq!(stop_rep.trades[1].date, "2026-01-02");
+
+        // 3. 5 valid liquid BUY candidates on one day execute ONLY the top-2 highest-score tickers.
+        let mut cap_bars = HashMap::new();
+        let mut cap_oos = Vec::new();
+        for (tk, score) in [
+            ("AAA.JK", 1.1),
+            ("BBB.JK", 2.5),
+            ("CCC.JK", 1.9),
+            ("DDD.JK", 3.2),
+            ("EEE.JK", 0.8),
+        ] {
+            cap_bars.insert(
+                tk.into(),
+                vec![
+                    mk_bar("2026-01-01", tk, 1000.0),
+                    mk_bar("2026-01-02", tk, 1000.0),
+                ],
+            );
+            cap_oos.push(bull("2026-01-02", tk, score));
+        }
+        let cap_rep = replay_oos_predictions(&cap_bars, &cap_oos, &cfg, 0.55);
+        assert_eq!(cap_rep.metrics.n_trades, 2);
+        let bought: Vec<&str> = cap_rep.trades.iter().map(|t| t.ticker.as_str()).collect();
+        assert_eq!(bought, vec!["DDD.JK", "BBB.JK"]);
+
+        // 4. Stopped-out ticker with a still-bullish prediction MUST NOT re-enter on the same bar.
+        let mut same_bar_bars = HashMap::new();
+        same_bar_bars.insert(
+            "CHRN.JK".into(),
+            vec![
+                mk_bar("2026-01-01", "CHRN.JK", 1000.0),
+                mk_bar("2026-01-02", "CHRN.JK", 940.0),
+            ],
+        );
+        let same_bar_oos = vec![
+            bull("2026-01-01", "CHRN.JK", 2.0),
+            bull("2026-01-02", "CHRN.JK", 2.0),
+        ];
+        let same_bar_rep = replay_oos_predictions(&same_bar_bars, &same_bar_oos, &cfg, 0.55);
+        assert_eq!(same_bar_rep.metrics.n_trades, 2);
+        assert_eq!(same_bar_rep.trades[0].side, "BUY");
+        assert_eq!(same_bar_rep.trades[1].side, "SELL");
+        assert_eq!(same_bar_rep.trades[1].date, "2026-01-02");
     }
 }

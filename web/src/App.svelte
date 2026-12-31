@@ -1895,15 +1895,15 @@
                       </span>
                     </td>
                     <td class="px-2 py-1.5 text-right {a.available ? deltaColor(a.total_return_pct) : 'text-[#727272]'}">
-                      {a.available ? `${a.total_return_pct.toFixed(2)}%` : '—'}
+                      {a.available ? `${a.total_return_pct.toFixed(2)}%` : '-'}
                     </td>
-                    <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? `${a.cagr_pct.toFixed(2)}%` : '—'}</td>
+                    <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? `${a.cagr_pct.toFixed(2)}%` : '-'}</td>
                     <td class="px-2 py-1.5 text-right text-white">{a.available ? a.sharpe.toFixed(2) : '-'}</td>
                     <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? a.sortino.toFixed(2) : '-'}</td>
                     <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available && a.deflated_sharpe != null ? `${(a.deflated_sharpe * 100).toFixed(0)}%` : '-'}</td>
                     <td class="px-2 py-1.5 text-right text-[#E22134]">{a.available ? `${a.max_drawdown_pct.toFixed(2)}%` : '-'}</td>
-                    <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? `${a.win_rate.toFixed(1)}%` : '—'}</td>
-                    <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? a.n_trades : '—'}</td>
+                    <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? `${a.win_rate.toFixed(1)}%` : '-'}</td>
+                    <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? a.n_trades : '-'}</td>
                     <td class="px-2 py-1.5 text-[#727272] max-w-[220px] truncate" title={a.notes}>{a.notes}</td>
                     <td class="px-3 py-1.5 text-right">
                       <button

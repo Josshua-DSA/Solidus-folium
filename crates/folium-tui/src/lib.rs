@@ -596,6 +596,21 @@ mod tests {
         assert_eq!(sz_zero.vol_kelly_lots, 0);
         assert_eq!(sz_zero.vol_kelly_notional_idr, 0.0);
 
+        // Non-finite NAV fails closed to 0 lots (never falls back to cash via f64::min(NaN, cash))
+        let sz_nan = compute_idx_sizing(
+            f64::NAN,
+            100_000_000.0,
+            1000.0,
+            950.0,
+            1100.0,
+            Some(0.65),
+            Some(0.20),
+            Some(0.20),
+            cfg,
+        );
+        assert_eq!(sz_nan.max_lots, 0);
+        assert_eq!(sz_nan.vol_kelly_lots, 0);
+
         // Benchmark (EW) return & alpha strictly from benchmark_curve
         let make_rep = |bm: Vec<folium_backtest::EquityPoint>, ret: f64| BacktestReport {
             strategy: "test".into(),

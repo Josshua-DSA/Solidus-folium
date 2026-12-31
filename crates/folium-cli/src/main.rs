@@ -8,7 +8,7 @@ use folium_domain::FoliumConfig;
 use folium_tui::TuiLaunchOptions;
 
 #[derive(Parser)]
-#[command(name = "folium", version, about = "Folium Terminal — Spotify Dark Rust Quant Platform")]
+#[command(name = "folium", version, about = "Folium Terminal - Obsidian Emerald Rust Quant Platform")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -32,7 +32,7 @@ enum Commands {
         #[arg(long, default_value_t = 8000)]
         port: u16,
     },
-    /// Start daemon and open Spotify Dark Web GUI in browser
+    /// Start daemon and open Obsidian Emerald Web GUI in browser
     Ui {
         #[arg(long, default_value_t = 8000)]
         port: u16,

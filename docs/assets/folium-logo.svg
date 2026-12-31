@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220" role="img" aria-labelledby="folium-logo-title folium-logo-desc">
+  <title id="folium-logo-title">Folium Terminal</title>
+  <desc id="folium-logo-desc">Folium Terminal geometric folded leaf and folio emblem with Obsidian Emerald theme identity. Stability in equity investing. Local, zero-leakage, built in Rust.</desc>
+  <defs>
+    <radialGradient id="emerald-glow" cx="12%" cy="50%" r="28%">
+      <stop offset="0%" stop-color="#1DB954" stop-opacity="0.11"/>
+      <stop offset="65%" stop-color="#1DB954" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#121212" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="leaf-left" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4ADE80"/>
+      <stop offset="100%" stop-color="#1DB954"/>
+    </linearGradient>
+    <linearGradient id="leaf-right" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1DB954"/>
+      <stop offset="100%" stop-color="#14833B"/>
+    </linearGradient>
+    <clipPath id="card-clip">
+      <rect x="0.5" y="0.5" width="959" height="219" rx="16"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#card-clip)">
+    <!-- Obsidian card surface -->
+    <rect x="0.5" y="0.5" width="959" height="219" rx="16" fill="#121212"/>
+    <rect x="0" y="0" width="960" height="220" fill="url(#emerald-glow)"/>
+
+    <!-- Subtle right-edge geometric grid accent -->
+    <g stroke="#282828" stroke-width="1" opacity="0.55">
+      <line x1="760" y1="0" x2="760" y2="220"/>
+      <line x1="800" y1="0" x2="800" y2="220"/>
+      <line x1="840" y1="0" x2="840" y2="220"/>
+      <line x1="880" y1="0" x2="880" y2="220"/>
+      <line x1="920" y1="0" x2="920" y2="220"/>
+      <line x1="720" y1="44" x2="960" y2="44"/>
+      <line x1="720" y1="88" x2="960" y2="88"/>
+      <line x1="720" y1="132" x2="960" y2="132"/>
+      <line x1="720" y1="176" x2="960" y2="176"/>
+    </g>
+    <!-- Soft fade over grid left side -->
+    <linearGradient id="grid-fade" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#121212" stop-opacity="1"/>
+      <stop offset="100%" stop-color="#121212" stop-opacity="0.18"/>
+    </linearGradient>
+    <rect x="720" y="0" width="240" height="220" fill="url(#grid-fade)"/>
+
+    <!-- Minimal rising stability curve accent inside grid -->
+    <polyline points="755,168 795,152 835,140 875,114 915,96 948,74" fill="none" stroke="#1DB954" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="0.38"/>
+    <circle cx="915" cy="96" r="2.8" fill="#4ADE80" opacity="0.65"/>
+
+    <!-- Emblem container frame -->
+    <rect x="52" y="47" width="126" height="126" rx="28" fill="#181818" stroke="#282828" stroke-width="1.2"/>
+
+    <!-- Geometric Folium leaf / folio mark (centered at 115, 110) -->
+    <g transform="translate(115, 110)">
+      <!-- Left folded folio-leaf plane -->
+      <path d="M 0,-43 C -26,-34 -42,-10 -39,20 C -26,34 -12,41 0,43 Z" fill="url(#leaf-left)"/>
+      <!-- Right folded folio-leaf plane -->
+      <path d="M 0,-43 C 26,-34 42,-10 39,20 C 26,34 12,41 0,43 Z" fill="url(#leaf-right)"/>
+      <!-- Inner subtle facet highlight -->
+      <path d="M -2,-34 C -18,-26 -29,-8 -27,13 C -18,22 -9,27 -2,29 Z" fill="#86EFAC" opacity="0.16"/>
+      <!-- Dark central spine / folio fold -->
+      <line x1="0" y1="-44" x2="0" y2="44" stroke="#121212" stroke-width="3.2" stroke-linecap="round"/>
+      <!-- Upward equity-curve leaf vein -->
+      <path d="M -22,18 L -8,7 L 0,11 L 12,-5 L 25,-16" fill="none" stroke="#121212" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" opacity="0.88"/>
+      <path d="M -22,18 L -8,7 L 0,11 L 12,-5 L 25,-16" fill="none" stroke="#E5FDE9" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" opacity="0.55"/>
+    </g>
+
+    <!-- Brand wordmark and identity copy -->
+    <text x="215" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="52" font-weight="800" letter-spacing="8" fill="#F3F4F6">FOLIUM</text>
+    <text x="217" y="129" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" letter-spacing="3.5" fill="#1DB954">TERMINAL &#xB7; IDX QUANT</text>
+    <text x="217" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="17" font-weight="400" fill="#9CA3AF">Stability in equity investing. Local, zero-leakage, built in Rust.</text>
+
+    <!-- Bottom-right subtle theme pill -->
+    <rect x="688" y="182" width="248" height="22" rx="11" fill="#181818" stroke="#282828" stroke-width="1"/>
+    <circle cx="702" cy="193" r="3" fill="#1DB954"/>
+    <text x="712" y="197" font-family="'JetBrains Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" letter-spacing="0.8" fill="#6B7280">OBSIDIAN EMERALD &#xB7; 12 RUST CRATES</text>
+  </g>
+
+  <!-- Crisp outer hairline border -->
+  <rect x="0.5" y="0.5" width="959" height="219" rx="16" fill="none" stroke="#282828" stroke-width="1"/>
+</svg>

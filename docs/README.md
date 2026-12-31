@@ -33,7 +33,7 @@ Finance-Pro/
   tests/                  Active Python ETL and ML-pack verification tests
   data/                   Local SQLite DBs (market, state, <5 MiB snapshot) and datasets
   artifacts/              Verified production ONNX models and research replay bundles
-  docs/                   Technical guide (this file) and design records
+  docs/                   Technical guide (this file), assets/ SVG brand visuals, and design records
 ```
 
 ### 12-Crate Rust Workspace and Companion Paths
@@ -50,7 +50,7 @@ Finance-Pro/
 | `crates/folium-backtest` | Walk-Forward Arena, net-edge replay gating, metrics, and HTML report generator |
 | `crates/folium-app` | Application facade (`execution.rs`, `market.rs`, `arena.rs`) shared by TUI and daemon |
 | `crates/folium-server` | Localhost Axum HTTP/WS daemon (`127.0.0.1`) serving embedded `web/dist` with ephemeral bootstrap token auth |
-| `crates/folium-tui` | Spotify Dark Ratatui terminal UI (`CMD`, `SCAN`, `INSPECT`, `PORTFOLIO`, `BACKTEST`, `SYSTEM`) with Unicode Braille charts |
+| `crates/folium-tui` | Obsidian Emerald Ratatui terminal UI (`CMD`, `SCAN`, `INSPECT`, `PORTFOLIO`, `BACKTEST`, `SYSTEM`) with Unicode Braille charts |
 | `crates/folium-cli` | Single `folium` binary entry point defined in [../Cargo.toml](../Cargo.toml) |
 | `web/` | Svelte 5 + Vite + TypeScript frontend (`src/App.svelte`, `src/lib/api.ts`) embedded at build time via `rust-embed` |
 | `ml_lab/` | Isolated `uv`-managed Python lab (`folium-ml` CLI, `kaggle_import.py`, `registry.py`, `validation.py`, and notebooks in [../ml_lab/kaggle/README.md](../ml_lab/kaggle/README.md)) |
@@ -98,11 +98,11 @@ Evaluated over `2023-08-01..2026-08-21` with `p_profit >= 0.55`, net spread `p_p
 
 | Strategy | Track | Total Return | Sharpe | Max Drawdown | Win Rate | Trades |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `Neural v001` | `production` | **+109.5%** | **0.79** | **-18.7%** | n/r | 239 |
-| `LightGBM v001` | `production` | +68.9% | 0.59 | -44.4% | n/r | 348 |
+| `Neural v001` | `production` | **+109.5%** | **0.79** | **-18.7%** | 47.9% | 239 |
+| `LightGBM v001` | `production` | +68.9% | 0.59 | -44.4% | 63.8% | 348 |
 | `Neural v002` | `production` | +55.6% | 0.49 | -23.7% | 51.3% | 379 |
-| `XGBoost v001` | `production` | +29.1% | 0.35 | -33.6% | n/r | 106 |
-| `Momentum 20D` | `baseline` | -26.6% | -0.80 | -42.1% | n/r | 697 |
+| `XGBoost v001` | `production` | +29.1% | 0.35 | -33.6% | 67.9% | 106 |
+| `Momentum 20D` | `baseline` | -26.6% | -0.80 | -42.1% | 27.0% | 697 |
 
 > Caveat: Historical IDX datasets carry upward survivorship bias toward currently listed issuers and do not yet model market-impact slippage on large orders in illiquid stocks.
 
@@ -125,7 +125,7 @@ Evaluated over `2023-08-01..2026-08-21` with `p_profit >= 0.55`, net spread `p_p
 ### Market Data Backfill and ML Pack Scripts
 
 ```bash
-# Backfill local SQLite market DB (data/ihsg_trading.db) from consolidated IDX Parquet history
+# Backfill local SQLite market DB (data/ihsg_trading.db: 457 IDX tickers, 978,593 rows, 2015-01-02..2026-12-23)
 python3 scripts/sync_market_db_from_parquet.py
 
 # Rebuild clean datasets, Kaggle ML packs, and the <5 MiB read-only snapshot
@@ -154,7 +154,8 @@ See [../ml_lab/kaggle/README.md](../ml_lab/kaggle/README.md) for the 4-phase cur
 ## Guardrails, Security, and Anti-Leakage Controls
 
 - **Track isolation:** `track='research'` bundles are replay-only and blocked from live order execution and promotion (`403 / ResearchTrackBlocked`).
-- **Single-active-production invariant:** SQLite enforces partial unique index `uq_production_per_type ON model_versions (model_type) WHERE stage = 'production'`. Promoting a newer version atomically archives the previous active model for that `model_type`.
+- **Single-active-production invariant:** SQLite retains the partial unique index `uq_production_per_type ON model_versions (model_type) WHERE stage = 'production'`, and promotion logic in `folium-storage` and `ml_lab` atomically archives all previously active `production` models across every `model_type` so only one production model is live at any time.
+- **Liquidity gate:** Live BUY signal scans in `folium-app` apply `MIN_LIVE_BUY_ADV_IDR` (`Rp 1B/day` 20-day average traded value) to filter out illiquid names before surfacing entries.
 - **Pre-trade risk and kill-switch:** [../config/config.yaml](../config/config.yaml) configures `backtest.initial_capital`, `risk.max_position_pct`, `risk.max_sector_pct`, `risk.daily_loss_limit`, and `risk.max_drawdown_stop` (mapped into `FoliumConfig` in `crates/folium-domain`). Pressing `K` in the TUI toggles the audited kill-switch and pins a persistent banner across narrow viewports. Orders and fills write to an append-only ledger.
 - **Localhost ephemeral-token auth:** `folium daemon` binds strictly to `127.0.0.1`. Startup writes an ephemeral token consumed via `/auth/bootstrap?token=...`; no external network listener is exposed by default.
 - **Anti-leakage and import verification:** chronological `PurgedWalkForwardCV`, backward `join_asof` (`avail_date <= date`, `date <= 2026-12-28`), fold-local `RobustNorm` baked into ONNX graphs, feature contract hash `90016f7aa96659cd9fa7504c672933fac7de2671779fbb6b7cae52bb20a9d461` matching [../spec/feature_spec.json](../spec/feature_spec.json), Zip Slip protection, probability simplex checks, ONNX `check_model` (no `ZipMap`), and CPU ONNX Runtime golden parity checks (`batch=1` and `batch=48`).

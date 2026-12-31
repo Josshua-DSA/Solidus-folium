@@ -233,8 +233,8 @@ def register_bundle(
         )
         if promote:
             prev = conn.execute(
-                "SELECT version_id FROM model_versions WHERE model_type = ? AND stage = 'production'",
-                (model_type,),
+                "SELECT version_id FROM model_versions WHERE track = 'production' AND stage = 'production' AND version_id != ?",
+                (version_id,),
             ).fetchall()
             for (prev_id,) in prev:
                 conn.execute(

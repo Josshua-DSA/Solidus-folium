@@ -269,3 +269,52 @@ fn arena_and_health_pick_up_promoted_neural_model() {
     assert_eq!(entry.track, "production");
     assert_eq!(entry.label, "Neural v001 (Prod)");
 }
+
+#[test]
+fn scan_signals_downgrades_illiquid_buy_to_hold() {
+    let dir = tempdir().unwrap();
+    let cfg = FoliumConfig::load_from_home(dir.path());
+    let app = FoliumApp::new(cfg).unwrap();
+    app.market.migrate().unwrap();
+
+    let build_uptrend = |ticker: &str, volume: i64| -> Vec<OhlcvBar> {
+        (0..35)
+            .map(|i| {
+                let px = 1000.0 + (i as f64) * 20.0;
+                OhlcvBar {
+                    date: format!("2026-{:02}-{:02}", 1 + (i / 28), (i % 28) + 1),
+                    ticker: ticker.to_string(),
+                    open: px,
+                    high: px + 10.0,
+                    low: px - 10.0,
+                    close: px,
+                    volume,
+                    log_return: None,
+                }
+            })
+            .collect()
+    };
+
+    app.market
+        .save_prices("ILLIQ.JK", &build_uptrend("ILLIQ.JK", 100))
+        .unwrap();
+    app.market
+        .save_prices("LIQ.JK", &build_uptrend("LIQ.JK", 2_000_000))
+        .unwrap();
+
+    let signals = app.scan_signals(10).unwrap();
+    let illiq = signals
+        .iter()
+        .find(|s| s.ticker == "ILLIQ.JK")
+        .expect("ILLIQ.JK signal present");
+    assert_eq!(illiq.signal, "HOLD");
+    assert_eq!(illiq.track, "momentum");
+    assert!(illiq.score_pct > 50.0);
+
+    let liq = signals
+        .iter()
+        .find(|s| s.ticker == "LIQ.JK")
+        .expect("LIQ.JK signal present");
+    assert_eq!(liq.signal, "BUY");
+    assert_eq!(liq.track, "momentum");
+}

@@ -134,7 +134,7 @@
   // Backtest & Arena state
   let arenaEntries = $state<ArenaEntry[]>([]);
   let btStrategyChoice = $state('momentum_20d');
-  let btThreshold = $state(0.45);
+  let btThreshold = $state(0.55);
   let btRunning = $state(false);
   let btDownloading = $state(false);
   let btError = $state('');
@@ -295,16 +295,30 @@
   const btOptions = $derived.by(() => {
     const opts: Array<{ id: string; label: string; mode: string; modelId?: string }> = [
       { id: 'momentum_20d', label: 'Momentum 20D (Baseline)', mode: 'momentum' },
-      { id: 'xgboost_v001', label: 'XGBoost v001 (Prod OOS)', mode: 'oos_replay', modelId: 'xgboost_v001' },
-      { id: 'lightgbm_v001', label: 'LightGBM v001 (Prod OOS)', mode: 'oos_replay', modelId: 'lightgbm_v001' },
     ];
-    const resId = snapMeta.active_research_model_id ?? 'idx_multimodal_lgbm_v1';
-    opts.push({
-      id: resId,
-      label: `${resId} (Research OOS)`,
-      mode: 'oos_replay',
-      modelId: resId,
-    });
+    if (health?.prod_model) {
+      const prodId = health.prod_model;
+      if (!opts.some((o) => o.id === prodId)) {
+        const arenaProd = arenaEntries.find((a) => a.strategy_id === prodId);
+        opts.push({
+          id: prodId,
+          label: arenaProd?.label ?? `${prodId} (Prod OOS)`,
+          mode: 'oos_replay',
+          modelId: prodId,
+        });
+      }
+    }
+    if (snapMeta.active_research_model_id) {
+      const resId = snapMeta.active_research_model_id;
+      if (!opts.some((o) => o.id === resId)) {
+        opts.push({
+          id: resId,
+          label: `${resId} (Research OOS)`,
+          mode: 'oos_replay',
+          modelId: resId,
+        });
+      }
+    }
     for (const a of arenaEntries) {
       if (!opts.some((o) => o.id === a.strategy_id)) {
         opts.push({

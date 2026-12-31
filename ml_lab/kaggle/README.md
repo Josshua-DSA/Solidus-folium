@@ -10,6 +10,7 @@ Clean, zero-leakage 4-phase workflow for training multi-architecture PyTorch Dee
 2. **Upload & Run a Notebook via `Save Version -> Save & Run All (Commit)` with GPU (`~35-60 min` each):**
    - **Track 1 (Live Drop-in Production ONNX `[batch, 29]`):** `01_idx_production_dl_onnx.ipynb` (`neural_v002`, 3-arch ensemble: Conv+GRU, Dilated TCN, explicit dot-product Self-Attention + GRN; auto-installs `onnx` and `onnxruntime` in Cell 0 if missing) -> outputs `/kaggle/working/neural_v002_bundle.zip`
    - **Track 2 (Multimodal 60-Bar Sequence Research):** `02_idx_multimodal_sequence_research.ipynb` (`idx_multimodal_dl_v2`, 2-arch ensemble: Conv+GRU+Attn, Dilated TCN+Transformer with cross-modal gated fusion; no extra pip installs needed) -> outputs `/kaggle/working/idx_multimodal_dl_v2_bundle.zip`
+   - **Track 3 (Pretrained Chronos-Bolt TSFM + Cross-Stock Alpha Transformer):** `03_idx_tsfm_cross_stock_alpha.ipynb` (`idx_tsfm_master_v2`, `amazon/chronos-bolt-small` 48M pretrained backbone + 3-member Cross-Stock Transformer/Mixer ensemble with volatility-adjusted `excess_ret / vol_20d` ListNet + Pearson IC loss and `p_profit - p_loss` `alpha_z` export; Internet On, auto-installs `chronos-forecasting`, use `GPU P100`, ~25-45 min) -> outputs `/kaggle/working/idx_tsfm_master_v2_bundle.zip`
 3. **Download the `.zip` artifact bundle** from Kaggle Output (place in `ml_lab/`).
 4. **Validate & Import via the fail-closed CLI gate:**
 
@@ -22,6 +23,9 @@ ml_lab/.venv/bin/folium-ml import-kaggle ml_lab/neural_v002_bundle.zip --promote
 
 # Track 2 (research-only replay + rebuild <5 MiB folium_snapshot.db)
 ml_lab/.venv/bin/folium-ml import-kaggle ml_lab/idx_multimodal_dl_v2_bundle.zip --rebuild-snapshot
+
+# Track 3 (pretrained Chronos-Bolt + Cross-Stock Transformer research replay)
+ml_lab/.venv/bin/folium-ml import-kaggle ml_lab/idx_tsfm_master_v2_bundle.zip --rebuild-snapshot
 ```
 
 > Research-track bundles are always blocked from live order execution and promotion (`403 / ResearchTrackBlocked`).
@@ -54,5 +58,9 @@ ml_lab/.venv/bin/folium-ml import-kaggle ml_lab/idx_multimodal_dl_v2_bundle.zip 
 | `xgboost_v001` | `production` | `0.6420` | `0.4277` | `0.9806` |
 | `lightgbm_v001` | `production` | `0.6423` | `0.4299` | `0.9794` |
 | `neural_v001` | `production` | `0.7148` | `0.5150` | `0.9171` |
+| `neural_v002` | `production` | `0.7207` | `0.5221` | `0.9005` |
 | `idx_multimodal_lgbm_v1` | `research` | `0.7275` | `0.5044` | `0.8890` |
 | `idx_multimodal_dl_v1` | `research` | `0.7328` | `0.5232` | `0.8855` |
+| `idx_tsfm_master_v1` | `research` | `0.7278` | `0.5026` | `0.8933` |
+
+> Active snapshot uses `idx_tsfm_master_v1_edge` (derived strictly from `idx_tsfm_master_v1`'s `p_profit - p_loss`, 60-day bear-market `RankIC +0.1672`, `ICIR +0.97`, beta `0.70-0.77`).

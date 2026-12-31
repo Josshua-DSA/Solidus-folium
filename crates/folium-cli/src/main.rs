@@ -50,9 +50,13 @@ enum Commands {
     },
     /// Run momentum backtest on local SQLite OHLCV
     Backtest,
-    /// Sync daily OHLCV bars from Yahoo Finance for one ticker
+    /// Sync daily OHLCV bars from Yahoo Finance for one ticker or in batch
     Sync {
-        ticker: String,
+        ticker: Option<String>,
+        #[arg(long)]
+        top: Option<usize>,
+        #[arg(long)]
+        all: bool,
     },
     /// List registered ML models and tracks
     Models,
@@ -132,9 +136,34 @@ async fn main() -> anyhow::Result<()> {
             let rep = app.run_backtest(&BacktestConfig::default())?;
             println!("{}", serde_json::to_string_pretty(&rep.metrics)?);
         }
-        Commands::Sync { ticker } => {
-            let n = app.sync_ticker(&ticker).await?;
-            println!("Synced {n} rows for {ticker}");
+        Commands::Sync { ticker, top, all } => {
+            if let Some(t) = ticker {
+                let n = app.sync_ticker(&t).await?;
+                println!("Synced {n} rows for {t}");
+            } else if all || top.is_some() {
+                let results = app.sync_batch(if all { None } else { top }).await?;
+                let mut ok = 0usize;
+                let mut failed = 0usize;
+                let mut total_rows = 0usize;
+                let mut errs = Vec::new();
+                for (tk, rows, err) in results {
+                    if let Some(msg) = err {
+                        failed += 1;
+                        if errs.len() < 5 {
+                            errs.push(format!("{tk}: {msg}"));
+                        }
+                    } else {
+                        ok += 1;
+                        total_rows += rows;
+                    }
+                }
+                println!("Batch sync complete: ok={ok}, failed={failed}, total_rows={total_rows}");
+                for e in errs {
+                    println!("  error: {e}");
+                }
+            } else {
+                anyhow::bail!("Provide a ticker, --top <N>, or --all");
+            }
         }
         Commands::Models => {
             println!("{}", serde_json::to_string_pretty(&app.list_models()?)?);

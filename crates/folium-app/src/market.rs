@@ -3,12 +3,14 @@ use folium_features::{compute_features_single, export_dataset_parquet, sma, LOOK
 
 use crate::{AppResult, FoliumApp, ScannerSignal, TechnicalSnapshot, TickerInspectData};
 
+const MIN_LIVE_BUY_ADV_IDR: f64 = 1_000_000_000.0;
+
 impl FoliumApp {
     pub fn scan_signals(&self, limit: usize) -> AppResult<Vec<ScannerSignal>> {
         let tickers = self.market.get_available_tickers()?;
         let model = self.try_load_production_model();
         let mut out = Vec::new();
-        for tk in tickers.into_iter().take(limit.clamp(1, 200)) {
+        for tk in tickers.into_iter().take(limit.clamp(1, 500)) {
             let Ok(bars) = self.market.load_ohlcv(&tk, Some(60)) else {
                 continue;
             };
@@ -16,10 +18,16 @@ impl FoliumApp {
                 continue;
             }
             let last = &bars[bars.len() - 1];
+            let adv_window = &bars[bars.len().saturating_sub(20)..];
+            let adv20 = adv_window
+                .iter()
+                .map(|b| b.close * (b.volume as f64))
+                .sum::<f64>()
+                / (adv_window.len() as f64);
             let feats = compute_features_single(&bars);
             let f_last = &feats[feats.len() - 1];
 
-            let (signal, score_pct, p_l, p_n, p_p, track, model_id) = if let Some(ref m) = model {
+            let (mut signal, score_pct, p_l, p_n, p_p, track, model_id) = if let Some(ref m) = model {
                 if let Ok(probs) = m.predict_single(f_last) {
                     let edge = probs[2] - probs[0];
                     let sig = if probs[2] >= 0.55 && edge >= 0.05 {
@@ -45,6 +53,10 @@ impl FoliumApp {
             } else {
                 Self::momentum_fallback(&bars)
             };
+
+            if signal == "BUY" && (!adv20.is_finite() || adv20 < MIN_LIVE_BUY_ADV_IDR) {
+                signal = "HOLD".to_string();
+            }
 
             let sl = last.close * 0.97;
             let tp = last.close * 1.045;
@@ -132,6 +144,39 @@ impl FoliumApp {
             }
         }
         Ok(export_dataset_parquet(&panels, out_path)?)
+    }
+
+    pub async fn sync_batch(
+        &self,
+        top_n: Option<usize>,
+    ) -> AppResult<Vec<(String, usize, Option<String>)>> {
+        let mut tickers = match self.snapshot.screener(false, 0.0, 1000) {
+            Ok(mut rows) if !rows.is_empty() => {
+                rows.sort_by(|a, b| {
+                    b.adv20_idr
+                        .unwrap_or(0.0)
+                        .total_cmp(&a.adv20_idr.unwrap_or(0.0))
+                        .then_with(|| a.symbol.cmp(&b.symbol))
+                });
+                rows.into_iter().map(|r| r.symbol).collect()
+            }
+            _ => self.market.get_available_tickers()?,
+        };
+        if let Some(n) = top_n {
+            tickers.truncate(n);
+        }
+        let total = tickers.len();
+        let mut results = Vec::with_capacity(total);
+        for (idx, tk) in tickers.into_iter().enumerate() {
+            match self.sync_ticker(&tk).await {
+                Ok(rows) => results.push((tk, rows, None)),
+                Err(e) => results.push((tk, 0, Some(e.to_string()))),
+            }
+            if idx + 1 < total {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        }
+        Ok(results)
     }
 }
 

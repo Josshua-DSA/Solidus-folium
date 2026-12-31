@@ -217,6 +217,29 @@ def test_import_production_neural_zip_and_idempotency(tmp_path: pathlib.Path) ->
     assert ("xgboost_v001", "xgboost", "production", "production") in rows
 
 
+def test_promote_neural_archives_prior_production_xgboost_and_audits(tmp_path: pathlib.Path) -> None:
+    bundle = _build_minimal_onnx_bundle(tmp_path / "src_neural_promote")
+    zpath = _zip_dir(bundle, tmp_path / "neural_v001_promote.zip")
+    artifacts = tmp_path / "artifacts"
+    state_db = tmp_path / "state.db"
+    _seed_legacy_state_db(state_db)
+
+    res = import_kaggle_bundle(zpath, artifacts_dir=artifacts, state_db=state_db, promote=True)
+    assert res["status"] == "imported"
+    assert res["promoted"] is True
+
+    conn = sqlite3.connect(str(state_db))
+    stages = dict(conn.execute("SELECT version_id, stage FROM model_versions").fetchall())
+    audit = conn.execute(
+        "SELECT version_id, from_stage, to_stage, reason FROM promotion_audit_log ORDER BY id ASC"
+    ).fetchall()
+    conn.close()
+
+    assert stages == {"xgboost_v001": "archived", "neural_v001": "production"}
+    assert ("xgboost_v001", "production", "archived", "Superseded by neural_v001") in audit
+    assert any(r[0] == "neural_v001" and r[1] == "staging" and r[2] == "production" for r in audit)
+
+
 @pytest.mark.parametrize(
     "case",
     ["tamper_onnx", "bad_schema", "bad_golden", "future_date", "bad_prob_sum", "zip_slip"],

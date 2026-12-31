@@ -374,18 +374,24 @@ pub(crate) fn tab_hitboxes(width: u16, has_ks: bool) -> Vec<(Screen, u16, u16)> 
 pub(crate) struct IdxSizingPreview {
     pub(crate) max_lots: i64,
     pub(crate) notional_idr: f64,
+    pub(crate) vol_kelly_lots: i64,
+    pub(crate) vol_kelly_notional_idr: f64,
     pub(crate) risk_sl_idr: f64,
     pub(crate) risk_nav_pct: f64,
     pub(crate) tp_gain_idr: f64,
     pub(crate) rt_fee_pct: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_idx_sizing(
     nav_idr: f64,
     cash_idr: f64,
     price_idr: f64,
     sl_idr: f64,
     tp_idr: f64,
+    p_profit: Option<f64>,
+    p_loss: Option<f64>,
+    est_vol_ann: Option<f64>,
     cfg: &FoliumConfig,
 ) -> IdxSizingPreview {
     let buy_fee = cfg.commission_buy_pct + cfg.bei_levy_pct;
@@ -399,6 +405,20 @@ pub(crate) fn compute_idx_sizing(
     } else {
         0
     };
+    let vol_kelly_pct = folium_backtest::vol_kelly_position_pct(
+        cfg.risk.max_position_pct,
+        p_profit,
+        p_loss,
+        est_vol_ann,
+        0.20,
+    );
+    let vk_cap = (nav_idr * vol_kelly_pct).min(cash_idr).max(0.0);
+    let vol_kelly_lots = if lot_cost.is_finite() && lot_cost > 0.0 && vk_cap.is_finite() {
+        ((vk_cap / lot_cost).floor().max(0.0) as i64).min(max_lots)
+    } else {
+        0
+    };
+    let vol_kelly_notional_idr = (vol_kelly_lots as f64) * (LOT_SIZE as f64) * price_idr.max(0.0);
     let shares = (max_lots as f64) * (LOT_SIZE as f64);
     let notional_idr = shares * price_idr.max(0.0);
     let risk_sl_idr = (price_idr - sl_idr).max(0.0) * shares;
@@ -411,6 +431,8 @@ pub(crate) fn compute_idx_sizing(
     IdxSizingPreview {
         max_lots,
         notional_idr,
+        vol_kelly_lots,
+        vol_kelly_notional_idr,
         risk_sl_idr,
         risk_nav_pct,
         tp_gain_idr,

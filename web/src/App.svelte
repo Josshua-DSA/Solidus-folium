@@ -1871,6 +1871,7 @@
                   <th class="text-right px-2 py-2">CAGR</th>
                   <th class="text-right px-2 py-2">Sharpe</th>
                   <th class="text-right px-2 py-2">Sortino</th>
+                  <th class="text-right px-2 py-2">DSR</th>
                   <th class="text-right px-2 py-2">Max DD</th>
                   <th class="text-right px-2 py-2">Win Rate</th>
                   <th class="text-right px-2 py-2">Trades</th>
@@ -1897,9 +1898,10 @@
                       {a.available ? `${a.total_return_pct.toFixed(2)}%` : '—'}
                     </td>
                     <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? `${a.cagr_pct.toFixed(2)}%` : '—'}</td>
-                    <td class="px-2 py-1.5 text-right text-white">{a.available ? a.sharpe.toFixed(2) : '—'}</td>
-                    <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? a.sortino.toFixed(2) : '—'}</td>
-                    <td class="px-2 py-1.5 text-right text-[#E22134]">{a.available ? `${a.max_drawdown_pct.toFixed(2)}%` : '—'}</td>
+                    <td class="px-2 py-1.5 text-right text-white">{a.available ? a.sharpe.toFixed(2) : '-'}</td>
+                    <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? a.sortino.toFixed(2) : '-'}</td>
+                    <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available && a.deflated_sharpe != null ? `${(a.deflated_sharpe * 100).toFixed(0)}%` : '-'}</td>
+                    <td class="px-2 py-1.5 text-right text-[#E22134]">{a.available ? `${a.max_drawdown_pct.toFixed(2)}%` : '-'}</td>
                     <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? `${a.win_rate.toFixed(1)}%` : '—'}</td>
                     <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? a.n_trades : '—'}</td>
                     <td class="px-2 py-1.5 text-[#727272] max-w-[220px] truncate" title={a.notes}>{a.notes}</td>
@@ -1918,7 +1920,7 @@
                   </tr>
                 {:else}
                   <tr>
-                    <td colspan="11" class="px-3 py-3 text-[#727272]">Arena entries unavailable (check session authentication).</td>
+                    <td colspan="12" class="px-3 py-3 text-[#727272]">Arena entries unavailable (check session authentication).</td>
                   </tr>
                 {/each}
               </tbody>
@@ -1981,7 +1983,7 @@
         {/if}
 
         {#if backtest}
-          <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 mono">
+          <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2 mono">
             {#each [
               ['Strategy', backtest.strategy],
               ['Total Ret', `${backtest.metrics.total_return_pct.toFixed(2)}%`],
@@ -1989,6 +1991,9 @@
               ['Sharpe', backtest.metrics.sharpe_ratio.toFixed(2)],
               ['Sortino', backtest.metrics.sortino_ratio.toFixed(2)],
               ['Max DD', `${backtest.metrics.max_drawdown_pct.toFixed(2)}%`],
+              ['Ulcer', backtest.metrics.ulcer_index != null ? `${backtest.metrics.ulcer_index.toFixed(2)}%` : '-'],
+              ['Pain', backtest.metrics.pain_ratio != null ? backtest.metrics.pain_ratio.toFixed(2) : '-'],
+              ['DSR', backtest.metrics.deflated_sharpe != null ? `${(backtest.metrics.deflated_sharpe * 100).toFixed(0)}%` : '-'],
               ['Win Rate', `${backtest.metrics.win_rate_pct.toFixed(1)}%`],
               ['Trades', `${backtest.metrics.n_trades}`],
             ] as [k, v]}

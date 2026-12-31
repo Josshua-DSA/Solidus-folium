@@ -382,12 +382,16 @@ pub fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         let mut sz_lines = Vec::new();
         if sum.positions.is_empty() {
             if let Some(sig) = cands.get(cand_idx).copied() {
+                // shortcut: ScannerSignal carries no annual vol; pass None to avoid DB queries during draw
                 let sz = compute_idx_sizing(
                     sum.nav_idr,
                     sum.cash_idr,
                     sig.price_idr,
                     sig.stop_loss_idr,
                     sig.take_profit_idr,
+                    sig.p_profit,
+                    sig.p_loss,
+                    None,
                     cfg,
                 );
                 let mut hdr = split_ticker_spans(&sig.ticker, t);
@@ -410,12 +414,12 @@ pub fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
                 if sz.max_lots == 0 {
                     sz_lines.push(Line::from(Span::styled(
-                        "Max Lots: 0 lots (cap/cash too low for 1 lot + fee)",
+                        "Hard Cap: 0 lots (cap/cash too low for 1 lot + fee)",
                         t.warning(),
                     )));
                 } else {
                     sz_lines.push(Line::from(vec![
-                        Span::styled("Max Lots  ", t.muted()),
+                        Span::styled("Hard Cap  ", t.muted()),
                         Span::styled(
                             format!("{} lot", sz.max_lots),
                             t.header(),
@@ -426,6 +430,14 @@ pub fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                         ),
                     ]));
                 }
+                sz_lines.push(Line::from(vec![
+                    Span::styled("Vol-Kelly ", t.muted()),
+                    Span::styled(format!("{} lot", sz.vol_kelly_lots), t.header()),
+                    Span::styled(
+                        format!(" ({})", fmt_idr_compact(sz.vol_kelly_notional_idr)),
+                        t.label(),
+                    ),
+                ]));
                 sz_lines.push(Line::from(vec![
                     Span::styled("Risk->SL  ", t.muted()),
                     Span::styled("▼", t.negative_glyph()),

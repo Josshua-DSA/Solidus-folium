@@ -8,9 +8,12 @@ use arrow::array::{
     TimestampNanosecondArray,
 };
 use chrono::{DateTime, Duration, NaiveDate};
-use folium_domain::{OhlcvBar, Side, SEN_PER_IDR};
+use folium_domain::{is_idx_ara_locked, is_idx_arb_locked, OhlcvBar, Side, SEN_PER_IDR};
 use folium_execution::TransactionCostModel;
-use folium_features::math::{max_drawdown, sharpe_ratio, sortino_ratio};
+use folium_features::math::{
+    annualized_volatility, deflated_sharpe_ratio, max_drawdown, pain_ratio, sharpe_ratio,
+    sortino_ratio, ulcer_index,
+};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -35,6 +38,11 @@ pub struct BacktestConfig {
     pub position_pct: f64,
     pub commission_pct: f64,
     pub slippage_pct: f64,
+    pub min_adv20_idr: f64,
+    pub max_adv_participation: f64,
+    pub use_vol_kelly_sizing: bool,
+    pub target_annual_vol: f64,
+    pub n_trials: usize,
 }
 
 impl Default for BacktestConfig {
@@ -45,6 +53,11 @@ impl Default for BacktestConfig {
             position_pct: 0.25,
             commission_pct: 0.0015,
             slippage_pct: 0.0005,
+            min_adv20_idr: 1_000_000_000.0,
+            max_adv_participation: 0.05,
+            use_vol_kelly_sizing: true,
+            target_annual_vol: 0.20,
+            n_trials: 9,
         }
     }
 }
@@ -77,6 +90,16 @@ pub struct BacktestMetrics {
     pub win_rate_pct: f64,
     pub j_value: f64,
     pub n_trades: usize,
+    #[serde(default)]
+    pub ulcer_index: f64,
+    #[serde(default)]
+    pub pain_ratio: f64,
+    #[serde(default)]
+    pub deflated_sharpe: f64,
+    #[serde(default)]
+    pub blocked_illiquid: usize,
+    #[serde(default)]
+    pub blocked_ara_arb: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +131,10 @@ pub struct ArenaEntry {
     pub n_trades: usize,
     pub folds: Vec<FoldMetrics>,
     pub notes: String,
+    #[serde(default)]
+    pub ulcer_index: f64,
+    #[serde(default)]
+    pub deflated_sharpe: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +168,40 @@ fn round_idx_px_sen(px: f64) -> i64 {
     let px_whole_idr = px.round().max(1.0) as i64;
     let tick = folium_domain::idx_tick_size_idr(px_whole_idr);
     (((px_whole_idr + tick / 2) / tick) * tick).max(1) * SEN_PER_IDR
+}
+
+// shortcut: single-asset inverse-vol + quarter-Kelly sizing with fixed b=1.5 instead of full cross-asset HRP covariance; upgrade when portfolio concurrently holds >= 8 positions
+pub fn vol_kelly_position_pct(
+    base_max_pct: f64,
+    p_profit: Option<f64>,
+    p_loss: Option<f64>,
+    vol_20d_ann: Option<f64>,
+    target_annual_vol: f64,
+) -> f64 {
+    if !base_max_pct.is_finite() || base_max_pct <= 0.0 {
+        return 0.0;
+    }
+    const B: f64 = 1.5;
+    let kelly_pct = match (p_profit, p_loss) {
+        (Some(pp), Some(pl)) => {
+            if !pp.is_finite() || !pl.is_finite() {
+                return 0.0;
+            }
+            let raw_kelly = ((pp.clamp(0.0, 1.0) * B - pl.clamp(0.0, 1.0)) / B).max(0.0);
+            if raw_kelly <= 1e-12 {
+                return 0.0;
+            }
+            (0.25 * raw_kelly).min(base_max_pct)
+        }
+        _ => base_max_pct,
+    };
+    if let Some(v) = vol_20d_ann {
+        if v.is_finite() && v > 0.05 && target_annual_vol.is_finite() && target_annual_vol > 0.0 {
+            let vol_mult = (target_annual_vol / v).clamp(0.25, 1.0);
+            return (kelly_pct * vol_mult).clamp(0.0, base_max_pct);
+        }
+    }
+    kelly_pct.clamp(0.0, base_max_pct)
 }
 
 /// Momentum strategy returning {-1, 0, 1} signal per bar (strictly causal).
@@ -359,6 +420,9 @@ fn finalize_report(
     wins: usize,
     closed: usize,
     fold_ids_by_date: Option<&HashMap<String, i64>>,
+    n_trials: usize,
+    blocked_illiquid: usize,
+    blocked_ara_arb: usize,
 ) -> BacktestReport {
     let equity_curve = build_equity_curve(&dates, &equity_vals, initial_capital_idr);
     let benchmark_curve = build_benchmark_curve(&dates, by_ticker_date, initial_capital_idr);
@@ -387,6 +451,9 @@ fn finalize_report(
     let sh = sharpe_ratio(&daily_rets, 0.0, 252.0);
     let so = sortino_ratio(&daily_rets, 0.0, 252.0);
     let mdd = max_drawdown(&equity_vals);
+    let ui = ulcer_index(&equity_vals);
+    let pr = pain_ratio(cagr * 100.0, ui);
+    let dsr = deflated_sharpe_ratio(&daily_rets, n_trials, 252.0);
     let pf = if gross_loss > 1e-6 {
         Some(gross_profit / gross_loss)
     } else {
@@ -415,11 +482,108 @@ fn finalize_report(
             win_rate_pct: finite_or_zero(win_rate),
             j_value: finite_or_zero(j_val),
             n_trades: trades.len(),
+            ulcer_index: finite_or_zero(ui),
+            pain_ratio: finite_or_zero(pr),
+            deflated_sharpe: finite_or_zero(dsr),
+            blocked_illiquid,
+            blocked_ara_arb,
         },
         equity_curve,
         trades,
         folds,
         benchmark_curve,
+    }
+}
+
+type CausalBarStats<'a> = (&'a OhlcvBar, Option<f64>, Option<f64>, Option<f64>);
+
+struct CausalBarIndex<'a> {
+    by_ticker_date: HashMap<String, HashMap<String, f64>>,
+    stats_by_ticker_date: HashMap<&'a str, HashMap<&'a str, CausalBarStats<'a>>>,
+    deduped_by_ticker: HashMap<&'a str, Vec<&'a OhlcvBar>>,
+}
+
+fn build_causal_bar_index<'a>(
+    tickers_bars: impl IntoIterator<Item = (&'a str, &'a [OhlcvBar])>,
+) -> CausalBarIndex<'a> {
+    let mut by_ticker_date: HashMap<String, HashMap<String, f64>> = HashMap::new();
+    let mut stats_by_ticker_date: HashMap<&'a str, HashMap<&'a str, CausalBarStats<'a>>> =
+        HashMap::new();
+    let mut deduped_by_ticker: HashMap<&'a str, Vec<&'a OhlcvBar>> = HashMap::new();
+
+    for (tk, bars) in tickers_bars {
+        let mut sorted_bars: Vec<&OhlcvBar> = bars.iter().collect();
+        // Stable sort preserves input order so deduplication keeps the last bar per date.
+        sorted_bars.sort_by(|a, b| a.date.cmp(&b.date));
+        let mut deduped: Vec<&OhlcvBar> = Vec::with_capacity(sorted_bars.len());
+        for bar in sorted_bars {
+            if let Some(last) = deduped.last_mut() {
+                if last.date == bar.date {
+                    *last = bar;
+                    continue;
+                }
+            }
+            deduped.push(bar);
+        }
+
+        let pmap = by_ticker_date.entry(tk.to_string()).or_default();
+        let mut smap: HashMap<&'a str, CausalBarStats<'a>> = HashMap::with_capacity(deduped.len());
+        let mut rets_buf: Vec<f64> = Vec::with_capacity(20);
+        for (idx, &bar) in deduped.iter().enumerate() {
+            pmap.insert(bar.date.clone(), bar.close);
+            let prev_close = if idx > 0 {
+                Some(deduped[idx - 1].close)
+            } else {
+                None
+            };
+            let win_start = idx.saturating_sub(19);
+            let mut dv_sum = 0.0_f64;
+            let mut dv_cnt = 0usize;
+            for b in &deduped[win_start..=idx] {
+                if b.close.is_finite() && b.close > 0.0 && b.volume > 0 {
+                    let dv = b.close * (b.volume as f64);
+                    if dv.is_finite() && dv > 0.0 {
+                        dv_sum += dv;
+                        dv_cnt += 1;
+                    }
+                }
+            }
+            let adv20_idr = if dv_cnt > 0 {
+                let mean = dv_sum / (dv_cnt as f64);
+                if mean.is_finite() && mean > 0.0 {
+                    Some(mean)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            rets_buf.clear();
+            let ret_start = win_start.max(1);
+            if idx >= ret_start {
+                for j in ret_start..=idx {
+                    let prev = deduped[j - 1].close;
+                    let curr = deduped[j].close;
+                    if prev.is_finite() && prev > 0.0 && curr.is_finite() && curr > 0.0 {
+                        rets_buf.push((curr / prev) - 1.0);
+                    }
+                }
+            }
+            let vol_20d_ann = if rets_buf.len() >= 5 {
+                Some(annualized_volatility(&rets_buf, 252.0))
+            } else {
+                None
+            };
+            smap.insert(bar.date.as_str(), (bar, prev_close, adv20_idr, vol_20d_ann));
+        }
+        stats_by_ticker_date.insert(tk, smap);
+        deduped_by_ticker.insert(tk, deduped);
+    }
+
+    CausalBarIndex {
+        by_ticker_date,
+        stats_by_ticker_date,
+        deduped_by_ticker,
     }
 }
 
@@ -434,18 +598,22 @@ pub fn run_momentum_backtest(
         ..TransactionCostModel::default()
     };
 
-    let mut date_set: BTreeSet<String> = Default::default();
-    let mut by_ticker_date: HashMap<String, HashMap<String, f64>> = HashMap::new();
-    let mut sig_by_ticker_date: HashMap<String, HashMap<String, i32>> = HashMap::new();
+    let bar_index = build_causal_bar_index(
+        panels
+            .iter()
+            .map(|(tk, bars)| (tk.as_str(), bars.as_slice())),
+    );
 
-    for (tk, bars) in panels {
-        let sigs = momentum_signals(bars, cfg.momentum_window);
-        let pmap = by_ticker_date.entry(tk.clone()).or_default();
-        let smap = sig_by_ticker_date.entry(tk.clone()).or_default();
-        for (bar, s) in bars.iter().zip(sigs) {
+    let mut date_set: BTreeSet<String> = Default::default();
+    let mut sig_by_ticker_date: HashMap<&str, HashMap<&str, i32>> = HashMap::new();
+
+    for (tk, deduped) in &bar_index.deduped_by_ticker {
+        let owned: Vec<OhlcvBar> = deduped.iter().map(|b| (*b).clone()).collect();
+        let sigs = momentum_signals(&owned, cfg.momentum_window);
+        let smap = sig_by_ticker_date.entry(*tk).or_default();
+        for (bar, s) in deduped.iter().zip(sigs) {
             date_set.insert(bar.date.clone());
-            pmap.insert(bar.date.clone(), bar.close);
-            smap.insert(bar.date.clone(), s);
+            smap.insert(bar.date.as_str(), s);
         }
     }
 
@@ -460,31 +628,60 @@ pub fn run_momentum_backtest(
     let mut gross_loss = 0.0_f64;
     let mut wins = 0usize;
     let mut closed = 0usize;
+    let mut blocked_illiquid = 0usize;
+    let mut blocked_ara_arb = 0usize;
 
     for date in date_set {
         for (tk, _) in panels {
-            if let Some(&px) = by_ticker_date.get(tk).and_then(|m| m.get(&date)) {
-                last_price.insert(tk.clone(), px);
+            if let Some(&px) = bar_index.by_ticker_date.get(tk).and_then(|m| m.get(&date)) {
+                if px.is_finite() && px > 0.0 {
+                    last_price.insert(tk.clone(), px);
+                }
             }
             let sig = *sig_by_ticker_date
-                .get(tk)
-                .and_then(|m| m.get(&date))
+                .get(tk.as_str())
+                .and_then(|m| m.get(date.as_str()))
                 .unwrap_or(&0);
-            let Some(&px) = last_price.get(tk) else {
+            if sig == 0 {
+                continue;
+            }
+            let Some(&(bar, prev_close, adv20, _)) = bar_index
+                .stats_by_ticker_date
+                .get(tk.as_str())
+                .and_then(|m| m.get(date.as_str()))
+            else {
                 continue;
             };
-            if px <= 0.0 {
+            let px = bar.close;
+            if !px.is_finite() || px <= 0.0 {
                 continue;
             }
             let held = *shares_held.get(tk).unwrap_or(&0);
             let rounded_px_sen = round_idx_px_sen(px);
 
             if sig == 1 && held == 0 {
-                let budget = cash_idr * cfg.position_pct;
+                if cfg.min_adv20_idr > 0.0
+                    && adv20.map(|a| a < cfg.min_adv20_idr).unwrap_or(true)
+                {
+                    blocked_illiquid += 1;
+                    continue;
+                }
+                if prev_close.map(|pc| is_idx_ara_locked(bar, pc)).unwrap_or(false) {
+                    blocked_ara_arb += 1;
+                    continue;
+                }
+                let mut budget = cash_idr * cfg.position_pct;
+                if cfg.max_adv_participation > 0.0 {
+                    if let Some(a) = adv20 {
+                        budget = budget.min(a * cfg.max_adv_participation);
+                    }
+                }
                 let lots = (budget / (px * 100.0)).floor() as i64;
                 if lots > 0 {
                     let qty = lots * 100;
-                    if let Ok(cb) = cost_model.compute(Side::Buy, qty, rounded_px_sen) {
+                    if let Ok(cb) =
+                        cost_model.compute_with_adv(Side::Buy, qty, rounded_px_sen, adv20)
+                    {
                         let req = (-cb.cash_impact_sen as f64) / (SEN_PER_IDR as f64);
                         if req <= cash_idr {
                             cash_idr -= req;
@@ -503,7 +700,12 @@ pub fn run_momentum_backtest(
                     }
                 }
             } else if sig == -1 && held >= 100 {
-                if let Ok(cb) = cost_model.compute(Side::Sell, held, rounded_px_sen) {
+                if prev_close.map(|pc| is_idx_arb_locked(bar, pc)).unwrap_or(false) {
+                    blocked_ara_arb += 1;
+                    continue;
+                }
+                if let Ok(cb) = cost_model.compute_with_adv(Side::Sell, held, rounded_px_sen, adv20)
+                {
                     let proceeds = (cb.cash_impact_sen as f64) / (SEN_PER_IDR as f64);
                     let exec_idr = (cb.execution_price_sen as f64) / (SEN_PER_IDR as f64);
                     let entry = *avg_cost.get(tk).unwrap_or(&exec_idr);
@@ -543,13 +745,16 @@ pub fn run_momentum_backtest(
         dates_vec,
         equity_vals,
         trades,
-        &by_ticker_date,
+        &bar_index.by_ticker_date,
         cfg.initial_capital_idr,
         gross_profit,
         gross_loss,
         wins,
         closed,
         None,
+        cfg.n_trials,
+        blocked_illiquid,
+        blocked_ara_arb,
     )
 }
 
@@ -579,6 +784,9 @@ pub fn replay_oos_predictions(
             0,
             0,
             None,
+            cfg.n_trials,
+            0,
+            0,
         );
     }
 
@@ -592,14 +800,16 @@ pub fn replay_oos_predictions(
     let min_date = preds_by_date.keys().next().cloned().unwrap_or_default();
     let max_date = preds_by_date.keys().next_back().cloned().unwrap_or_default();
 
+    let bar_index = build_causal_bar_index(
+        bars_by_ticker
+            .iter()
+            .map(|(tk, bars)| (tk.as_str(), bars.as_slice())),
+    );
     let mut date_set: BTreeSet<String> = preds_by_date.keys().cloned().collect();
-    let mut by_ticker_date: HashMap<String, HashMap<String, f64>> = HashMap::new();
-    for (tk, bars) in bars_by_ticker {
-        let pmap = by_ticker_date.entry(tk.clone()).or_default();
-        for b in bars {
-            pmap.insert(b.date.clone(), b.close);
-            if b.date >= min_date && b.date <= max_date {
-                date_set.insert(b.date.clone());
+    for pmap in bar_index.by_ticker_date.values() {
+        for d in pmap.keys() {
+            if *d >= min_date && *d <= max_date {
+                date_set.insert(d.clone());
             }
         }
     }
@@ -615,11 +825,13 @@ pub fn replay_oos_predictions(
     let mut gross_loss = 0.0_f64;
     let mut wins = 0usize;
     let mut closed = 0usize;
+    let mut blocked_illiquid = 0usize;
+    let mut blocked_ara_arb = 0usize;
 
     for date in date_set {
-        for (tk, pmap) in &by_ticker_date {
+        for (tk, pmap) in &bar_index.by_ticker_date {
             if let Some(&px) = pmap.get(&date) {
-                if px > 0.0 {
+                if px.is_finite() && px > 0.0 {
                     last_price.insert(tk.clone(), px);
                 }
             }
@@ -639,13 +851,24 @@ pub fn replay_oos_predictions(
                         || (p.p_profit < threshold * 0.75
                             && p.alpha_z.map(|z| z <= 0.0).unwrap_or(true));
                     if bearish {
-                        let held = *shares_held.get(&tk).unwrap_or(&0);
-                        let Some(&px) = last_price.get(&tk) else {
+                        let Some(&(bar, prev_close, adv20, _)) = bar_index
+                            .stats_by_ticker_date
+                            .get(tk.as_str())
+                            .and_then(|m| m.get(date.as_str()))
+                        else {
                             continue;
                         };
-                        if held >= 100 && px > 0.0 {
+                        let held = *shares_held.get(&tk).unwrap_or(&0);
+                        let px = bar.close;
+                        if held >= 100 && px.is_finite() && px > 0.0 {
+                            if prev_close.map(|pc| is_idx_arb_locked(bar, pc)).unwrap_or(false) {
+                                blocked_ara_arb += 1;
+                                continue;
+                            }
                             let rounded_px_sen = round_idx_px_sen(px);
-                            if let Ok(cb) = cost_model.compute(Side::Sell, held, rounded_px_sen) {
+                            if let Ok(cb) =
+                                cost_model.compute_with_adv(Side::Sell, held, rounded_px_sen, adv20)
+                            {
                                 let proceeds = (cb.cash_impact_sen as f64) / (SEN_PER_IDR as f64);
                                 let exec_idr =
                                     (cb.execution_price_sen as f64) / (SEN_PER_IDR as f64);
@@ -704,20 +927,51 @@ pub fn replay_oos_predictions(
                 if cash_idr < 10_000.0 {
                     break;
                 }
-                let Some(&px) = last_price.get(&cand.ticker) else {
+                let Some(&(bar, prev_close, adv20, vol20)) = bar_index
+                    .stats_by_ticker_date
+                    .get(cand.ticker.as_str())
+                    .and_then(|m| m.get(date.as_str()))
+                else {
                     continue;
                 };
-                if px <= 0.0 {
+                let px = bar.close;
+                if !px.is_finite() || px <= 0.0 {
                     continue;
                 }
-                let budget = (current_equity * cfg.position_pct).min(cash_idr);
+                if cfg.min_adv20_idr > 0.0
+                    && adv20.map(|a| a < cfg.min_adv20_idr).unwrap_or(true)
+                {
+                    blocked_illiquid += 1;
+                    continue;
+                }
+                if prev_close.map(|pc| is_idx_ara_locked(bar, pc)).unwrap_or(false) {
+                    blocked_ara_arb += 1;
+                    continue;
+                }
+                let target_pct = if cfg.use_vol_kelly_sizing {
+                    vol_kelly_position_pct(
+                        cfg.position_pct,
+                        Some(cand.p_profit),
+                        Some(cand.p_loss),
+                        vol20,
+                        cfg.target_annual_vol,
+                    )
+                } else {
+                    cfg.position_pct
+                };
+                let mut budget = (current_equity * target_pct).min(cash_idr);
+                if cfg.max_adv_participation > 0.0 {
+                    if let Some(a) = adv20 {
+                        budget = budget.min(a * cfg.max_adv_participation);
+                    }
+                }
                 let lots = (budget / (px * 100.0)).floor() as i64;
                 if lots <= 0 {
                     continue;
                 }
                 let qty = lots * 100;
                 let rounded_px_sen = round_idx_px_sen(px);
-                if let Ok(cb) = cost_model.compute(Side::Buy, qty, rounded_px_sen) {
+                if let Ok(cb) = cost_model.compute_with_adv(Side::Buy, qty, rounded_px_sen, adv20) {
                     let req = (-cb.cash_impact_sen as f64) / (SEN_PER_IDR as f64);
                     if req <= cash_idr {
                         cash_idr -= req;
@@ -750,13 +1004,16 @@ pub fn replay_oos_predictions(
         dates_vec,
         equity_vals,
         trades,
-        &by_ticker_date,
+        &bar_index.by_ticker_date,
         cfg.initial_capital_idr,
         gross_profit,
         gross_loss,
         wins,
         closed,
         Some(&fold_ids_by_date),
+        cfg.n_trials,
+        blocked_illiquid,
+        blocked_ara_arb,
     )
 }
 
@@ -1021,7 +1278,7 @@ pub fn render_html_report(report: &BacktestReport, arena: &[ArenaEntry]) -> Stri
         let status_txt = if a.available { "READY" } else { "UNAVAILABLE" };
         let ret_cls = if a.total_return_pct >= 0.0 { "pos" } else { "neg" };
         arena_rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td class=\"{}\">{}</td><td class=\"{}\">{:.2}%</td><td>{:.2}%</td><td>{:.2}</td><td>{:.2}</td><td class=\"neg\">{:.2}%</td><td>{:.1}%</td><td>{}</td><td class=\"muted\">{}</td></tr>\n",
+            "<tr><td>{}</td><td>{}</td><td class=\"{}\">{}</td><td class=\"{}\">{:.2}%</td><td>{:.2}%</td><td>{:.2}</td><td>{:.2}</td><td>{:.0}%</td><td class=\"neg\">{:.2}%</td><td>{:.1}%</td><td>{}</td><td class=\"muted\">{}</td></tr>\n",
             escape_html(&a.label),
             escape_html(&a.track),
             status_cls,
@@ -1031,6 +1288,7 @@ pub fn render_html_report(report: &BacktestReport, arena: &[ArenaEntry]) -> Stri
             a.cagr_pct,
             a.sharpe,
             a.sortino,
+            a.deflated_sharpe * 100.0,
             a.max_drawdown_pct,
             a.win_rate,
             a.n_trades,
@@ -1151,6 +1409,9 @@ pub fn render_html_report(report: &BacktestReport, arena: &[ArenaEntry]) -> Stri
     <div class="card"><div class="kpi-label">Win Rate</div><div class="kpi-val">{:.1}%</div></div>
     <div class="card"><div class="kpi-label">Profit Factor</div><div class="kpi-val">{pf_str}</div></div>
     <div class="card"><div class="kpi-label">Trades</div><div class="kpi-val">{}</div></div>
+    <div class="card"><div class="kpi-label">Ulcer Index</div><div class="kpi-val">{:.2}%</div></div>
+    <div class="card"><div class="kpi-label">Pain Ratio</div><div class="kpi-val">{:.2}</div></div>
+    <div class="card"><div class="kpi-label">Deflated Sharpe</div><div class="kpi-val">{:.0}%</div></div>
   </div>
 
   <div class="panel">
@@ -1175,7 +1436,7 @@ pub fn render_html_report(report: &BacktestReport, arena: &[ArenaEntry]) -> Stri
     <h2>Strategy Arena Comparison</h2>
     <table>
       <thead>
-        <tr><th>Strategy</th><th>Track</th><th>Status</th><th>Return</th><th>CAGR</th><th>Sharpe</th><th>Sortino</th><th>Max DD</th><th>Win Rate</th><th>Trades</th><th>Notes</th></tr>
+        <tr><th>Strategy</th><th>Track</th><th>Status</th><th>Return</th><th>CAGR</th><th>Sharpe</th><th>Sortino</th><th>DSR</th><th>Max DD</th><th>Win Rate</th><th>Trades</th><th>Notes</th></tr>
       </thead>
       <tbody>{arena_rows}</tbody>
     </table>
@@ -1210,6 +1471,9 @@ pub fn render_html_report(report: &BacktestReport, arena: &[ArenaEntry]) -> Stri
         m.max_drawdown_pct,
         m.win_rate_pct,
         m.n_trades,
+        m.ulcer_index,
+        m.pain_ratio,
+        m.deflated_sharpe * 100.0,
         y_bot = svg_h - pad,
         x_right = svg_w - pad,
         y_lbl = svg_h - 8.0,
@@ -1363,5 +1627,247 @@ mod tests {
         let rep_45 = replay_oos_predictions(&bars_map, &oos, &BacktestConfig::default(), 0.45);
         assert_eq!(rep_45.metrics.n_trades, 1);
         assert_eq!(rep_45.trades[0].ticker, "ALFA.JK");
+    }
+
+    #[test]
+    fn replay_oos_blocks_illiquid_and_ara_arb_locked_bars() {
+        let mk_bar = |date: &str, ticker: &str, high: f64, low: f64, close: f64, volume: i64| {
+            OhlcvBar {
+                date: date.into(),
+                ticker: ticker.into(),
+                open: close,
+                high,
+                low,
+                close,
+                volume,
+                log_return: None,
+            }
+        };
+        let bull = |date: &str, ticker: &str| OosPredRow {
+            date: date.into(),
+            ticker: ticker.into(),
+            fold_id: 0,
+            p_loss: 0.15,
+            p_neutral: 0.15,
+            p_profit: 0.70,
+            alpha_z: Some(1.5),
+        };
+        let bear = |date: &str, ticker: &str| OosPredRow {
+            date: date.into(),
+            ticker: ticker.into(),
+            fold_id: 0,
+            p_loss: 0.70,
+            p_neutral: 0.15,
+            p_profit: 0.15,
+            alpha_z: Some(-1.5),
+        };
+
+        // Illiquid BUY blocked (adv20 = 100M < 1B)
+        let mut illiq_bars = HashMap::new();
+        illiq_bars.insert(
+            "ILLQ.JK".into(),
+            vec![
+                mk_bar("2026-01-01", "ILLQ.JK", 1010.0, 990.0, 1000.0, 100_000),
+                mk_bar("2026-01-02", "ILLQ.JK", 1010.0, 990.0, 1000.0, 100_000),
+            ],
+        );
+        let illiq_oos = vec![bull("2026-01-02", "ILLQ.JK")];
+        let illiq_rep =
+            replay_oos_predictions(&illiq_bars, &illiq_oos, &BacktestConfig::default(), 0.55);
+        assert_eq!(illiq_rep.metrics.n_trades, 0);
+        assert!(illiq_rep.metrics.blocked_illiquid >= 1);
+
+        // ARA-locked BUY blocked (+25% limit locked at high for 1000 IDR prev_close)
+        let mut ara_bars = HashMap::new();
+        ara_bars.insert(
+            "ARAX.JK".into(),
+            vec![
+                mk_bar("2026-01-01", "ARAX.JK", 1000.0, 1000.0, 1000.0, 5_000_000),
+                mk_bar("2026-01-02", "ARAX.JK", 1250.0, 1100.0, 1250.0, 5_000_000),
+            ],
+        );
+        let ara_oos = vec![bull("2026-01-02", "ARAX.JK")];
+        let ara_rep = replay_oos_predictions(&ara_bars, &ara_oos, &BacktestConfig::default(), 0.55);
+        assert_eq!(ara_rep.metrics.n_trades, 0);
+        assert!(ara_rep.metrics.blocked_ara_arb >= 1);
+
+        // ARB-locked SELL blocked (-25% limit locked at low), then exits once unlocked
+        let mut arb_bars = HashMap::new();
+        arb_bars.insert(
+            "ARBX.JK".into(),
+            vec![
+                mk_bar("2026-01-01", "ARBX.JK", 1010.0, 990.0, 1000.0, 5_000_000),
+                mk_bar("2026-01-02", "ARBX.JK", 900.0, 750.0, 750.0, 5_000_000),
+                mk_bar("2026-01-03", "ARBX.JK", 800.0, 740.0, 770.0, 5_000_000),
+            ],
+        );
+        let arb_oos = vec![
+            bull("2026-01-01", "ARBX.JK"),
+            bear("2026-01-02", "ARBX.JK"),
+            bear("2026-01-03", "ARBX.JK"),
+        ];
+        let arb_rep = replay_oos_predictions(&arb_bars, &arb_oos, &BacktestConfig::default(), 0.55);
+        assert_eq!(arb_rep.metrics.blocked_ara_arb, 1);
+        assert_eq!(arb_rep.metrics.n_trades, 2);
+        assert_eq!(arb_rep.trades[0].side, "BUY");
+        assert_eq!(arb_rep.trades[1].side, "SELL");
+        assert_eq!(arb_rep.trades[1].date, "2026-01-03");
+    }
+
+    #[test]
+    fn vol_kelly_sizes_lower_on_high_volatility_than_low_volatility() {
+        let low_vol = vol_kelly_position_pct(0.25, Some(0.65), Some(0.20), Some(0.15), 0.20);
+        let high_vol = vol_kelly_position_pct(0.25, Some(0.65), Some(0.20), Some(0.60), 0.20);
+        assert!(high_vol > 0.0);
+        assert!(high_vol < low_vol);
+
+        // Zero or negative expected edge returns 0.0
+        assert_eq!(
+            vol_kelly_position_pct(0.25, Some(0.30), Some(0.50), Some(0.20), 0.20),
+            0.0
+        );
+        assert_eq!(
+            vol_kelly_position_pct(0.25, Some(0.40), Some(0.60), Some(0.20), 0.20),
+            0.0
+        );
+
+        // Missing probabilities fall back to base_max_pct * vol_mult
+        let fallback = vol_kelly_position_pct(0.25, None, None, Some(0.40), 0.20);
+        assert!((fallback - 0.125).abs() < 1e-12);
+
+        // Non-finite probabilities fail closed to 0.0
+        assert_eq!(
+            vol_kelly_position_pct(0.25, Some(f64::NAN), Some(0.20), Some(0.20), 0.20),
+            0.0
+        );
+    }
+
+    #[test]
+    fn replay_oos_deduplicates_duplicate_dates_keeping_last() {
+        let mk_bar = |date: &str, high: f64, low: f64, close: f64, volume: i64| OhlcvBar {
+            date: date.into(),
+            ticker: "DUPX.JK".into(),
+            open: close,
+            high,
+            low,
+            close,
+            volume,
+            log_return: None,
+        };
+        let mut bars_map = HashMap::new();
+        bars_map.insert(
+            "DUPX.JK".into(),
+            vec![
+                mk_bar("2026-01-01", 1010.0, 990.0, 1000.0, 5_000_000),
+                // Duplicate date: without dedup, the second row sees prev_close=1250 instead of 1000.
+                mk_bar("2026-01-02", 1250.0, 1200.0, 1250.0, 5_000_000),
+                mk_bar("2026-01-02", 1250.0, 1100.0, 1250.0, 5_000_000),
+            ],
+        );
+        let oos = vec![OosPredRow {
+            date: "2026-01-02".into(),
+            ticker: "DUPX.JK".into(),
+            fold_id: 0,
+            p_loss: 0.15,
+            p_neutral: 0.15,
+            p_profit: 0.70,
+            alpha_z: Some(1.5),
+        }];
+        let rep = replay_oos_predictions(&bars_map, &oos, &BacktestConfig::default(), 0.55);
+        assert_eq!(rep.metrics.n_trades, 0);
+        assert_eq!(rep.metrics.blocked_ara_arb, 1);
+    }
+
+    #[test]
+    fn momentum_backtest_blocks_illiquid_buy_under_adv_rules() {
+        let bars: Vec<OhlcvBar> = (0..40)
+            .map(|i| {
+                let px = 1000.0 + (i as f64) * 20.0;
+                OhlcvBar {
+                    date: format!("2026-{:02}-{:02}", 1 + (i / 28), (i % 28) + 1),
+                    ticker: "THIN.JK".into(),
+                    open: px,
+                    high: px * 1.01,
+                    low: px * 0.99,
+                    close: px,
+                    volume: 100,
+                    log_return: None,
+                }
+            })
+            .collect();
+        let rep = run_momentum_backtest(&[("THIN.JK".into(), bars)], &BacktestConfig::default());
+        assert!(rep.metrics.total_return_pct.is_finite());
+        assert!(rep.metrics.sharpe_ratio.is_finite());
+        assert_eq!(rep.metrics.n_trades, 0);
+        assert!(rep.metrics.blocked_illiquid >= 1);
+    }
+
+    #[test]
+    fn replay_oos_computes_ulcer_pain_and_deflated_sharpe() {
+        let mut smooth_bars = HashMap::new();
+        let mut draw_bars = HashMap::new();
+        let mut smooth_oos = Vec::new();
+        let mut draw_oos = Vec::new();
+        for i in 0..30 {
+            let date = format!("2026-{:02}-{:02}", 1 + (i / 28), (i % 28) + 1);
+            let s_px = 1000.0 + (i as f64) * 15.0;
+            let d_px = if i < 10 {
+                1000.0 + (i as f64) * 50.0
+            } else {
+                1450.0 - ((i - 10) as f64) * 30.0
+            };
+            smooth_bars.entry("SMTH.JK".into()).or_insert_with(Vec::new).push(OhlcvBar {
+                date: date.clone(),
+                ticker: "SMTH.JK".into(),
+                open: s_px,
+                high: s_px * 1.01,
+                low: s_px * 0.99,
+                close: s_px,
+                volume: 5_000_000,
+                log_return: None,
+            });
+            draw_bars.entry("DRAW.JK".into()).or_insert_with(Vec::new).push(OhlcvBar {
+                date: date.clone(),
+                ticker: "DRAW.JK".into(),
+                open: d_px,
+                high: d_px * 1.01,
+                low: d_px * 0.99,
+                close: d_px,
+                volume: 5_000_000,
+                log_return: None,
+            });
+            smooth_oos.push(OosPredRow {
+                date: date.clone(),
+                ticker: "SMTH.JK".into(),
+                fold_id: 0,
+                p_loss: 0.15,
+                p_neutral: 0.15,
+                p_profit: 0.70,
+                alpha_z: Some(1.5),
+            });
+            draw_oos.push(OosPredRow {
+                date,
+                ticker: "DRAW.JK".into(),
+                fold_id: 0,
+                p_loss: 0.15,
+                p_neutral: 0.15,
+                p_profit: 0.70,
+                alpha_z: Some(1.5),
+            });
+        }
+
+        let cfg = BacktestConfig::default();
+        let smooth_rep = replay_oos_predictions(&smooth_bars, &smooth_oos, &cfg, 0.55);
+        let draw_rep = replay_oos_predictions(&draw_bars, &draw_oos, &cfg, 0.55);
+
+        for rep in [&smooth_rep, &draw_rep] {
+            assert!(rep.metrics.ulcer_index.is_finite() && rep.metrics.ulcer_index >= 0.0);
+            assert!(rep.metrics.pain_ratio.is_finite());
+            assert!(
+                rep.metrics.deflated_sharpe.is_finite()
+                    && (0.0..=1.0).contains(&rep.metrics.deflated_sharpe)
+            );
+        }
+        assert!(draw_rep.metrics.ulcer_index > smooth_rep.metrics.ulcer_index);
     }
 }

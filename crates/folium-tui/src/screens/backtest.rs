@@ -16,6 +16,8 @@ pub fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let show_verdict = area.width >= 110;
     let arena_h = if area.height >= 42 {
         10
+    } else if area.height >= 28 {
+        9
     } else if show_folds {
         8
     } else {
@@ -304,6 +306,24 @@ pub fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                     ),
                     t.muted(),
                 )));
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "Ulcer {:.2}% · Pain {:.2} · DSR {:.0}%",
+                        rep.metrics.ulcer_index,
+                        rep.metrics.pain_ratio,
+                        rep.metrics.deflated_sharpe * 100.0
+                    ),
+                    t.muted(),
+                )));
+                if rep.metrics.blocked_illiquid > 0 || rep.metrics.blocked_ara_arb > 0 {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "Gated {} illiq · {} ARA/ARB",
+                            rep.metrics.blocked_illiquid, rep.metrics.blocked_ara_arb
+                        ),
+                        t.warning(),
+                    )));
+                }
             } else {
                 lines.push(Line::from(Span::styled(
                     "Press [r] to run curve & compute Rp outcome",

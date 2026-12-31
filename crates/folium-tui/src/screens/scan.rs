@@ -481,12 +481,16 @@ pub fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                         .as_ref()
                         .map(|p| (p.nav_idr, p.cash_idr))
                         .unwrap_or((100_000_000.0, 100_000_000.0));
+                    // shortcut: ScannerSignal carries no annual vol; pass None to avoid DB queries during draw
                     let sz = compute_idx_sizing(
                         nav_idr,
                         cash_idr,
                         sig.price_idr,
                         sig.stop_loss_idr,
                         sig.take_profit_idr,
+                        sig.p_profit,
+                        sig.p_loss,
+                        None,
                         &state.app.config,
                     );
                     let mut hdr = split_ticker_spans(&sig.ticker, t);

@@ -285,6 +285,8 @@ export interface ArenaEntry {
   n_trades: number;
   folds: FoldMetrics[];
   notes: string;
+  ulcer_index?: number;
+  deflated_sharpe?: number;
 }
 
 export interface BacktestRequest {
@@ -323,6 +325,11 @@ export interface BacktestMetrics {
   win_rate_pct: number;
   j_value: number;
   n_trades: number;
+  ulcer_index?: number;
+  pain_ratio?: number;
+  deflated_sharpe?: number;
+  blocked_illiquid?: number;
+  blocked_ara_arb?: number;
 }
 
 export interface BacktestReport {

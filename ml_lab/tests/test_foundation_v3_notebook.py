@@ -148,6 +148,8 @@ def test_architecture_and_onnx_bundle_contract():
     assert "dynamo=False" in text
     assert "opset_version=15" in text or "OPSET_VERSION = 15" in text
     assert "ZipMap" in text
+    assert "edges.std(" not in text, "Use explicit variance + eps instead of edges.std() for opset 15 safety"
+    assert "torch.flatten(member_probs, 1)" in text
     assert "onnx.checker.check_model" in text
     assert "golden_vectors.json" in text
     assert "seq_in" in text and "tab_in" in text
@@ -171,3 +173,64 @@ def test_readme_documents_track_4():
     assert "neural_v003" in readme
     assert EXPECTED_HASH_V2 in readme
     assert "neural_v003_foundation_bundle.zip" in readme
+
+
+def test_build_market_panel_executes_without_nested_over():
+    import datetime as dt
+
+    import numpy as np
+    import polars as pl
+
+    nb = _load_nb()
+    code_cells = _code_sources(nb)
+    for idx, src in enumerate(code_cells):
+        tree = ast.parse(src, filename=f"cell_{idx}.py")
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "over"
+            ):
+                for inner in ast.walk(node.func.value):
+                    if (
+                        isinstance(inner, ast.Call)
+                        and isinstance(inner.func, ast.Attribute)
+                        and inner.func.attr == "over"
+                    ):
+                        raise AssertionError(
+                            f"Code cell {idx} nests .over() inside another .over() at line {node.lineno}"
+                        )
+
+    cell2_tree = ast.parse(code_cells[2], filename="cell_2.py")
+    fn_nodes = [
+        n for n in cell2_tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_market_panel"
+    ]
+    assert len(fn_nodes) == 1
+    mod = ast.Module(body=fn_nodes, type_ignores=[])
+    ns: dict = {"pl": pl}
+    exec(compile(mod, "cell_2_build_market_panel.py", "exec"), ns)
+
+    rng = np.random.default_rng(11)
+    start = dt.date(2025, 1, 1)
+    dates = [start + dt.timedelta(days=i) for i in range(80)]
+    rows = []
+    for sym, base in (("AAA.JK", 1000.0), ("BBB.JK", 2000.0), ("CCC.JK", 500.0)):
+        px = base * np.exp(np.cumsum(rng.normal(0.001, 0.02, len(dates))))
+        for d, c in zip(dates, px):
+            rows.append(
+                {
+                    "symbol": sym,
+                    "date": d,
+                    "close": float(c),
+                    "close_adj": float(c),
+                    "volume": 2_000_000.0,
+                }
+            )
+    df = pl.DataFrame(rows)
+    out = ns["build_market_panel"](df, dates[-1], min_adv20=0.0)
+    for col in ("adv20", "mkt_ret_1d", "mkt_breadth_50d", "mkt_mom_20d", "cs_rank_ret_20d", "cs_rank_vol_20d"):
+        assert col in out.columns, f"Missing column {col}"
+    for rcol in ("cs_rank_ret_20d", "cs_rank_vol_20d"):
+        vals = out[rcol].drop_nulls()
+        assert vals.len() > 0
+        assert float(vals.min()) >= 0.0 and float(vals.max()) <= 1.0

@@ -155,7 +155,11 @@ def test_architecture_and_onnx_bundle_contract():
     assert "requires_grad" in text
     assert "FT_EPOCHS = 2 if FAST_SMOKE else 18" in text
     assert "PATIENCE = 2 if FAST_SMOKE else 5" in text
+    assert "n_members=10" in text
+    assert "d_model=312" in text and "gru_hidden=264" in text
+    assert "m_sae_b.sae_decoder = nn.Identity()" in text
     assert "MEMBER_NAMES" in text and "cal_ll" in text and "gater_w / T" in text
+    assert "len(MEMBER_NAMES)" in text
     assert "onnx.checker.check_model" in text
     assert "golden_vectors.json" in text
     assert "seq_in" in text and "tab_in" in text

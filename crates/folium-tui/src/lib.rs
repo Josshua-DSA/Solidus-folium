@@ -523,21 +523,93 @@ mod tests {
         let cfg = &app.config;
 
         // IDX integer lot rounding includes buy commission + BEI levy
-        let sz = compute_idx_sizing(100_000_000.0, 100_000_000.0, 1000.0, 950.0, 1120.0, cfg);
+        let sz = compute_idx_sizing(
+            100_000_000.0,
+            100_000_000.0,
+            1000.0,
+            950.0,
+            1120.0,
+            Some(0.65),
+            Some(0.20),
+            Some(0.15),
+            cfg,
+        );
         let buy_fee = cfg.commission_buy_pct + cfg.bei_levy_pct;
         let cap = 100_000_000.0 * cfg.risk.max_position_pct;
         let expected_lots = (cap / (1000.0 * 100.0 * (1.0 + buy_fee))).floor() as i64;
         assert_eq!(sz.max_lots, expected_lots);
         assert!(sz.max_lots > 0);
+        assert!(sz.vol_kelly_lots > 0);
+        assert!(sz.vol_kelly_lots <= sz.max_lots);
+        assert!(
+            (sz.vol_kelly_notional_idr - (sz.vol_kelly_lots as f64) * 100.0 * 1000.0).abs() < 1e-6
+        );
         assert!((sz.notional_idr - (sz.max_lots as f64) * 100.0 * 1000.0).abs() < 1e-6);
         assert!((sz.risk_sl_idr - (sz.max_lots as f64) * 100.0 * 50.0).abs() < 1e-6);
         assert!(sz.rt_fee_pct > 0.0);
 
+        // Vol-Kelly strictly shrinks as annualized vol rises from 0.15 to 0.60
+        let sz_high_vol = compute_idx_sizing(
+            100_000_000.0,
+            100_000_000.0,
+            1000.0,
+            950.0,
+            1120.0,
+            Some(0.65),
+            Some(0.20),
+            Some(0.60),
+            cfg,
+        );
+        assert!(sz_high_vol.vol_kelly_lots > 0);
+        assert!(sz_high_vol.vol_kelly_lots < sz.vol_kelly_lots);
+
+        // Vol-Kelly shrinks to 0 when edge is negative under B=1.5 (0.25*1.5 - 0.45 < 0)
+        let sz_neg_edge = compute_idx_sizing(
+            100_000_000.0,
+            100_000_000.0,
+            1000.0,
+            950.0,
+            1120.0,
+            Some(0.25),
+            Some(0.45),
+            Some(0.20),
+            cfg,
+        );
+        assert_eq!(sz_neg_edge.vol_kelly_lots, 0);
+        assert_eq!(sz_neg_edge.vol_kelly_notional_idr, 0.0);
+
         // Unaffordable 0-lot guard when cash cannot cover 1 lot + fee
-        let sz_zero = compute_idx_sizing(100_000_000.0, 50_000.0, 1000.0, 950.0, 1100.0, cfg);
+        let sz_zero = compute_idx_sizing(
+            100_000_000.0,
+            50_000.0,
+            1000.0,
+            950.0,
+            1100.0,
+            None,
+            None,
+            None,
+            cfg,
+        );
         assert_eq!(sz_zero.max_lots, 0);
         assert_eq!(sz_zero.notional_idr, 0.0);
         assert_eq!(sz_zero.risk_sl_idr, 0.0);
+        assert_eq!(sz_zero.vol_kelly_lots, 0);
+        assert_eq!(sz_zero.vol_kelly_notional_idr, 0.0);
+
+        // Non-finite NAV fails closed to 0 lots (never falls back to cash via f64::min(NaN, cash))
+        let sz_nan = compute_idx_sizing(
+            f64::NAN,
+            100_000_000.0,
+            1000.0,
+            950.0,
+            1100.0,
+            Some(0.65),
+            Some(0.20),
+            Some(0.20),
+            cfg,
+        );
+        assert_eq!(sz_nan.max_lots, 0);
+        assert_eq!(sz_nan.vol_kelly_lots, 0);
 
         // Benchmark (EW) return & alpha strictly from benchmark_curve
         let make_rep = |bm: Vec<folium_backtest::EquityPoint>, ret: f64| BacktestReport {
@@ -552,6 +624,11 @@ mod tests {
                 win_rate_pct: 0.0,
                 j_value: 0.0,
                 n_trades: 0,
+                ulcer_index: 0.0,
+                pain_ratio: 0.0,
+                deflated_sharpe: 0.0,
+                blocked_illiquid: 0,
+                blocked_ara_arb: 0,
             },
             equity_curve: Vec::new(),
             trades: Vec::new(),

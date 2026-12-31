@@ -59,12 +59,35 @@ impl TransactionCostModel {
         quantity_shares: i64,
         requested_price_sen: i64,
     ) -> Result<CostBreakdown, ExecutionError> {
+        self.compute_with_adv(side, quantity_shares, requested_price_sen, None)
+    }
+
+    pub fn compute_with_adv(
+        &self,
+        side: Side,
+        quantity_shares: i64,
+        requested_price_sen: i64,
+        adv20_idr: Option<f64>,
+    ) -> Result<CostBreakdown, ExecutionError> {
         validate_idx_quantity(quantity_shares)?;
         validate_idx_tick_sen(requested_price_sen)?;
 
+        let mut effective_slip = self.slippage_pct;
+        if let Some(adv) = adv20_idr {
+            if adv.is_finite() && adv > 0.0 {
+                let req_notional_idr =
+                    ((requested_price_sen as f64) / (folium_domain::SEN_PER_IDR as f64))
+                        * (quantity_shares as f64);
+                let participation = (req_notional_idr / adv).clamp(0.0, 1.0);
+                // shortcut: simplified Almgren-Chriss sqrt impact with fixed Y=0.10; upgrade with orderbook spread data
+                let impact = 0.10 * participation.sqrt();
+                effective_slip = (self.slippage_pct + impact).min(0.05);
+            }
+        }
+
         let slip_mult = match side {
-            Side::Buy => 1.0 + self.slippage_pct,
-            Side::Sell => 1.0 - self.slippage_pct,
+            Side::Buy => 1.0 + effective_slip,
+            Side::Sell => 1.0 - effective_slip,
         };
         let execution_price_sen = round_half_even_i64((requested_price_sen as f64) * slip_mult);
         let notional_sen = execution_price_sen.saturating_mul(quantity_shares);
@@ -219,5 +242,28 @@ mod tests {
         assert_eq!(st.cash_sen, 9_150_000 * SEN_PER_IDR);
         assert_eq!(st.positions["BBCA.JK"].shares, 100);
         assert_eq!(st.realized_pnl_sen, 50_000 * SEN_PER_IDR);
+    }
+
+    #[test]
+    fn adv_impact_slippage_scales_monotonically_without_double_counting() {
+        let model = TransactionCostModel::default();
+        let px = 10_000 * SEN_PER_IDR;
+        let adv = 1_000_000_000.0;
+
+        let base = model.compute(Side::Buy, 1_000, px).unwrap();
+        let small = model.compute_with_adv(Side::Buy, 1_000, px, Some(adv)).unwrap();
+        let large = model.compute_with_adv(Side::Buy, 5_000, px, Some(adv)).unwrap();
+
+        assert!(small.slippage_sen > base.slippage_sen);
+        assert!(large.slippage_sen > small.slippage_sen);
+        assert_eq!(small.cash_impact_sen, -(small.notional_sen + small.commission_sen));
+        assert_eq!(large.cash_impact_sen, -(large.notional_sen + large.commission_sen));
+
+        for invalid in [None, Some(0.0), Some(-1.0), Some(f64::NAN)] {
+            let cb = model.compute_with_adv(Side::Buy, 1_000, px, invalid).unwrap();
+            assert_eq!(cb.execution_price_sen, base.execution_price_sen);
+            assert_eq!(cb.slippage_sen, base.slippage_sen);
+            assert_eq!(cb.cash_impact_sen, base.cash_impact_sen);
+        }
     }
 }

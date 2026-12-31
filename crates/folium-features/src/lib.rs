@@ -369,6 +369,167 @@ pub mod math {
         let idx = ((sorted.len() as f64) * 0.05).floor() as usize;
         Some(sorted[idx.min(sorted.len() - 1)])
     }
+
+    pub fn annualized_volatility(returns: &[f64], periods_per_year: f64) -> f64 {
+        if !periods_per_year.is_finite() || periods_per_year <= 0.0 {
+            return 0.0;
+        }
+        let finite: Vec<f64> = returns.iter().copied().filter(|r| r.is_finite()).collect();
+        if finite.len() < 2 {
+            return 0.0;
+        }
+        let n = finite.len() as f64;
+        let mean = finite.iter().sum::<f64>() / n;
+        let var = finite.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / (n - 1.0);
+        var.sqrt() * periods_per_year.sqrt()
+    }
+
+    pub fn ulcer_index(equity_curve: &[f64]) -> f64 {
+        let mut peak = f64::NEG_INFINITY;
+        let mut sum_sq = 0.0_f64;
+        let mut n = 0usize;
+        for &v in equity_curve {
+            if !v.is_finite() {
+                continue;
+            }
+            if v > peak {
+                peak = v;
+            }
+            let dd_pct = if peak > 0.0 {
+                (((v - peak) / peak) * 100.0).min(0.0)
+            } else {
+                0.0
+            };
+            sum_sq += dd_pct * dd_pct;
+            n += 1;
+        }
+        if n == 0 {
+            0.0
+        } else {
+            (sum_sq / (n as f64)).sqrt()
+        }
+    }
+
+    pub fn pain_ratio(cagr_pct: f64, ulcer_idx: f64) -> f64 {
+        if cagr_pct.is_finite() && ulcer_idx.is_finite() && ulcer_idx > 1e-6 {
+            cagr_pct / ulcer_idx
+        } else {
+            0.0
+        }
+    }
+
+    // Abramowitz-Stegun 7.1.26 erf approximation (max error ~1.5e-7).
+    fn erf_approx(x: f64) -> f64 {
+        let sign = if x < 0.0 { -1.0 } else { 1.0 };
+        let x = x.abs();
+        let t = 1.0 / (1.0 + 0.3275911 * x);
+        let y = 1.0
+            - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+                + 0.254829592)
+                * t
+                * (-x * x).exp();
+        sign * y
+    }
+
+    fn normal_cdf(x: f64) -> f64 {
+        0.5 * (1.0 + erf_approx(x / std::f64::consts::SQRT_2))
+    }
+
+    // Acklam rational approximation for inverse standard normal CDF.
+    fn inv_norm_cdf(p: f64) -> f64 {
+        const A: [f64; 6] = [
+            -3.969683028665376e+01,
+            2.209460984245205e+02,
+            -2.759285104469687e+02,
+            1.38357751867269e+02,
+            -3.066479806614716e+01,
+            2.506628277459239e+00,
+        ];
+        const B: [f64; 5] = [
+            -5.447609879822406e+01,
+            1.615858368580409e+02,
+            -1.556989798598866e+02,
+            6.680131188771972e+01,
+            -1.328068155288572e+01,
+        ];
+        const C: [f64; 6] = [
+            -7.784894002430293e-03,
+            -3.223964580411365e-01,
+            -2.400758277161838e+00,
+            -2.549732539343734e+00,
+            4.374664141464968e+00,
+            2.938163982698783e+00,
+        ];
+        const D: [f64; 4] = [
+            7.784695709041462e-03,
+            3.224671290700398e-01,
+            2.445134137142996e+00,
+            3.754408661907416e+00,
+        ];
+        let p = p.clamp(1e-12, 1.0 - 1e-12);
+        let p_low = 0.02425;
+        let p_high = 1.0 - p_low;
+        if p < p_low {
+            let q = (-2.0 * p.ln()).sqrt();
+            (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+                / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+        } else if p <= p_high {
+            let q = p - 0.5;
+            let r = q * q;
+            (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+                / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+        } else {
+            let q = (-2.0 * (1.0 - p).ln()).sqrt();
+            -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+                / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+        }
+    }
+
+    /// Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio probability in [0, 1].
+    pub fn deflated_sharpe_ratio(returns: &[f64], n_trials: usize, _periods_per_year: f64) -> f64 {
+        let gamma = std::f64::consts::EULER_GAMMA;
+        let finite: Vec<f64> = returns.iter().copied().filter(|r| r.is_finite()).collect();
+        let n_obs = finite.len();
+        if n_obs < 10 {
+            return 0.0;
+        }
+        let n_f = n_obs as f64;
+        let mean = finite.iter().sum::<f64>() / n_f;
+        let diffs: Vec<f64> = finite.iter().map(|r| r - mean).collect();
+        let sum_sq = diffs.iter().map(|d| d * d).sum::<f64>();
+        let m2 = sum_sq / n_f;
+        let std_pop = m2.sqrt();
+        let var = sum_sq / (n_f - 1.0);
+        let std = var.sqrt();
+        if std_pop <= 1e-12 || std <= 1e-12 {
+            return 0.0;
+        }
+        let sr = mean / std;
+        let m3 = diffs.iter().map(|d| d.powi(3)).sum::<f64>() / n_f;
+        let m4 = diffs.iter().map(|d| d.powi(4)).sum::<f64>() / n_f;
+        let skew = m3 / std_pop.powi(3);
+        let kurt = m4 / std_pop.powi(4);
+
+        let n = n_trials.max(1);
+        let sr0 = if n == 1 {
+            0.0
+        } else {
+            // shortcut: uses i.i.d. zero-SR null SE and independent n_trials instead of empirical cross-trial SR dispersion; upgrade with aligned cross-trial return matrix
+            let sigma_sr = 1.0 / ((n_obs - 1) as f64).sqrt();
+            let nf = n as f64;
+            sigma_sr
+                * ((1.0 - gamma) * inv_norm_cdf(1.0 - 1.0 / nf)
+                    + gamma * inv_norm_cdf(1.0 - 1.0 / (nf * std::f64::consts::E)))
+        };
+        let denom = ((1.0 - skew * sr + ((kurt - 1.0) / 4.0) * sr * sr).max(1e-9)
+            / ((n_obs - 1) as f64))
+            .sqrt();
+        let z = (sr - sr0) / denom;
+        if !z.is_finite() {
+            return 0.0;
+        }
+        normal_cdf(z).clamp(0.0, 1.0)
+    }
 }
 
 pub fn export_dataset_parquet(
@@ -551,5 +712,51 @@ mod tests {
         let lbls = label_triple_barrier(&bars, 0.03, 3, 0);
         assert_eq!(lbls[0], Some((2, 1)));
         assert_eq!(lbls[1], None);
+    }
+
+    #[test]
+    fn annualized_volatility_ulcer_pain_and_dsr() {
+        let vol = math::annualized_volatility(&[0.01, -0.02, 0.015, -0.005, 0.008], 252.0);
+        assert!(vol.is_finite() && vol > 0.0);
+        assert_eq!(math::annualized_volatility(&[0.01], 252.0), 0.0);
+        assert_eq!(math::annualized_volatility(&[], 252.0), 0.0);
+        assert_eq!(math::annualized_volatility(&[0.01, 0.01, 0.01], 252.0), 0.0);
+        assert_eq!(math::annualized_volatility(&[0.01, 0.02], 0.0), 0.0);
+
+        let rising = [100.0, 102.0, 105.0, 110.0];
+        let brief_dip = [100.0, 98.0, 100.0, 100.0];
+        let deep_long = [100.0, 90.0, 85.0, 88.0];
+        assert_eq!(math::ulcer_index(&rising), 0.0);
+        assert_eq!(math::ulcer_index(&[]), 0.0);
+        assert!(math::ulcer_index(&deep_long) > math::ulcer_index(&brief_dip));
+        assert!(math::ulcer_index(&brief_dip) > 0.0);
+
+        assert!((math::pain_ratio(20.0, 5.0) - 4.0).abs() < 1e-12);
+        assert_eq!(math::pain_ratio(20.0, 0.0), 0.0);
+
+        let pos_pat = [0.024, -0.016, 0.018, -0.010, 0.022, -0.014, 0.015, -0.007];
+        let pos: Vec<f64> = pos_pat.iter().copied().cycle().take(96).collect();
+        let neg: Vec<f64> = pos.iter().map(|r| -r).collect();
+        let dsr1 = math::deflated_sharpe_ratio(&pos, 1, 252.0);
+        let dsr9 = math::deflated_sharpe_ratio(&pos, 9, 252.0);
+        let dsr50 = math::deflated_sharpe_ratio(&pos, 50, 252.0);
+        assert!(dsr1 > 0.90, "expected dsr1 > 0.90, got {dsr1}");
+        assert!(dsr1 > dsr9 && dsr9 > dsr50, "expected {dsr1} > {dsr9} > {dsr50}");
+        let dsr_neg = math::deflated_sharpe_ratio(&neg, 1, 252.0);
+        assert!(dsr_neg < 0.10, "expected dsr_neg < 0.10, got {dsr_neg}");
+        assert_eq!(math::deflated_sharpe_ratio(&pos[..9], 1, 252.0), 0.0);
+        assert_eq!(math::deflated_sharpe_ratio(&[0.01; 12], 1, 252.0), 0.0);
+
+        let two_pt: Vec<f64> = [0.01, -0.01].into_iter().cycle().take(10).collect();
+        let dsr_two_pt = math::deflated_sharpe_ratio(&two_pt, 1, 252.0);
+        assert!(dsr_two_pt.is_finite() && (dsr_two_pt - 0.5).abs() < 1e-6);
+
+        // Shifted n=10 balanced two-point series catches kurt < 1.0 distortion from sample std.
+        let shifted: Vec<f64> = [0.02, 0.0].into_iter().cycle().take(10).collect();
+        let dsr_shifted = math::deflated_sharpe_ratio(&shifted, 1, 252.0);
+        assert!(
+            (dsr_shifted - 0.997_787).abs() < 1e-4,
+            "expected population-kurtosis DSR ~0.997787, got {dsr_shifted}"
+        );
     }
 }

@@ -112,7 +112,14 @@ impl FoliumApp {
     }
 
     pub fn run_arena(&self) -> AppResult<Vec<ArenaEntry>> {
-        let cfg = BacktestConfig::default();
+        let cfg = BacktestConfig {
+            n_trials: self
+                .state
+                .list_models()
+                .map(|v| v.len().max(1))
+                .unwrap_or(9),
+            ..BacktestConfig::default()
+        };
         let mut entries = Vec::new();
 
         // 1. Momentum baseline
@@ -309,6 +316,8 @@ fn report_to_arena_entry(
         n_trades: rep.metrics.n_trades,
         folds: rep.folds.clone(),
         notes: notes.to_string(),
+        ulcer_index: rep.metrics.ulcer_index,
+        deflated_sharpe: rep.metrics.deflated_sharpe,
     }
 }
 
@@ -333,5 +342,7 @@ fn unavailable_arena_entry(
         n_trades: 0,
         folds: Vec::new(),
         notes: notes.to_string(),
+        ulcer_index: 0.0,
+        deflated_sharpe: 0.0,
     }
 }

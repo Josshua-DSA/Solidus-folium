@@ -112,6 +112,45 @@ pub fn round_to_idx_tick_sen(price_idr: f64) -> DomainResult<i64> {
     Ok(rounded.max(1) * SEN_PER_IDR)
 }
 
+/// IDX auto-reject (ARA/ARB) daily limit fraction by previous close.
+pub fn idx_auto_reject_limit_pct(prev_close_idr: f64) -> f64 {
+    if prev_close_idr < 200.0 {
+        0.35
+    } else if prev_close_idr <= 5_000.0 {
+        0.25
+    } else {
+        0.20
+    }
+}
+
+pub fn is_idx_ara_locked(bar: &OhlcvBar, prev_close: f64) -> bool {
+    if !prev_close.is_finite()
+        || prev_close <= 0.0
+        || !bar.close.is_finite()
+        || bar.close <= 0.0
+        || !bar.high.is_finite()
+    {
+        return false;
+    }
+    let limit = idx_auto_reject_limit_pct(prev_close);
+    let tick = idx_tick_size_idr(bar.close.round().max(1.0) as i64) as f64;
+    bar.close >= prev_close * (1.0 + limit - 0.005) && (bar.high - bar.close).abs() <= tick
+}
+
+pub fn is_idx_arb_locked(bar: &OhlcvBar, prev_close: f64) -> bool {
+    if !prev_close.is_finite()
+        || prev_close <= 0.0
+        || !bar.close.is_finite()
+        || bar.close <= 0.0
+        || !bar.low.is_finite()
+    {
+        return false;
+    }
+    let limit = idx_auto_reject_limit_pct(prev_close);
+    let tick = idx_tick_size_idr(bar.close.round().max(1.0) as i64) as f64;
+    bar.close <= prev_close * (1.0 - limit + 0.005) && (bar.close - bar.low).abs() <= tick
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Side {
@@ -579,5 +618,49 @@ mod tests {
         assert!(validate_ticker("   ").is_err());
         assert_eq!(ModelTrack::parse("research").unwrap(), ModelTrack::Research);
         assert!(ModelTrack::parse("unknown").is_err());
+    }
+
+    #[test]
+    fn idx_auto_reject_tiers_and_locks() {
+        assert!((idx_auto_reject_limit_pct(150.0) - 0.35).abs() < 1e-12);
+        assert!((idx_auto_reject_limit_pct(1_000.0) - 0.25).abs() < 1e-12);
+        assert!((idx_auto_reject_limit_pct(5_000.0) - 0.25).abs() < 1e-12);
+        assert!((idx_auto_reject_limit_pct(9_000.0) - 0.20).abs() < 1e-12);
+
+        let bar = |open, high, low, close| OhlcvBar {
+            date: "2026-12-28".into(),
+            ticker: "BBCA.JK".into(),
+            open,
+            high,
+            low,
+            close,
+            volume: 100_000,
+            log_return: None,
+        };
+
+        let ara_bar = bar(1_100.0, 1_250.0, 1_090.0, 1_250.0);
+        let normal_bar = bar(1_000.0, 1_060.0, 995.0, 1_050.0);
+        assert!(is_idx_ara_locked(&ara_bar, 1_000.0));
+        assert!(!is_idx_ara_locked(&normal_bar, 1_000.0));
+        assert!(!is_idx_ara_locked(&ara_bar, 0.0));
+        assert!(!is_idx_ara_locked(&ara_bar, -100.0));
+        assert!(!is_idx_ara_locked(&ara_bar, f64::NAN));
+        assert!(!is_idx_ara_locked(&ara_bar, f64::INFINITY));
+
+        let arb_bar = bar(800.0, 810.0, 750.0, 750.0);
+        let bounced_bar = bar(780.0, 790.0, 720.0, 750.0);
+        assert!(is_idx_arb_locked(&arb_bar, 1_000.0));
+        assert!(!is_idx_arb_locked(&bounced_bar, 1_000.0));
+        assert!(!is_idx_arb_locked(&arb_bar, 0.0));
+        assert!(!is_idx_arb_locked(&arb_bar, -100.0));
+        assert!(!is_idx_arb_locked(&arb_bar, f64::NAN));
+
+        let zero_bar = bar(0.0, 0.0, 0.0, 0.0);
+        assert!(!is_idx_ara_locked(&zero_bar, 1_000.0));
+        assert!(!is_idx_arb_locked(&zero_bar, 1_000.0));
+        let nan_high_bar = bar(1_100.0, f64::NAN, 1_090.0, 1_250.0);
+        let nan_low_bar = bar(800.0, 810.0, f64::NAN, 750.0);
+        assert!(!is_idx_ara_locked(&nan_high_bar, 1_000.0));
+        assert!(!is_idx_arb_locked(&nan_low_bar, 1_000.0));
     }
 }

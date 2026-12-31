@@ -589,10 +589,10 @@ impl StateRepo {
         let now = Utc::now().to_rfc3339();
         let prev_prod: Vec<String> = {
             let mut stmt = tx.prepare(
-                "SELECT version_id FROM model_versions WHERE model_type = ?1 AND stage = 'production' AND version_id != ?2",
+                "SELECT version_id FROM model_versions WHERE track = 'production' AND stage = 'production' AND version_id != ?1",
             )?;
             let out = stmt
-                .query_map(params![m.model_type, version_id], |r| r.get(0))?
+                .query_map(params![version_id], |r| r.get(0))?
                 .collect::<Result<Vec<_>, _>>()?;
             out
         };

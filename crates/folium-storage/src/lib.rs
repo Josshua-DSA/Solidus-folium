@@ -313,4 +313,93 @@ mod tests {
             "neural_v001"
         );
     }
+
+    #[test]
+    fn promote_model_archives_prior_production_across_model_types() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let repo = StateRepo::new(&db_path);
+        repo.migrate().unwrap();
+
+        let xgb = ModelVersion {
+            version_id: "xgboost_v001".into(),
+            model_type: "xgboost".into(),
+            version_num: 1,
+            track: ModelTrack::Production,
+            stage: "production".into(),
+            runtime_format: "onnx".into(),
+            opset_version: 15,
+            bundle_dir: "models/xgboost_v001".into(),
+            manifest_sha256: "a".repeat(64),
+            artifact_sha256: "b".repeat(64),
+            feature_schema_hash: "c".repeat(64),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            promoted_at: Some("2026-01-01T01:00:00Z".into()),
+            oos_f1_macro: Some(0.42),
+            oos_auc_ovr: Some(0.64),
+            oos_log_loss: Some(0.98),
+            description: "prior prod xgb".into(),
+        };
+        let neural = ModelVersion {
+            version_id: "neural_v001".into(),
+            model_type: "neural".into(),
+            version_num: 1,
+            track: ModelTrack::Production,
+            stage: "staging".into(),
+            runtime_format: "onnx".into(),
+            opset_version: 15,
+            bundle_dir: "models/neural_v001".into(),
+            manifest_sha256: "d".repeat(64),
+            artifact_sha256: "e".repeat(64),
+            feature_schema_hash: "f".repeat(64),
+            created_at: "2026-01-02T00:00:00Z".into(),
+            promoted_at: None,
+            oos_f1_macro: Some(0.48),
+            oos_auc_ovr: Some(0.69),
+            oos_log_loss: Some(0.90),
+            description: "new prod neural".into(),
+        };
+        repo.insert_model_for_test(&xgb).unwrap();
+        repo.insert_model_for_test(&neural).unwrap();
+
+        repo.promote_model("neural_v001", "qa", "beats xgb").unwrap();
+
+        assert_eq!(repo.get_model("xgboost_v001").unwrap().unwrap().stage, "archived");
+        assert_eq!(repo.get_model("neural_v001").unwrap().unwrap().stage, "production");
+        assert_eq!(
+            repo.get_active_production_model().unwrap().unwrap().version_id,
+            "neural_v001"
+        );
+
+        let conn = Connection::open(&db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT version_id, from_stage, to_stage, actor, reason FROM promotion_audit_log ORDER BY id ASC")
+            .unwrap();
+        let logs: Vec<(String, Option<String>, String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(
+            logs[0],
+            (
+                "xgboost_v001".into(),
+                Some("production".into()),
+                "archived".into(),
+                "qa".into(),
+                "Superseded by neural_v001".into(),
+            )
+        );
+        assert_eq!(
+            logs[1],
+            (
+                "neural_v001".into(),
+                Some("staging".into()),
+                "production".into(),
+                "qa".into(),
+                "beats xgb".into(),
+            )
+        );
+    }
 }

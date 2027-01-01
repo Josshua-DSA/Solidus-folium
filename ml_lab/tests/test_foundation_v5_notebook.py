@@ -88,13 +88,16 @@ def test_v2_contract_zero_gru_and_v5_curriculum():
         assert f"class {cls}" in text, f"Missing {cls}"
 
     assert "n_members=8" in text
-    assert "d_model=336" in text
+    assert "d_model=480" in text and "ff_dim=1280" in text and "n_heads=8" in text
+    assert "bottleneck=128" in text
+    assert "IS_TPU" in text and "xm.optimizer_step" in text and "drop_last=IS_TPU" in text
+    assert "strict=True" in text
     assert "m_sae_b.sae_decoder = nn.Identity()" in text
     assert "US_EPOCHS = 1 if FAST_SMOKE else 1" in text
     assert "WARMUP_EPOCHS = 1 if FAST_SMOKE else 3" in text
     assert "FT_EPOCHS = 2 if FAST_SMOKE else 12" in text
     assert "PATIENCE = 2 if FAST_SMOKE else 4" in text
-    assert '"lr": 1.5e-5' in text
+    assert '"lr": 1.0e-5' in text
     assert "best_tag" in text and 'f"P2-WU ep{ep + 1}"' in text
     assert "meta_w = torch.where(bp.detach()[:, 2] >= 0.55, 3.0, 1.0)" in text
     assert '"version_id": "neural_v005"' in text

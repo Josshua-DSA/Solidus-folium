@@ -699,4 +699,58 @@ mod tests {
             Err(MlError::Inference(_))
         ));
     }
+
+    #[test]
+    fn live_neural_v004_loads_v2_contract_and_predicts() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let artifacts_dir = root.join("artifacts");
+        let bundle_dir = artifacts_dir.join("models/neural_v004");
+        let manifest_path = bundle_dir.join("manifest.json");
+        if !manifest_path.is_file() || find_onnxruntime_dylib(&artifacts_dir).is_none() {
+            return;
+        }
+        let manifest_sha = sha256_file(&manifest_path).unwrap();
+        let manifest: Manifest =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let model = ModelVersion {
+            version_id: manifest.version_id.clone(),
+            model_type: manifest.model_type.clone(),
+            version_num: 4,
+            track: ModelTrack::Production,
+            stage: "production".into(),
+            runtime_format: "onnx".into(),
+            opset_version: manifest.runtime.opset_version,
+            bundle_dir: "models/neural_v004".into(),
+            manifest_sha256: manifest_sha,
+            artifact_sha256: manifest.artifacts.model.sha256.clone(),
+            feature_schema_hash: manifest.feature_contract.feature_schema_hash.clone(),
+            created_at: "2027-01-01T00:00:00Z".into(),
+            promoted_at: None,
+            oos_f1_macro: None,
+            oos_auc_ovr: None,
+            oos_log_loss: None,
+            description: String::new(),
+        };
+        let prod = ProductionModel::load_verified(&model, &artifacts_dir, false)
+            .expect("neural_v004 must load with v2 contract and pass 48 golden vectors");
+        assert_eq!(prod.contract(), FeatureContract::V2Foundation);
+
+        let golden_path = bundle_dir.join(&manifest.golden_verification.path);
+        let golden: GoldenFile =
+            serde_json::from_str(&std::fs::read_to_string(&golden_path).unwrap()).unwrap();
+        let vec0 = golden.vectors.first().expect("at least one golden vector");
+        let seq_flat: Vec<f32> = vec0.seq_in.iter().flat_map(|r| r.iter().copied()).collect();
+        let pred = prod
+            .predict_v2(&seq_flat, &vec0.tab_in)
+            .expect("predict_v2 must succeed on neural_v004");
+        assert!(pred.probabilities.iter().all(|p| p.is_finite()));
+        let sum: f32 = pred.probabilities.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-3, "prob sum={sum}");
+        for c in 0..3 {
+            let diff = (pred.probabilities[c] - vec0.expected_probabilities[c]).abs();
+            assert!(diff <= 1e-4, "class {c} diff={diff}");
+        }
+        assert!(pred.meta_confidence.is_some());
+        assert!(pred.uncertainty.is_some());
+    }
 }

@@ -60,6 +60,12 @@ enum Commands {
     },
     /// List registered ML models and tracks
     Models,
+    /// Promote a registered production-track model and verify fail-closed ONNX load
+    Promote {
+        version_id: String,
+        #[arg(long, default_value = "CLI promotion")]
+        reason: String,
+    },
 }
 
 #[tokio::main]
@@ -167,6 +173,22 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Models => {
             println!("{}", serde_json::to_string_pretty(&app.list_models()?)?);
+        }
+        Commands::Promote { version_id, reason } => {
+            let m = app.promote_model(&version_id, "cli", &reason)?;
+            let loaded = app.try_load_production_model().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Promoted model '{}' failed fail-closed ONNX load verification",
+                    m.version_id
+                )
+            })?;
+            anyhow::ensure!(
+                loaded.version_id == m.version_id,
+                "Loaded production model '{}' does not match promoted '{}'",
+                loaded.version_id,
+                m.version_id
+            );
+            println!("{}", serde_json::to_string_pretty(&m)?);
         }
     }
     Ok(())

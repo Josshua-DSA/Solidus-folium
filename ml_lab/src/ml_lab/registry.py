@@ -162,6 +162,84 @@ def next_version(state_db: pathlib.Path, model_type: str) -> tuple[int, str]:
         conn.close()
 
 
+def _promote_in_tx(
+    conn: sqlite3.Connection,
+    version_id: str,
+    *,
+    from_stage: str,
+    actor: str,
+    reason: str,
+    now: str,
+) -> None:
+    prev = conn.execute(
+        "SELECT version_id FROM model_versions WHERE track = 'production' AND stage = 'production' AND version_id != ?",
+        (version_id,),
+    ).fetchall()
+    for (prev_id,) in prev:
+        conn.execute(
+            "UPDATE model_versions SET stage = 'archived' WHERE version_id = ?",
+            (prev_id,),
+        )
+        conn.execute(
+            """
+            INSERT INTO promotion_audit_log (version_id, from_stage, to_stage, actor, reason, created_at)
+            VALUES (?, 'production', 'archived', ?, ?, ?)
+            """,
+            (prev_id, actor, f"Superseded by {version_id}", now),
+        )
+    conn.execute(
+        "UPDATE model_versions SET stage = 'production', promoted_at = ? WHERE version_id = ?",
+        (now, version_id),
+    )
+    conn.execute(
+        """
+        INSERT INTO promotion_audit_log (version_id, from_stage, to_stage, actor, reason, created_at)
+        VALUES (?, ?, 'production', ?, ?, ?)
+        """,
+        (version_id, from_stage, actor, reason, now),
+    )
+
+
+def promote_version(
+    state_db: pathlib.Path,
+    version_id: str,
+    *,
+    actor: str = "ml_lab",
+    reason: str = "Promoted via ml_lab",
+) -> str:
+    """Promote an existing production-track version to production and archive any prior one."""
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    conn = _connect(state_db)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT track, stage FROM model_versions WHERE version_id = ?",
+            (version_id,),
+        ).fetchone()
+        if row is None:
+            raise LookupError(f"Model version not found: {version_id}")
+        track, from_stage = row[0], row[1]
+        if track != "production":
+            raise PermissionError("Research track models cannot be promoted to production")
+        if from_stage != "production":
+            _promote_in_tx(
+                conn,
+                version_id,
+                from_stage=from_stage,
+                actor=actor,
+                reason=reason,
+                now=now,
+            )
+        conn.execute("COMMIT")
+        return from_stage
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
 def register_bundle(
     state_db: pathlib.Path,
     *,
@@ -232,36 +310,18 @@ def register_bundle(
             ),
         )
         if promote:
-            prev = conn.execute(
-                "SELECT version_id FROM model_versions WHERE track = 'production' AND stage = 'production' AND version_id != ?",
-                (version_id,),
-            ).fetchall()
-            for (prev_id,) in prev:
-                conn.execute(
-                    "UPDATE model_versions SET stage = 'archived' WHERE version_id = ?",
-                    (prev_id,),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO promotion_audit_log (version_id, from_stage, to_stage, actor, reason, created_at)
-                    VALUES (?, 'production', 'archived', ?, ?, ?)
-                    """,
-                    (prev_id, actor, f"Superseded by {version_id}", now),
-                )
-            conn.execute(
-                "UPDATE model_versions SET stage = 'production', promoted_at = ? WHERE version_id = ?",
-                (now, version_id),
-            )
-            conn.execute(
-                """
-                INSERT INTO promotion_audit_log (version_id, from_stage, to_stage, actor, reason, created_at)
-                VALUES (?, 'staging', 'production', ?, 'Initial ml_lab promotion', ?)
-                """,
-                (version_id, actor, now),
+            _promote_in_tx(
+                conn,
+                version_id,
+                from_stage="staging",
+                actor=actor,
+                reason="Initial ml_lab promotion",
+                now=now,
             )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
     finally:
         conn.close()

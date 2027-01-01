@@ -51,6 +51,12 @@ pub struct BacktestConfig {
     pub max_hold_bars: usize,
     pub min_breadth_50d: f64,
     pub max_vol_20d_daily: f64,
+    #[serde(default = "default_min_meta_confidence")]
+    pub min_meta_confidence: f64,
+}
+
+fn default_min_meta_confidence() -> f64 {
+    0.50
 }
 
 impl Default for BacktestConfig {
@@ -74,6 +80,7 @@ impl Default for BacktestConfig {
             max_hold_bars: 10,
             min_breadth_50d: 0.45,
             max_vol_20d_daily: 0.045,
+            min_meta_confidence: 0.50,
         }
     }
 }
@@ -174,6 +181,10 @@ pub struct OosPredRow {
     pub p_neutral: f64,
     pub p_profit: f64,
     pub alpha_z: Option<f64>,
+    #[serde(default)]
+    pub meta_confidence: Option<f64>,
+    #[serde(default)]
+    pub uncertainty: Option<f64>,
 }
 
 fn finite_or_zero(v: f64) -> f64 {
@@ -1066,6 +1077,9 @@ pub fn replay_oos_predictions(
                         && p.p_profit >= threshold
                         && (p.p_profit - p.p_loss) >= 0.05
                         && p.alpha_z.map(|z| z > 0.0).unwrap_or(true)
+                        && p.meta_confidence
+                            .map(|c| c.is_finite() && c >= cfg.min_meta_confidence)
+                            .unwrap_or(true)
                 })
                 .map(|p| {
                     let score = p.alpha_z.unwrap_or(p.p_profit - p.p_loss);
@@ -1277,6 +1291,22 @@ fn col_date_str(col: &dyn Array, i: usize) -> Result<String, BacktestError> {
     )))
 }
 
+fn col_f64_raw_opt(col: &dyn Array, i: usize) -> Result<Option<f64>, BacktestError> {
+    if col.is_null(i) {
+        return Ok(None);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
+        Ok(Some(a.value(i)))
+    } else if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
+        Ok(Some(a.value(i) as f64))
+    } else {
+        Err(BacktestError::Schema(format!(
+            "expected float array, got {:?}",
+            col.data_type()
+        )))
+    }
+}
+
 fn col_f64_opt(col: &dyn Array, i: usize) -> Result<Option<f64>, BacktestError> {
     if col.is_null(i) {
         return Ok(None);
@@ -1335,6 +1365,8 @@ pub fn load_oos_parquet(path: &Path) -> Result<Vec<OosPredRow>, BacktestError> {
             .ok_or_else(|| BacktestError::Schema("missing column 'p_profit'".into()))?;
         let fold_col = batch.column_by_name("fold_id");
         let alpha_col = batch.column_by_name("alpha_z");
+        let meta_conf_col = batch.column_by_name("meta_confidence");
+        let uncertainty_col = batch.column_by_name("uncertainty");
 
         for i in 0..batch.num_rows() {
             let date = col_date_str(date_col.as_ref(), i)?;
@@ -1351,6 +1383,14 @@ pub fn load_oos_parquet(path: &Path) -> Result<Vec<OosPredRow>, BacktestError> {
                 Some(c) => col_f64_opt(c.as_ref(), i)?,
                 None => None,
             };
+            let meta_confidence = match meta_conf_col {
+                Some(c) => col_f64_raw_opt(c.as_ref(), i)?,
+                None => None,
+            };
+            let uncertainty = match uncertainty_col {
+                Some(c) => col_f64_opt(c.as_ref(), i)?,
+                None => None,
+            };
             rows.push(OosPredRow {
                 date,
                 ticker,
@@ -1359,6 +1399,8 @@ pub fn load_oos_parquet(path: &Path) -> Result<Vec<OosPredRow>, BacktestError> {
                 p_neutral,
                 p_profit,
                 alpha_z,
+                meta_confidence,
+                uncertainty,
             });
         }
     }
@@ -1748,6 +1790,8 @@ mod tests {
                 p_neutral: 0.20,
                 p_profit: if i > 14 { 0.15 } else { 0.65 },
                 alpha_z: Some(if i > 14 { -1.2 } else { 1.5 }),
+                meta_confidence: None,
+                uncertainty: None,
             })
             .collect();
         let mut rep = replay_oos_predictions(&bars_map, &oos, &BacktestConfig::default(), 0.45);
@@ -1776,6 +1820,8 @@ mod tests {
                 p_neutral: 0.04,
                 p_profit: 0.48,
                 alpha_z: None,
+                meta_confidence: None,
+                uncertainty: None,
             },
             OosPredRow {
                 date: "2026-01-02".into(),
@@ -1785,6 +1831,8 @@ mod tests {
                 p_neutral: 0.07,
                 p_profit: 0.48,
                 alpha_z: None,
+                meta_confidence: None,
+                uncertainty: None,
             },
             OosPredRow {
                 date: "2026-01-03".into(),
@@ -1794,6 +1842,8 @@ mod tests {
                 p_neutral: 0.20,
                 p_profit: 0.62,
                 alpha_z: None,
+                meta_confidence: None,
+                uncertainty: None,
             },
         ];
         // Both thresholds reject high-beta coin-flip/thin-spread rows while accepting conviction spread.
@@ -1829,6 +1879,8 @@ mod tests {
             p_neutral: 0.15,
             p_profit: 0.70,
             alpha_z: Some(1.5),
+            meta_confidence: None,
+            uncertainty: None,
         };
         let bear = |date: &str, ticker: &str| OosPredRow {
             date: date.into(),
@@ -1838,6 +1890,8 @@ mod tests {
             p_neutral: 0.15,
             p_profit: 0.15,
             alpha_z: Some(-1.5),
+            meta_confidence: None,
+            uncertainty: None,
         };
 
         // Illiquid BUY blocked (adv20 = 100M < 1B)
@@ -1950,6 +2004,8 @@ mod tests {
             p_neutral: 0.15,
             p_profit: 0.70,
             alpha_z: Some(1.5),
+            meta_confidence: None,
+            uncertainty: None,
         }];
         let rep = replay_oos_predictions(&bars_map, &oos, &BacktestConfig::default(), 0.55);
         assert_eq!(rep.metrics.n_trades, 0);
@@ -2022,6 +2078,8 @@ mod tests {
                 p_neutral: 0.15,
                 p_profit: 0.70,
                 alpha_z: Some(1.5),
+                meta_confidence: None,
+                uncertainty: None,
             });
             draw_oos.push(OosPredRow {
                 date,
@@ -2031,6 +2089,8 @@ mod tests {
                 p_neutral: 0.15,
                 p_profit: 0.70,
                 alpha_z: Some(1.5),
+                meta_confidence: None,
+                uncertainty: None,
             });
         }
 
@@ -2069,6 +2129,8 @@ mod tests {
             p_neutral: 0.15,
             p_profit: 0.70,
             alpha_z: Some(score),
+            meta_confidence: None,
+            uncertainty: None,
         };
         let bear = |date: &str, ticker: &str| OosPredRow {
             date: date.into(),
@@ -2078,6 +2140,8 @@ mod tests {
             p_neutral: 0.15,
             p_profit: 0.15,
             alpha_z: Some(-1.5),
+            meta_confidence: None,
+            uncertainty: None,
         };
 
         // 1. Mild next-day bearish flip on flat price must hold until bars_held >= min_hold_bars (5).
@@ -2128,6 +2192,8 @@ mod tests {
                 p_neutral: 0.40,
                 p_profit: 0.30,
                 alpha_z: Some(0.0),
+                meta_confidence: None,
+                uncertainty: None,
             },
         ];
         let stop_rep = replay_oos_predictions(&stop_bars, &stop_oos, &cfg, 0.55);
@@ -2205,6 +2271,8 @@ mod tests {
             p_neutral: 0.15,
             p_profit: 0.70,
             alpha_z: Some(1.5),
+            meta_confidence: None,
+            uncertainty: None,
         };
         let bear = |i: usize, ticker: &str| OosPredRow {
             date: day(i),
@@ -2214,6 +2282,8 @@ mod tests {
             p_neutral: 0.15,
             p_profit: 0.15,
             alpha_z: Some(-1.5),
+            meta_confidence: None,
+            uncertainty: None,
         };
 
         let cfg = BacktestConfig {
@@ -2331,5 +2401,40 @@ mod tests {
         assert_eq!(time_rep.trades[0].date, day(0));
         assert_eq!(time_rep.trades[1].side, "SELL");
         assert_eq!(time_rep.trades[1].date, day(10));
+    }
+
+    #[test]
+    fn replay_oos_gates_meta_confidence_fail_closed() {
+        let mut bars_map = HashMap::new();
+        for tk in ["LOWM.JK", "NANM.JK", "OKM1.JK", "NON1.JK"] {
+            bars_map.insert(tk.to_string(), sample_bars(tk, 6));
+        }
+        let mk = |tk: &str, meta_confidence: Option<f64>| OosPredRow {
+            date: "2026-01-03".into(),
+            ticker: tk.into(),
+            fold_id: 0,
+            p_loss: 0.15,
+            p_neutral: 0.15,
+            p_profit: 0.70,
+            alpha_z: Some(1.5),
+            meta_confidence,
+            uncertainty: Some(0.10),
+        };
+        let oos = vec![
+            mk("LOWM.JK", Some(0.49)),
+            mk("NANM.JK", Some(f64::NAN)),
+            mk("OKM1.JK", Some(0.50)),
+            mk("NON1.JK", None),
+        ];
+        let cfg = BacktestConfig {
+            max_daily_entries: 10,
+            ..BacktestConfig::default()
+        };
+        let rep = replay_oos_predictions(&bars_map, &oos, &cfg, 0.65);
+        let bought: BTreeSet<&str> = rep.trades.iter().map(|t| t.ticker.as_str()).collect();
+        assert!(!bought.contains("LOWM.JK"));
+        assert!(!bought.contains("NANM.JK"));
+        assert!(bought.contains("OKM1.JK"));
+        assert!(bought.contains("NON1.JK"));
     }
 }

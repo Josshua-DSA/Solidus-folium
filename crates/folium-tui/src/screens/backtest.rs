@@ -217,11 +217,23 @@ pub fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         })
         .collect();
 
-    let arena_tbl = Table::new(arena_rows, arena_widths)
-        .column_spacing(1)
-        .header(arena_hdr)
-        .block(t.panel_frame_widget("WALK-FORWARD ARENA", true));
-    f.render_widget(arena_tbl, arena_rect);
+    if state.loading_arena && state.arena_entries.is_empty() {
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled("Loading Walk-Forward Arena...", t.muted())),
+            ])
+            .block(t.panel_frame_widget("WALK-FORWARD ARENA", true))
+            .wrap(Wrap { trim: false }),
+            arena_rect,
+        );
+    } else {
+        let arena_tbl = Table::new(arena_rows, arena_widths)
+            .column_spacing(1)
+            .header(arena_hdr)
+            .block(t.panel_frame_widget("WALK-FORWARD ARENA", true));
+        f.render_widget(arena_tbl, arena_rect);
+    }
 
     if let Some(v_rect) = verdict_rect {
         let mut lines = Vec::new();
@@ -333,7 +345,7 @@ pub fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             if sel.n_trades == 0 {
                 let max_d = state.market_date_range.1.as_deref().unwrap_or("--");
                 let reason = if !sel.notes.trim().is_empty() {
-                    short_str(&sel.notes.replace('—', "-"), v_rect.width.saturating_sub(4) as usize)
+                    short_str(&sel.notes.replace('\u{2014}', "-"), v_rect.width.saturating_sub(4) as usize)
                 } else if sel.track == "research" {
                     format!("0 trades: live DB ends {max_d} before replay")
                 } else {
@@ -341,6 +353,11 @@ pub fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 };
                 lines.push(Line::from(Span::styled(reason, t.warning())));
             }
+        } else if state.loading_arena {
+            lines.push(Line::from(Span::styled(
+                "Loading Walk-Forward Arena...",
+                t.muted(),
+            )));
         } else {
             lines.push(Line::from(Span::styled(
                 "Press [r] to run arena strategies.",
@@ -375,8 +392,13 @@ pub fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             false,
         );
     } else {
+        let msg = if state.loading_arena {
+            " Loading Walk-Forward Arena..."
+        } else {
+            " No backtest curve loaded. Press [r] to run selected strategy."
+        };
         f.render_widget(
-            Paragraph::new(" No backtest curve loaded. Press [r] to run selected strategy.")
+            Paragraph::new(msg)
                 .style(t.muted())
                 .block(t.panel_card_widget("EQUITY & DRAWDOWN")),
             chunks[1],
@@ -538,15 +560,25 @@ pub fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             );
         }
     } else {
+        let msg = if state.loading_arena {
+            " Loading Walk-Forward Arena..."
+        } else {
+            " No walk-forward folds yet. Press [r] to run selected strategy."
+        };
         f.render_widget(
-            Paragraph::new(" No walk-forward folds yet. Press [r] to run selected strategy.")
+            Paragraph::new(msg)
                 .style(t.muted())
                 .block(t.panel_card_widget("WALK-FORWARD FOLDS")),
             folds_rect,
         );
         if let Some(b_rect) = bars_rect {
+            let bar_msg = if state.loading_arena {
+                " Loading Walk-Forward Arena..."
+            } else {
+                " Press [r] to compute fold distribution."
+            };
             f.render_widget(
-                Paragraph::new(" Press [r] to compute fold distribution.")
+                Paragraph::new(bar_msg)
                     .style(t.muted())
                     .block(t.panel_card_widget("FOLD RETURN BARS")),
                 b_rect,

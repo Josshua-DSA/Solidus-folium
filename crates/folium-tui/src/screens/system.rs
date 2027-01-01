@@ -5,7 +5,9 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use crate::charts;
-use crate::format::{fmt_idr_int, format_audit_details, short_str, visible_window};
+use crate::format::{
+    fmt_contract_semver, fmt_idr_int, format_audit_details, short_str, visible_window,
+};
 use crate::state::TuiState;
 
 pub fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -61,16 +63,27 @@ pub fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     }
     let mut banner_lines = vec![Line::from(ks_hdr)];
     if banner_h >= 3 {
-        banner_lines.push(Line::from(vec![
+        let mut prod_line = vec![
             Span::styled("Prod ", t.muted()),
             Span::styled(short_str(prod_id, 22), t.positive()),
+        ];
+        if let Some(cv) = fmt_contract_semver(state.health_cache.prod_model_contract.as_deref()) {
+            let cv_st = if cv.starts_with("v2") {
+                t.positive()
+            } else {
+                t.muted()
+            };
+            prod_line.push(Span::styled(format!(" [{cv}]"), cv_st));
+        }
+        prod_line.extend([
             Span::styled(" · Res ", t.muted()),
             Span::styled(short_str(res_id, 24), t.warning()),
             Span::styled(
                 format!(" · Headroom DD {dd_rem:.1}% / Day {dl_rem:.1}%"),
                 t.label(),
             ),
-        ]));
+        ]);
+        banner_lines.push(Line::from(prod_line));
     }
     f.render_widget(
         Paragraph::new(banner_lines).block(t.panel_card_widget("RETAIL READINESS")),
@@ -494,7 +507,7 @@ pub fn draw_system(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             Span::styled("Res Model ", t.muted()),
             Span::styled(res_id.to_string(), t.header()),
         ]),
-        Line::from(Span::styled(surv.replace('—', "-"), t.muted())),
+        Line::from(Span::styled(surv.replace('\u{2014}', "-"), t.muted())),
     ];
 
     f.render_widget(

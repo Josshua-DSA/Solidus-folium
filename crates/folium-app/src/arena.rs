@@ -9,8 +9,46 @@ use folium_domain::{ModelTrack, ModelVersion, OhlcvBar};
 use crate::{AppError, AppResult, BacktestRequest, FoliumApp};
 
 const DEFAULT_OOS_THRESHOLD: f64 = 0.55;
+const V2_OOS_THRESHOLD: f64 = 0.65;
+
+fn resolve_oos_threshold(rows: &[OosPredRow], explicit: Option<f64>) -> f64 {
+    if let Some(t) = explicit {
+        return t;
+    }
+    if rows.iter().any(|r| r.meta_confidence.is_some()) {
+        V2_OOS_THRESHOLD
+    } else {
+        DEFAULT_OOS_THRESHOLD
+    }
+}
 
 impl FoliumApp {
+    fn prod_oos_parquet_path(&self, model_id: &str) -> Option<std::path::PathBuf> {
+        let model = self.state.get_model(model_id).ok().flatten()?;
+        if model.track != ModelTrack::Production {
+            return None;
+        }
+        let primary = self
+            .config
+            .artifacts_dir
+            .join(&model.bundle_dir)
+            .join("oos_predictions.parquet");
+        if primary.is_file() {
+            return Some(primary);
+        }
+        let fallback = self
+            .config
+            .artifacts_dir
+            .join("models")
+            .join(model_id)
+            .join("oos_predictions.parquet");
+        if fallback.is_file() {
+            Some(fallback)
+        } else {
+            None
+        }
+    }
+
     pub fn run_backtest(&self, cfg: &BacktestConfig) -> AppResult<BacktestReport> {
         let tickers = self.market.get_available_tickers().unwrap_or_default();
         let mut panels = Vec::new();
@@ -35,59 +73,105 @@ impl FoliumApp {
             return self.run_backtest(&req.config);
         }
         if mode == "oos_replay" || mode == "oos" {
-            let threshold = req.threshold.unwrap_or(DEFAULT_OOS_THRESHOLD);
-            let snap_rows = self.snapshot.research_oos_rows(req.model_id.as_deref())?;
-            let (oos_rows, strategy_name) = if !snap_rows.is_empty() {
-                let name = snap_rows[0].model_id.clone();
-                let mapped: Vec<OosPredRow> = snap_rows
-                    .into_iter()
-                    .map(|r| OosPredRow {
-                        date: r.date,
-                        ticker: r.ticker,
-                        fold_id: r.fold_id,
-                        p_loss: r.p_loss,
-                        p_neutral: r.p_neutral,
-                        p_profit: r.p_profit,
-                        alpha_z: r.alpha_z,
-                    })
-                    .collect();
-                (mapped, name)
-            } else {
-                let active_model = self.state.get_active_production_model().ok().flatten();
-                let candidate_id = req
-                    .model_id
-                    .clone()
-                    .or_else(|| active_model.as_ref().map(|m| m.version_id.clone()))
-                    .unwrap_or_else(|| "xgboost_v001".to_string());
-                let parquet_path = self
-                    .state
-                    .get_model(&candidate_id)
-                    .ok()
-                    .flatten()
-                    .map(|m| {
-                        self.config
-                            .artifacts_dir
-                            .join(&m.bundle_dir)
-                            .join("oos_predictions.parquet")
-                    })
-                    .filter(|p| p.is_file())
-                    .unwrap_or_else(|| {
-                        self.config
-                            .artifacts_dir
-                            .join("models")
-                            .join(&candidate_id)
-                            .join("oos_predictions.parquet")
-                    });
-                if parquet_path.is_file() {
+            let (oos_rows, strategy_name) = if let Some(explicit_id) = req
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(parquet_path) = self.prod_oos_parquet_path(explicit_id) {
                     let rows = load_oos_parquet(&parquet_path).map_err(|e| {
                         AppError::Rejected(format!("failed to load OOS parquet: {e}"))
                     })?;
-                    (rows, candidate_id)
+                    (rows, explicit_id.to_string())
                 } else {
-                    (Vec::new(), candidate_id)
+                    let snap_rows = self.snapshot.research_oos_rows(Some(explicit_id))?;
+                    if !snap_rows.is_empty() {
+                        let name = snap_rows[0].model_id.clone();
+                        let mapped: Vec<OosPredRow> = snap_rows
+                            .into_iter()
+                            .map(|r| OosPredRow {
+                                date: r.date,
+                                ticker: r.ticker,
+                                fold_id: r.fold_id,
+                                p_loss: r.p_loss,
+                                p_neutral: r.p_neutral,
+                                p_profit: r.p_profit,
+                                alpha_z: r.alpha_z,
+                                meta_confidence: None,
+                                uncertainty: None,
+                            })
+                            .collect();
+                        (mapped, name)
+                    } else {
+                        let legacy = self
+                            .config
+                            .artifacts_dir
+                            .join("models")
+                            .join(explicit_id)
+                            .join("oos_predictions.parquet");
+                        if legacy.is_file() {
+                            let rows = load_oos_parquet(&legacy).map_err(|e| {
+                                AppError::Rejected(format!("failed to load OOS parquet: {e}"))
+                            })?;
+                            (rows, explicit_id.to_string())
+                        } else {
+                            (Vec::new(), explicit_id.to_string())
+                        }
+                    }
+                }
+            } else {
+                let active_prod = self.state.get_active_production_model().ok().flatten();
+                let active_parquet = active_prod
+                    .as_ref()
+                    .and_then(|m| self.prod_oos_parquet_path(&m.version_id).map(|p| (m, p)));
+                if let Some((m, parquet_path)) = active_parquet {
+                    let rows = load_oos_parquet(&parquet_path).map_err(|e| {
+                        AppError::Rejected(format!("failed to load OOS parquet: {e}"))
+                    })?;
+                    (rows, m.version_id.clone())
+                } else {
+                    let snap_rows = self.snapshot.research_oos_rows(None)?;
+                    if !snap_rows.is_empty() {
+                        let name = snap_rows[0].model_id.clone();
+                        let mapped: Vec<OosPredRow> = snap_rows
+                            .into_iter()
+                            .map(|r| OosPredRow {
+                                date: r.date,
+                                ticker: r.ticker,
+                                fold_id: r.fold_id,
+                                p_loss: r.p_loss,
+                                p_neutral: r.p_neutral,
+                                p_profit: r.p_profit,
+                                alpha_z: r.alpha_z,
+                                meta_confidence: None,
+                                uncertainty: None,
+                            })
+                            .collect();
+                        (mapped, name)
+                    } else {
+                        let fallback_id = active_prod
+                            .map(|m| m.version_id)
+                            .unwrap_or_else(|| "xgboost_v001".to_string());
+                        let legacy = self
+                            .config
+                            .artifacts_dir
+                            .join("models")
+                            .join(&fallback_id)
+                            .join("oos_predictions.parquet");
+                        if legacy.is_file() {
+                            let rows = load_oos_parquet(&legacy).map_err(|e| {
+                                AppError::Rejected(format!("failed to load OOS parquet: {e}"))
+                            })?;
+                            (rows, fallback_id)
+                        } else {
+                            (Vec::new(), fallback_id)
+                        }
+                    }
                 }
             };
 
+            let threshold = resolve_oos_threshold(&oos_rows, req.threshold);
             let bars_by_ticker = self.load_bars_for_oos(&oos_rows);
             let mut rep =
                 replay_oos_predictions(&bars_by_ticker, &oos_rows, &req.config, threshold);
@@ -100,6 +184,14 @@ impl FoliumApp {
 
     fn load_bars_for_oos(&self, oos_rows: &[OosPredRow]) -> HashMap<String, Vec<OhlcvBar>> {
         let tickers: BTreeSet<&str> = oos_rows.iter().map(|r| r.ticker.as_str()).collect();
+        if tickers.len() > 25 {
+            if let Ok(all) = self.market.load_all_ohlcv() {
+                return all
+                    .into_iter()
+                    .filter(|(tk, bars)| tickers.contains(tk.as_str()) && !bars.is_empty())
+                    .collect();
+            }
+        }
         let mut bars_by_ticker = HashMap::new();
         for tk in tickers {
             if let Ok(bars) = self.market.load_ohlcv(tk, None) {
@@ -112,18 +204,55 @@ impl FoliumApp {
     }
 
     pub fn run_arena(&self) -> AppResult<Vec<ArenaEntry>> {
+        let _sf = self.arena_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let max_date = self
+            .market
+            .date_range()
+            .ok()
+            .and_then(|(_, max)| max)
+            .unwrap_or_default();
+        let all_models = self.state.list_models().unwrap_or_default();
+        let mut model_sig: Vec<String> = all_models
+            .iter()
+            .map(|m| format!("{}:{}:{}", m.version_id, m.stage, m.manifest_sha256))
+            .collect();
+        model_sig.sort();
+        let meta = self.snapshot_meta()?;
+        let res_id = meta
+            .active_research_model_id
+            .clone()
+            .unwrap_or_else(|| "idx_multimodal_lgbm_v1".to_string());
+        let cache_key = format!("{max_date}|{}|{res_id}", model_sig.join(","));
+
+        if let Ok(guard) = self.arena_cache.lock() {
+            if let Some((k, cached)) = guard.as_ref() {
+                if *k == cache_key {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
         let cfg = BacktestConfig {
-            n_trials: self
-                .state
-                .list_models()
-                .map(|v| v.len().max(1))
-                .unwrap_or(9),
+            n_trials: all_models.len().max(1),
             ..BacktestConfig::default()
         };
         let mut entries = Vec::new();
+        let all_bars = self.market.load_all_ohlcv().unwrap_or_default();
 
-        // 1. Momentum baseline
-        let mom = self.run_backtest(&cfg)?;
+        // 1. Momentum baseline (first 25 sorted tickers, last 600 bars each)
+        let mut sorted_tks: Vec<&String> = all_bars.keys().collect();
+        sorted_tks.sort();
+        let mut panels = Vec::new();
+        for tk in sorted_tks.into_iter().take(25) {
+            if let Some(bars) = all_bars.get(tk) {
+                let start = bars.len().saturating_sub(600);
+                let slice = &bars[start..];
+                if slice.len() > cfg.momentum_window + 5 {
+                    panels.push((tk.clone(), slice.to_vec()));
+                }
+            }
+        }
+        let mom = run_momentum_backtest(&panels, &cfg);
         entries.push(report_to_arena_entry(
             "momentum_20d",
             "Momentum 20D",
@@ -136,10 +265,7 @@ impl FoliumApp {
         // 2. Dynamically discover registered production models, with legacy fallback entries
         let mut prod_candidates: Vec<(String, String, std::path::PathBuf)> = Vec::new();
         let mut seen_ids: Vec<String> = Vec::new();
-        let mut reg_prod: Vec<ModelVersion> = self
-            .state
-            .list_models()
-            .unwrap_or_default()
+        let mut reg_prod: Vec<ModelVersion> = all_models
             .into_iter()
             .filter(|m| m.track == ModelTrack::Production)
             .collect();
@@ -183,9 +309,8 @@ impl FoliumApp {
             if p.is_file() {
                 match load_oos_parquet(&p) {
                     Ok(rows) if !rows.is_empty() => {
-                        let bars = self.load_bars_for_oos(&rows);
-                        let rep =
-                            replay_oos_predictions(&bars, &rows, &cfg, DEFAULT_OOS_THRESHOLD);
+                        let threshold = resolve_oos_threshold(&rows, None);
+                        let rep = replay_oos_predictions(&all_bars, &rows, &cfg, threshold);
                         entries.push(report_to_arena_entry(
                             &id,
                             &label,
@@ -219,11 +344,6 @@ impl FoliumApp {
         }
 
         // 3. Research model from snapshot
-        let meta = self.snapshot_meta()?;
-        let res_id = meta
-            .active_research_model_id
-            .clone()
-            .unwrap_or_else(|| "idx_multimodal_lgbm_v1".to_string());
         let res_label = if res_id == "idx_multimodal_lgbm_v1" {
             "IDX Multimodal LGBM (Research)".to_string()
         } else {
@@ -248,10 +368,12 @@ impl FoliumApp {
                     p_neutral: r.p_neutral,
                     p_profit: r.p_profit,
                     alpha_z: r.alpha_z,
+                    meta_confidence: None,
+                    uncertainty: None,
                 })
                 .collect();
-            let bars = self.load_bars_for_oos(&mapped);
-            let rep = replay_oos_predictions(&bars, &mapped, &cfg, DEFAULT_OOS_THRESHOLD);
+            let threshold = resolve_oos_threshold(&mapped, None);
+            let rep = replay_oos_predictions(&all_bars, &mapped, &cfg, threshold);
             entries.push(report_to_arena_entry(
                 &res_id,
                 &res_label,
@@ -260,6 +382,10 @@ impl FoliumApp {
                 &rep,
                 &format!("Snapshot research replay ({} rows)", mapped.len()),
             ));
+        }
+
+        if let Ok(mut guard) = self.arena_cache.lock() {
+            *guard = Some((cache_key, entries.clone()));
         }
 
         Ok(entries)

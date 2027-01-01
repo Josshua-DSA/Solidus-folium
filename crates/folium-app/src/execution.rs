@@ -75,8 +75,15 @@ impl FoliumApp {
             .ensure_default_account((self.config.initial_capital_idr * (SEN_PER_IDR as f64)) as i64)?;
         let entries = self.state.load_ledger_entries(&account.account_id)?;
         let replayed = replay_ledger(&entries);
-        let latest = self.market.get_latest_prices().unwrap_or_default();
-        let sectors = self.market.load_all_sectors().unwrap_or_default();
+        let (latest, sectors) = if replayed.positions.is_empty() {
+            (HashMap::new(), HashMap::new())
+        } else {
+            let held_tickers: Vec<String> = replayed.positions.keys().cloned().collect();
+            (
+                self.market.get_latest_prices_for(&held_tickers).unwrap_or_default(),
+                self.market.load_all_sectors().unwrap_or_default(),
+            )
+        };
 
         let mut mv_sen = 0_i64;
         let mut unreal_sen = 0_i64;
@@ -280,7 +287,7 @@ impl FoliumApp {
     pub fn execute_order(&self, req: &ExecuteOrderRequest) -> AppResult<FillRecord> {
         if self.is_kill_switch_active() {
             return Err(AppError::Rejected(
-                "kill-switch is ACTIVE — execution locked".to_string(),
+                "kill-switch is ACTIVE - execution locked".to_string(),
             ));
         }
         if let Some(ref mid) = req.model_version_id {

@@ -292,13 +292,12 @@ impl ProductionModel {
 
         // Run startup golden vector verification
         let mut max_diff = 0.0_f32;
-        for vec_item in &golden.vectors {
-            if vec_item.expected_probabilities.len() != 3 {
-                return Err(MlError::Inference("invalid golden vector shape".to_string()));
-            }
-            let probs = match contract {
-                FeatureContract::V1Flat29 => {
-                    if vec_item.input.len() != FEATURE_COUNT {
+        match contract {
+            FeatureContract::V1Flat29 => {
+                for vec_item in &golden.vectors {
+                    if vec_item.expected_probabilities.len() != 3
+                        || vec_item.input.len() != FEATURE_COUNT
+                    {
                         return Err(MlError::Inference("invalid golden vector shape".to_string()));
                     }
                     let out = run_session_batch(
@@ -307,10 +306,44 @@ impl ProductionModel {
                         &vec_item.input,
                         1,
                     )?;
-                    [out[0], out[1], out[2]]
+                    let probs = [out[0], out[1], out[2]];
+                    let mut best_idx = 0usize;
+                    for c in 0..3 {
+                        if !probs[c].is_finite() {
+                            return Err(MlError::Inference("non-finite golden output".to_string()));
+                        }
+                        let d = (probs[c] - vec_item.expected_probabilities[c]).abs();
+                        if d > max_diff {
+                            max_diff = d;
+                        }
+                        if probs[c] > probs[best_idx] {
+                            best_idx = c;
+                        }
+                    }
+                    if max_diff > manifest.golden_verification.max_abs_tol {
+                        return Err(MlError::GoldenMismatch {
+                            diff: max_diff,
+                            tol: manifest.golden_verification.max_abs_tol,
+                        });
+                    }
+                    if manifest.golden_verification.argmax_must_match
+                        && (best_idx as i64) != vec_item.expected_label
+                    {
+                        return Err(MlError::GoldenMismatch {
+                            diff: max_diff,
+                            tol: manifest.golden_verification.max_abs_tol,
+                        });
+                    }
                 }
-                FeatureContract::V2Foundation => {
-                    if vec_item.seq_in.len() != v2::SEQ_LEN
+            }
+            FeatureContract::V2Foundation => {
+                let n_vecs = golden.vectors.len();
+                let mut seqs_flat =
+                    Vec::with_capacity(n_vecs * v2::SEQ_LEN * v2::SEQ_CHANNELS);
+                let mut tabs_flat = Vec::with_capacity(n_vecs * v2::TAB_DIM);
+                for vec_item in &golden.vectors {
+                    if vec_item.expected_probabilities.len() != 3
+                        || vec_item.seq_in.len() != v2::SEQ_LEN
                         || vec_item.seq_in.iter().any(|r| r.len() != v2::SEQ_CHANNELS)
                         || vec_item.tab_in.len() != v2::TAB_DIM
                     {
@@ -318,7 +351,6 @@ impl ProductionModel {
                             "invalid v2 golden vector shape".to_string(),
                         ));
                     }
-                    let mut seq_flat = Vec::with_capacity(v2::SEQ_LEN * v2::SEQ_CHANNELS);
                     for row in &vec_item.seq_in {
                         for &val in row {
                             if !val.is_finite() {
@@ -326,7 +358,7 @@ impl ProductionModel {
                                     "non-finite value in v2 golden seq_in".to_string(),
                                 ));
                             }
-                            seq_flat.push(val);
+                            seqs_flat.push(val);
                         }
                     }
                     if vec_item.tab_in.iter().any(|v| !v.is_finite()) {
@@ -334,42 +366,46 @@ impl ProductionModel {
                             "non-finite value in v2 golden tab_in".to_string(),
                         ));
                     }
-                    run_session_v2_single(
-                        &mut session,
-                        &seq_input_name,
-                        &tab_input_name,
-                        &seq_flat,
-                        &vec_item.tab_in,
-                    )?
-                    .probabilities
+                    tabs_flat.extend_from_slice(&vec_item.tab_in);
                 }
-            };
-            let mut best_idx = 0usize;
-            for c in 0..3 {
-                if !probs[c].is_finite() {
-                    return Err(MlError::Inference("non-finite golden output".to_string()));
+                let preds = run_session_v2_batch(
+                    &mut session,
+                    &seq_input_name,
+                    &tab_input_name,
+                    &seqs_flat,
+                    &tabs_flat,
+                    n_vecs,
+                )?;
+                for (vec_item, pred) in golden.vectors.iter().zip(preds.iter()) {
+                    let probs = pred.probabilities;
+                    let mut best_idx = 0usize;
+                    for c in 0..3 {
+                        if !probs[c].is_finite() {
+                            return Err(MlError::Inference("non-finite golden output".to_string()));
+                        }
+                        let d = (probs[c] - vec_item.expected_probabilities[c]).abs();
+                        if d > max_diff {
+                            max_diff = d;
+                        }
+                        if probs[c] > probs[best_idx] {
+                            best_idx = c;
+                        }
+                    }
+                    if max_diff > manifest.golden_verification.max_abs_tol {
+                        return Err(MlError::GoldenMismatch {
+                            diff: max_diff,
+                            tol: manifest.golden_verification.max_abs_tol,
+                        });
+                    }
+                    if manifest.golden_verification.argmax_must_match
+                        && (best_idx as i64) != vec_item.expected_label
+                    {
+                        return Err(MlError::GoldenMismatch {
+                            diff: max_diff,
+                            tol: manifest.golden_verification.max_abs_tol,
+                        });
+                    }
                 }
-                let d = (probs[c] - vec_item.expected_probabilities[c]).abs();
-                if d > max_diff {
-                    max_diff = d;
-                }
-                if probs[c] > probs[best_idx] {
-                    best_idx = c;
-                }
-            }
-            if max_diff > manifest.golden_verification.max_abs_tol {
-                return Err(MlError::GoldenMismatch {
-                    diff: max_diff,
-                    tol: manifest.golden_verification.max_abs_tol,
-                });
-            }
-            if manifest.golden_verification.argmax_must_match
-                && (best_idx as i64) != vec_item.expected_label
-            {
-                return Err(MlError::GoldenMismatch {
-                    diff: max_diff,
-                    tol: manifest.golden_verification.max_abs_tol,
-                });
             }
         }
 
@@ -435,8 +471,58 @@ impl ProductionModel {
             .map_err(|_| MlError::Inference("session mutex poisoned".to_string()))?;
         run_session_v2_single(&mut sess, &self.seq_input_name, &self.tab_input_name, seq_flat, tab)
     }
+
+    pub fn predict_v2_batch(
+        &self,
+        seqs_flat: &[f32],
+        tabs_flat: &[f32],
+        batch_size: usize,
+    ) -> MlResult<Vec<V2Prediction>> {
+        if self.contract != FeatureContract::V2Foundation {
+            return Err(MlError::Inference(
+                "predict_v2_batch requires a v2 dual-input model".to_string(),
+            ));
+        }
+        let seq_stride = v2::SEQ_LEN * v2::SEQ_CHANNELS;
+        let expected_seq = batch_size
+            .checked_mul(seq_stride)
+            .ok_or_else(|| MlError::Inference("v2 batch seq size overflow".to_string()))?;
+        let expected_tab = batch_size
+            .checked_mul(v2::TAB_DIM)
+            .ok_or_else(|| MlError::Inference("v2 batch tab size overflow".to_string()))?;
+        if seqs_flat.len() != expected_seq || tabs_flat.len() != expected_tab {
+            return Err(MlError::Inference(format!(
+                "invalid v2 batch shape: seq={} (expected {expected_seq}), tab={} (expected {expected_tab})",
+                seqs_flat.len(),
+                tabs_flat.len()
+            )));
+        }
+        if batch_size == 0 {
+            return Ok(Vec::new());
+        }
+        if seqs_flat.iter().any(|v| !v.is_finite()) || tabs_flat.iter().any(|v| !v.is_finite()) {
+            return Err(MlError::Inference(
+                "non-finite input in predict_v2_batch".to_string(),
+            ));
+        }
+        let mut sess = self
+            .session
+            .lock()
+            .map_err(|_| MlError::Inference("session mutex poisoned".to_string()))?;
+        run_session_v2_batch(
+            &mut sess,
+            &self.seq_input_name,
+            &self.tab_input_name,
+            seqs_flat,
+            tabs_flat,
+            batch_size,
+        )
+    }
 }
 
+const V2_ORT_MAX_BATCH: usize = 32;
+
+#[allow(dead_code)]
 fn run_session_v2_single(
     session: &mut Session,
     seq_name: &str,
@@ -472,20 +558,36 @@ fn run_session_v2_single(
         [probs[0], probs[1], probs[2]]
     };
     let meta_confidence = if outputs.len() >= 3 {
-        outputs[2]
+        let (_shape, s) = outputs[2]
             .try_extract_tensor::<f32>()
-            .ok()
-            .and_then(|(_, s)| s.first().copied())
-            .filter(|v| v.is_finite())
+            .map_err(|e| MlError::Inference(e.to_string()))?;
+        let val = s
+            .first()
+            .copied()
+            .ok_or_else(|| MlError::Inference("non-finite v2 meta_confidence/uncertainty".to_string()))?;
+        if !val.is_finite() {
+            return Err(MlError::Inference(
+                "non-finite v2 meta_confidence/uncertainty".to_string(),
+            ));
+        }
+        Some(val)
     } else {
         None
     };
     let uncertainty = if outputs.len() >= 4 {
-        outputs[3]
+        let (_shape, s) = outputs[3]
             .try_extract_tensor::<f32>()
-            .ok()
-            .and_then(|(_, s)| s.first().copied())
-            .filter(|v| v.is_finite())
+            .map_err(|e| MlError::Inference(e.to_string()))?;
+        let val = s
+            .first()
+            .copied()
+            .ok_or_else(|| MlError::Inference("non-finite v2 meta_confidence/uncertainty".to_string()))?;
+        if !val.is_finite() {
+            return Err(MlError::Inference(
+                "non-finite v2 meta_confidence/uncertainty".to_string(),
+            ));
+        }
+        Some(val)
     } else {
         None
     };
@@ -494,6 +596,108 @@ fn run_session_v2_single(
         meta_confidence,
         uncertainty,
     })
+}
+
+fn run_session_v2_batch(
+    session: &mut Session,
+    seq_name: &str,
+    tab_name: &str,
+    seqs_flat: &[f32],
+    tabs_flat: &[f32],
+    batch_size: usize,
+) -> MlResult<Vec<V2Prediction>> {
+    let seq_stride = v2::SEQ_LEN * v2::SEQ_CHANNELS;
+    let expected_seq = batch_size
+        .checked_mul(seq_stride)
+        .ok_or_else(|| MlError::Inference("v2 batch seq size overflow".to_string()))?;
+    let expected_tab = batch_size
+        .checked_mul(v2::TAB_DIM)
+        .ok_or_else(|| MlError::Inference("v2 batch tab size overflow".to_string()))?;
+    if seqs_flat.len() != expected_seq || tabs_flat.len() != expected_tab {
+        return Err(MlError::Inference(format!(
+            "invalid v2 batch shape: seq={} (expected {expected_seq}), tab={} (expected {expected_tab})",
+            seqs_flat.len(),
+            tabs_flat.len()
+        )));
+    }
+    if batch_size == 0 {
+        return Ok(Vec::new());
+    }
+    if seqs_flat.iter().any(|v| !v.is_finite()) || tabs_flat.iter().any(|v| !v.is_finite()) {
+        return Err(MlError::Inference(
+            "non-finite input in run_session_v2_batch".to_string(),
+        ));
+    }
+
+    let mut results = Vec::with_capacity(batch_size);
+    let mut offset = 0usize;
+    while offset < batch_size {
+        let chunk = (batch_size - offset).min(V2_ORT_MAX_BATCH);
+        let seq_slice = &seqs_flat[(offset * seq_stride)..((offset + chunk) * seq_stride)];
+        let tab_slice = &tabs_flat[(offset * v2::TAB_DIM)..((offset + chunk) * v2::TAB_DIM)];
+        let seq_tensor = Tensor::<f32>::from_array((
+            vec![chunk, v2::SEQ_LEN, v2::SEQ_CHANNELS],
+            seq_slice.to_vec(),
+        ))
+        .map_err(|e| MlError::Inference(e.to_string()))?;
+        let tab_tensor = Tensor::<f32>::from_array((vec![chunk, v2::TAB_DIM], tab_slice.to_vec()))
+            .map_err(|e| MlError::Inference(e.to_string()))?;
+        let inputs = ort::inputs![seq_name => seq_tensor, tab_name => tab_tensor];
+        let outputs = session
+            .run(inputs)
+            .map_err(|e| MlError::Inference(e.to_string()))?;
+        if outputs.len() < 2 {
+            return Err(MlError::Inference(
+                "expected [label, probabilities] ONNX outputs".to_string(),
+            ));
+        }
+        let probs_vec = {
+            let (_shape, probs) = outputs[1]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| MlError::Inference(e.to_string()))?;
+            if probs.len() != chunk * 3 || probs.iter().any(|v| !v.is_finite()) {
+                return Err(MlError::Inference(
+                    "invalid v2 probabilities output".to_string(),
+                ));
+            }
+            probs.to_vec()
+        };
+        let metas_vec = if outputs.len() >= 3 {
+            let (_shape, s) = outputs[2]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| MlError::Inference(e.to_string()))?;
+            if s.len() != chunk || s.iter().any(|v| !v.is_finite()) {
+                return Err(MlError::Inference(
+                    "non-finite v2 meta_confidence/uncertainty".to_string(),
+                ));
+            }
+            Some(s.to_vec())
+        } else {
+            None
+        };
+        let uncs_vec = if outputs.len() >= 4 {
+            let (_shape, s) = outputs[3]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| MlError::Inference(e.to_string()))?;
+            if s.len() != chunk || s.iter().any(|v| !v.is_finite()) {
+                return Err(MlError::Inference(
+                    "non-finite v2 meta_confidence/uncertainty".to_string(),
+                ));
+            }
+            Some(s.to_vec())
+        } else {
+            None
+        };
+        for i in 0..chunk {
+            results.push(V2Prediction {
+                probabilities: [probs_vec[i * 3], probs_vec[i * 3 + 1], probs_vec[i * 3 + 2]],
+                meta_confidence: metas_vec.as_ref().map(|v| v[i]),
+                uncertainty: uncs_vec.as_ref().map(|v| v[i]),
+            });
+        }
+        offset += chunk;
+    }
+    Ok(results)
 }
 
 fn run_session_batch(
@@ -696,6 +900,158 @@ mod tests {
         let tab = vec![0.0_f32; v2::TAB_DIM];
         assert!(matches!(
             prod.predict_v2(&seq, &tab),
+            Err(MlError::Inference(_))
+        ));
+    }
+
+    #[test]
+    fn live_neural_v004_loads_v2_contract_and_predicts() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let artifacts_dir = root.join("artifacts");
+        let bundle_dir = artifacts_dir.join("models/neural_v004");
+        let manifest_path = bundle_dir.join("manifest.json");
+        if !manifest_path.is_file() || find_onnxruntime_dylib(&artifacts_dir).is_none() {
+            return;
+        }
+        let manifest_sha = sha256_file(&manifest_path).unwrap();
+        let manifest: Manifest =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let model = ModelVersion {
+            version_id: manifest.version_id.clone(),
+            model_type: manifest.model_type.clone(),
+            version_num: 4,
+            track: ModelTrack::Production,
+            stage: "production".into(),
+            runtime_format: "onnx".into(),
+            opset_version: manifest.runtime.opset_version,
+            bundle_dir: "models/neural_v004".into(),
+            manifest_sha256: manifest_sha,
+            artifact_sha256: manifest.artifacts.model.sha256.clone(),
+            feature_schema_hash: manifest.feature_contract.feature_schema_hash.clone(),
+            created_at: "2027-01-01T00:00:00Z".into(),
+            promoted_at: None,
+            oos_f1_macro: None,
+            oos_auc_ovr: None,
+            oos_log_loss: None,
+            description: String::new(),
+        };
+        let prod = ProductionModel::load_verified(&model, &artifacts_dir, false)
+            .expect("neural_v004 must load with v2 contract and pass 48 golden vectors");
+        assert_eq!(prod.contract(), FeatureContract::V2Foundation);
+
+        let golden_path = bundle_dir.join(&manifest.golden_verification.path);
+        let golden: GoldenFile =
+            serde_json::from_str(&std::fs::read_to_string(&golden_path).unwrap()).unwrap();
+        let vec0 = golden.vectors.first().expect("at least one golden vector");
+        let seq_flat: Vec<f32> = vec0.seq_in.iter().flat_map(|r| r.iter().copied()).collect();
+        let pred = prod
+            .predict_v2(&seq_flat, &vec0.tab_in)
+            .expect("predict_v2 must succeed on neural_v004");
+        assert!(pred.probabilities.iter().all(|p| p.is_finite()));
+        let sum: f32 = pred.probabilities.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-3, "prob sum={sum}");
+        for c in 0..3 {
+            let diff = (pred.probabilities[c] - vec0.expected_probabilities[c]).abs();
+            assert!(diff <= 1e-4, "class {c} diff={diff}");
+        }
+        assert!(pred.meta_confidence.is_some());
+        assert!(pred.uncertainty.is_some());
+    }
+
+    #[test]
+    fn predict_v2_batch_matches_single_and_rejects_bad_inputs() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let artifacts_dir = root.join("artifacts");
+        let bundle_dir = artifacts_dir.join("models/neural_v004");
+        if !bundle_dir.is_dir() || find_onnxruntime_dylib(&artifacts_dir).is_none() {
+            return;
+        }
+        let manifest_path = bundle_dir.join("manifest.json");
+        let manifest_sha = sha256_file(&manifest_path).unwrap();
+        let manifest: Manifest =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let model = ModelVersion {
+            version_id: manifest.version_id.clone(),
+            model_type: manifest.model_type.clone(),
+            version_num: 4,
+            track: ModelTrack::Production,
+            stage: "production".into(),
+            runtime_format: "onnx".into(),
+            opset_version: manifest.runtime.opset_version,
+            bundle_dir: "models/neural_v004".into(),
+            manifest_sha256: manifest_sha,
+            artifact_sha256: manifest.artifacts.model.sha256.clone(),
+            feature_schema_hash: manifest.feature_contract.feature_schema_hash.clone(),
+            created_at: "2027-01-01T00:00:00Z".into(),
+            promoted_at: None,
+            oos_f1_macro: None,
+            oos_auc_ovr: None,
+            oos_log_loss: None,
+            description: String::new(),
+        };
+        let prod = ProductionModel::load_verified(&model, &artifacts_dir, false)
+            .expect("neural_v004 must load");
+        let golden_path = bundle_dir.join(&manifest.golden_verification.path);
+        let golden: GoldenFile =
+            serde_json::from_str(&std::fs::read_to_string(&golden_path).unwrap()).unwrap();
+        let take_n = golden.vectors.len().min(36);
+        assert!(take_n >= 2);
+        let mut seqs_flat = Vec::with_capacity(take_n * v2::SEQ_LEN * v2::SEQ_CHANNELS);
+        let mut tabs_flat = Vec::with_capacity(take_n * v2::TAB_DIM);
+        for v in &golden.vectors[..take_n] {
+            seqs_flat.extend(v.seq_in.iter().flat_map(|r| r.iter().copied()));
+            tabs_flat.extend_from_slice(&v.tab_in);
+        }
+
+        let batch_preds = prod
+            .predict_v2_batch(&seqs_flat, &tabs_flat, take_n)
+            .expect("predict_v2_batch must succeed across chunk boundary");
+        assert_eq!(batch_preds.len(), take_n);
+
+        for idx in [0, take_n - 1] {
+            let v = &golden.vectors[idx];
+            let seq_flat: Vec<f32> = v.seq_in.iter().flat_map(|r| r.iter().copied()).collect();
+            let single = prod.predict_v2(&seq_flat, &v.tab_in).unwrap();
+            for c in 0..3 {
+                assert!(
+                    (batch_preds[idx].probabilities[c] - single.probabilities[c]).abs() <= 1e-4,
+                    "row {idx} class {c} batch mismatch"
+                );
+            }
+            if let (Some(bm), Some(sm)) = (batch_preds[idx].meta_confidence, single.meta_confidence)
+            {
+                assert!((bm - sm).abs() <= 1e-4);
+            }
+            if let (Some(bu), Some(su)) = (batch_preds[idx].uncertainty, single.uncertainty) {
+                assert!((bu - su).abs() <= 1e-4);
+            }
+        }
+
+        // Invalid shapes rejected
+        assert!(matches!(
+            prod.predict_v2_batch(&seqs_flat[..seqs_flat.len() - 1], &tabs_flat, take_n),
+            Err(MlError::Inference(_))
+        ));
+        assert!(matches!(
+            prod.predict_v2_batch(&seqs_flat, &tabs_flat[..tabs_flat.len() - 1], take_n),
+            Err(MlError::Inference(_))
+        ));
+        assert!(matches!(
+            prod.predict_v2_batch(&seqs_flat, &tabs_flat, take_n + 1),
+            Err(MlError::Inference(_))
+        ));
+
+        // Non-finite inputs rejected
+        let mut bad_seq = seqs_flat.clone();
+        bad_seq[0] = f32::NAN;
+        assert!(matches!(
+            prod.predict_v2_batch(&bad_seq, &tabs_flat, take_n),
+            Err(MlError::Inference(_))
+        ));
+        let mut bad_tab = tabs_flat.clone();
+        bad_tab[0] = f32::INFINITY;
+        assert!(matches!(
+            prod.predict_v2_batch(&seqs_flat, &bad_tab, take_n),
             Err(MlError::Inference(_))
         ));
     }

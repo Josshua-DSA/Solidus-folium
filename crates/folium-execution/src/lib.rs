@@ -71,6 +71,19 @@ impl TransactionCostModel {
     ) -> Result<CostBreakdown, ExecutionError> {
         validate_idx_quantity(quantity_shares)?;
         validate_idx_tick_sen(requested_price_sen)?;
+        for (name, rate) in [
+            ("commission_buy_pct", self.commission_buy_pct),
+            ("commission_sell_pct", self.commission_sell_pct),
+            ("sell_tax_pct", self.sell_tax_pct),
+            ("bei_levy_pct", self.bei_levy_pct),
+            ("slippage_pct", self.slippage_pct),
+        ] {
+            if !rate.is_finite() || rate < 0.0 {
+                return Err(ExecutionError::Domain(DomainError::Validation(format!(
+                    "invalid cost rate '{name}': must be finite and >= 0"
+                ))));
+            }
+        }
 
         let mut effective_slip = self.slippage_pct;
         if let Some(adv) = adv20_idr {
@@ -90,20 +103,38 @@ impl TransactionCostModel {
             Side::Sell => 1.0 - effective_slip,
         };
         let execution_price_sen = round_half_even_i64((requested_price_sen as f64) * slip_mult);
-        let notional_sen = execution_price_sen.saturating_mul(quantity_shares);
-        let slippage_sen =
-            (execution_price_sen - requested_price_sen).abs().saturating_mul(quantity_shares);
+        let notional_sen = execution_price_sen
+            .checked_mul(quantity_shares)
+            .ok_or_else(|| {
+                ExecutionError::Domain(DomainError::Validation("monetary overflow".into()))
+            })?;
+        let slippage_sen = (execution_price_sen.saturating_sub(requested_price_sen))
+            .abs()
+            .saturating_mul(quantity_shares);
 
         let (commission_sen, tax_sen, levy_sen, cash_impact_sen) = match side {
             Side::Buy => {
                 let comm = round_half_even_i64((notional_sen as f64) * self.commission_buy_pct);
-                (comm, 0, 0, -(notional_sen + comm))
+                let total = notional_sen.checked_add(comm).ok_or_else(|| {
+                    ExecutionError::Domain(DomainError::Validation("monetary overflow".into()))
+                })?;
+                let impact = total.checked_neg().ok_or_else(|| {
+                    ExecutionError::Domain(DomainError::Validation("monetary overflow".into()))
+                })?;
+                (comm, 0, 0, impact)
             }
             Side::Sell => {
                 let comm = round_half_even_i64((notional_sen as f64) * self.commission_sell_pct);
                 let tax = round_half_even_i64((notional_sen as f64) * self.sell_tax_pct);
                 let levy = round_half_even_i64((notional_sen as f64) * self.bei_levy_pct);
-                (comm, tax, levy, notional_sen - comm - tax - levy)
+                let impact = notional_sen
+                    .checked_sub(comm)
+                    .and_then(|v| v.checked_sub(tax))
+                    .and_then(|v| v.checked_sub(levy))
+                    .ok_or_else(|| {
+                        ExecutionError::Domain(DomainError::Validation("monetary overflow".into()))
+                    })?;
+                (comm, tax, levy, impact)
             }
         };
 
@@ -265,5 +296,45 @@ mod tests {
             assert_eq!(cb.slippage_sen, base.slippage_sen);
             assert_eq!(cb.cash_impact_sen, base.cash_impact_sen);
         }
+    }
+
+    #[test]
+    fn rejects_invalid_rates_and_monetary_overflow() {
+        let px = 10_000 * SEN_PER_IDR;
+        let bad_models = [
+            TransactionCostModel {
+                commission_buy_pct: -0.001,
+                ..Default::default()
+            },
+            TransactionCostModel {
+                commission_sell_pct: f64::NAN,
+                ..Default::default()
+            },
+            TransactionCostModel {
+                sell_tax_pct: f64::INFINITY,
+                ..Default::default()
+            },
+            TransactionCostModel {
+                bei_levy_pct: -0.01,
+                ..Default::default()
+            },
+            TransactionCostModel {
+                slippage_pct: f64::NAN,
+                ..Default::default()
+            },
+        ];
+        for m in bad_models {
+            assert!(matches!(
+                m.compute(Side::Buy, 100, px),
+                Err(ExecutionError::Domain(DomainError::Validation(_)))
+            ));
+        }
+
+        let model = TransactionCostModel::default();
+        let huge_px = 10_000_000_000_000_000_i64; // divisible by 2500 sen (25 IDR tick)
+        assert!(matches!(
+            model.compute(Side::Buy, 1_000, huge_px),
+            Err(ExecutionError::Domain(DomainError::Validation(_)))
+        ));
     }
 }

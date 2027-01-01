@@ -121,11 +121,13 @@ pub async fn run_tui(app: Arc<FoliumApp>, opts: TuiLaunchOptions) -> anyhow::Res
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let mut state = TuiState::new(app, mode);
+    state.set_interactive(true);
 
     while !state.should_quit {
+        state.poll_background();
         let size = terminal.size()?;
         terminal.draw(|f| draw_ui(f, &state))?;
-        if event::poll(Duration::from_millis(250))? {
+        if event::poll(Duration::from_millis(50))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     handle_key(&mut state, key.code, key.modifiers);
@@ -242,14 +244,14 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_renders_spotify_views_cleanly() {
+    fn snapshot_renders_obsidian_views_cleanly() {
         let dir = tempdir().unwrap();
         let app = make_test_app(dir.path());
         for view in ["cmd", "scan", "inspect", "portfolio", "backtest", "system"] {
             let txt = render_snapshot(app.clone(), view, 120, 36).unwrap();
             assert!(txt.contains("FOLIUM"), "missing header on {view}");
             assert!(
-                !txt.contains('—'),
+                !txt.contains('\u{2014}'),
                 "em dash found in {view} snapshot output"
             );
         }
@@ -680,6 +682,9 @@ mod tests {
             p_profit: Some(0.5),
             model_id: Some("m1".into()),
             track: "production".into(),
+            meta_confidence: None,
+            uncertainty: None,
+            model_contract: None,
         };
         state.live_signals = vec![
             mk_sig("SELL.JK", "SELL", 95.0),
@@ -714,5 +719,177 @@ mod tests {
         assert!(fb3);
         assert_eq!(fb_list.len(), 2);
         assert_eq!(fb_list[0].signal, "HOLD");
+    }
+
+    #[test]
+    fn v2_contract_mc_unc_and_spotlight_cache_render_cleanly() {
+        let dir = tempdir().unwrap();
+        let app = make_test_app(dir.path());
+        let mut state = TuiState::new(app, TuiBackendMode::Local);
+
+        // Initial active ticker with live OHLCV is cached in cmd_spotlight_cache.
+        assert!(state.cmd_spotlight_cache.contains_key("BBCA.JK"));
+        state.clear_cmd_spotlight_cache();
+        assert!(state.cmd_spotlight_cache.is_empty());
+        state.refresh_cmd_spotlight();
+        assert!(state.cmd_spotlight_cache.contains_key("BBCA.JK"));
+
+        // CMD and SYSTEM show semver contract next to prod model.
+        state.health_cache.prod_model = Some("neural_v004".into());
+        state.health_cache.prod_model_contract = Some("v2".into());
+        for (scr, w, h) in [(Screen::Cmd, 120, 36), (Screen::System, 120, 36)] {
+            state.screen = scr;
+            let backend = TestBackend::new(w, h);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| draw_ui(f, &state)).unwrap();
+            let txt: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(txt.contains("v2.0.0"), "missing v2.0.0 on {scr:?}");
+            assert!(!txt.contains('\u{2014}'), "em dash found on {scr:?}");
+        }
+
+        // SCAN LiveOnnx shows MC% and v2 cleanly at 100 and 120 cols.
+        state.screen = Screen::Scan;
+        state.scan_mode = ScanMode::LiveOnnx;
+        state.live_signals = vec![ScannerSignal {
+            ticker: "BBCA.JK".into(),
+            signal: "BUY".into(),
+            price_idr: 9800.0,
+            score_pct: 68.5,
+            p_loss: Some(0.15),
+            p_neutral: Some(0.20),
+            p_profit: Some(0.65),
+            stop_loss_idr: 9506.0,
+            take_profit_idr: 10241.0,
+            rr_ratio: 1.5,
+            track: "production".into(),
+            model_id: Some("neural_v004".into()),
+            meta_confidence: Some(0.742),
+            uncertainty: Some(0.085),
+            model_contract: Some("v2".into()),
+        }];
+        state.refresh_scan_ksei();
+        assert!(!state.scan_live_ohlcv.is_empty());
+        for (w, h) in [(100, 32), (120, 36)] {
+            let backend = TestBackend::new(w, h);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| draw_ui(f, &state)).unwrap();
+            let txt: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(txt.contains("MC%"), "missing MC% header at {w}x{h}");
+            assert!(txt.contains("74%"), "missing MC% value at {w}x{h}");
+            assert!(txt.contains("v2"), "missing v2 contract at {w}x{h}");
+            assert!(txt.contains("0.085"), "missing Unc value at {w}x{h}");
+            assert!(!txt.contains('\u{2014}'), "em dash found on SCAN at {w}x{h}");
+        }
+
+        // INSPECT shows updated bar-count hint when ml_probs is None.
+        state.screen = Screen::Inspect;
+        if let Some(ref mut d) = state.inspect_data {
+            d.ml_probs = None;
+        }
+        {
+            let backend = TestBackend::new(120, 36);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| draw_ui(f, &state)).unwrap();
+            let txt: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(txt.contains("(need >=200 bars for v2, >=60 for v1)"), "missing updated hint");
+        }
+
+        // INSPECT renders MC% and Unc next to P(Up)/P(Flat)/P(Down) when present.
+        if let Some(ref mut d) = state.inspect_data {
+            d.ml_probs = Some([0.15, 0.20, 0.65]);
+            d.ml_model_id = Some("neural_v004".into());
+            d.ml_meta_confidence = Some(0.742);
+            d.ml_uncertainty = Some(0.085);
+            d.ml_contract = Some("v2".into());
+        }
+        {
+            let backend = TestBackend::new(120, 36);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| draw_ui(f, &state)).unwrap();
+            let txt: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(txt.contains("P(Up)"), "missing P(Up)");
+            assert!(txt.contains("P(Flat)"), "missing P(Flat)");
+            assert!(txt.contains("P(Down)"), "missing P(Down)");
+            assert!(txt.contains("MC% 74.2%"), "missing MC% 74.2%");
+            assert!(txt.contains("Unc 0.085"), "missing Unc 0.085");
+            assert!(!txt.contains('\u{2014}'), "em dash found on INSPECT");
+        }
+    }
+
+    #[test]
+    fn interactive_tab_switch_is_non_blocking_and_polls_bg() {
+        let dir = tempdir().unwrap();
+        let app = make_test_app(dir.path());
+        let mut state = TuiState::new(app, TuiBackendMode::Local);
+        state.set_interactive(true);
+
+        // Switching to Portfolio spawns background live-signal scan without blocking.
+        handle_key(&mut state, KeyCode::Char('4'), KeyModifiers::NONE);
+        assert_eq!(state.screen, Screen::Portfolio);
+        assert!(state.loading_signals);
+        assert!(state.live_signals.is_empty());
+
+        let backend = TestBackend::new(120, 36);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw_ui(f, &state)).unwrap();
+        let pf_txt: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(pf_txt.contains("Scanning Live ONNX signals..."));
+
+        // Scan LiveOnnx renders the loading message while the scan is in flight.
+        state.screen = Screen::Scan;
+        state.scan_mode = ScanMode::LiveOnnx;
+        let backend = TestBackend::new(120, 36);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw_ui(f, &state)).unwrap();
+        let sc_txt: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(sc_txt.contains("Scanning Live ONNX signals..."));
+
+        // Switching to Backtest spawns background arena/backtest load without blocking.
+        handle_key(&mut state, KeyCode::Char('5'), KeyModifiers::NONE);
+        assert_eq!(state.screen, Screen::Backtest);
+        assert!(state.loading_arena);
+        assert!(state.arena_entries.is_empty());
+
+        let backend = TestBackend::new(120, 36);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw_ui(f, &state)).unwrap();
+        let bt_txt: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(bt_txt.contains("Loading Walk-Forward Arena..."));
+
+        // Polling drains background results and clears loading flags.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_bg = false;
+        while (state.loading_arena || state.loading_signals)
+            && std::time::Instant::now() < deadline
+        {
+            if state.poll_background() {
+                saw_bg = true;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(saw_bg, "expected background results from poll_background()");
+        assert!(!state.loading_arena, "arena load did not finish in time");
+        assert!(!state.loading_signals, "live signals load did not finish in time");
+        assert!(!state.arena_entries.is_empty());
+        assert!(state.backtest_report.is_some());
     }
 }

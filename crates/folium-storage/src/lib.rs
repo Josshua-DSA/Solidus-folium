@@ -402,4 +402,161 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn commit_filled_order_rejects_overspend_and_naked_short_atomically() {
+        let dir = tempdir().unwrap();
+        let repo = StateRepo::new(dir.path().join("state.db"));
+        repo.migrate().unwrap();
+        repo.ensure_default_account(1_000_000 * 100).unwrap();
+
+        // Buy exceeding cash (notional 900k + comm 150k > 1M) rejected atomically
+        let err_buy = repo
+            .commit_filled_order(
+                "over-buy",
+                "paper_default",
+                "BBCA.JK",
+                Side::Buy,
+                "LIMIT",
+                100,
+                9_000 * 100,
+                "test",
+                "2026-12-28T00:00:00Z",
+                None,
+                None,
+                9_000 * 100,
+                150_000 * 100,
+                0,
+                0,
+                0,
+            )
+            .unwrap_err();
+        assert!(matches!(err_buy, StorageError::Conflict(_)));
+        assert_eq!(repo.load_ledger_entries("paper_default").unwrap().len(), 1);
+        assert!(repo.list_fills("paper_default", 10).unwrap().is_empty());
+
+        // Negative fee rejected atomically
+        assert!(matches!(
+            repo.commit_filled_order(
+                "neg-fee",
+                "paper_default",
+                "BBCA.JK",
+                Side::Buy,
+                "LIMIT",
+                100,
+                1_000 * 100,
+                "test",
+                "2026-12-28T00:00:00Z",
+                None,
+                None,
+                1_000 * 100,
+                -1,
+                0,
+                0,
+                0,
+            ),
+            Err(StorageError::Conflict(_))
+        ));
+
+        // Valid buy of 100 shares succeeds
+        repo.commit_filled_order(
+            "ok-buy",
+            "paper_default",
+            "BBCA.JK",
+            Side::Buy,
+            "LIMIT",
+            100,
+            5_000 * 100,
+            "test",
+            "2026-12-28T00:00:00Z",
+            None,
+            None,
+            5_000 * 100,
+            1_000 * 100,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+
+        // Sell exceeding held 100 shares rejected atomically
+        let err_sell = repo
+            .commit_filled_order(
+                "naked-sell",
+                "paper_default",
+                "BBCA.JK",
+                Side::Sell,
+                "LIMIT",
+                200,
+                5_000 * 100,
+                "test",
+                "2026-12-28T00:00:00Z",
+                None,
+                None,
+                5_000 * 100,
+                0,
+                0,
+                0,
+                0,
+            )
+            .unwrap_err();
+        assert!(matches!(err_sell, StorageError::Conflict(_)));
+        assert_eq!(repo.list_fills("paper_default", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn load_recent_ohlcv_all_orders_ascending_per_ticker() {
+        let dir = tempdir().unwrap();
+        let repo = MarketRepo::new(dir.path().join("market.db"));
+        repo.migrate().unwrap();
+        let mk = |tk: &str, d: &str, px: f64| folium_domain::OhlcvBar {
+            date: d.into(),
+            ticker: tk.into(),
+            open: px,
+            high: px + 10.0,
+            low: px - 10.0,
+            close: px,
+            volume: 1_000_000,
+            log_return: None,
+        };
+        repo.save_prices(
+            "BBCA.JK",
+            &[
+                mk("BBCA.JK", "2026-01-01", 9000.0),
+                mk("BBCA.JK", "2026-01-02", 9100.0),
+                mk("BBCA.JK", "2026-01-03", 9200.0),
+            ],
+        )
+        .unwrap();
+        repo.save_prices(
+            "ASII.JK",
+            &[
+                mk("ASII.JK", "2026-01-02", 5000.0),
+                mk("ASII.JK", "2026-01-03", 5100.0),
+            ],
+        )
+        .unwrap();
+
+        let all = repo.load_recent_ohlcv_all(2).unwrap();
+        assert_eq!(all["BBCA.JK"].len(), 2);
+        assert_eq!(all["BBCA.JK"][0].date, "2026-01-02");
+        assert_eq!(all["BBCA.JK"][1].date, "2026-01-03");
+        assert_eq!(all["ASII.JK"].len(), 2);
+        assert_eq!(all["ASII.JK"][0].date, "2026-01-02");
+        assert_eq!(all["ASII.JK"][1].date, "2026-01-03");
+
+        let full = repo.load_all_ohlcv().unwrap();
+        assert_eq!(full["BBCA.JK"].len(), 3);
+        assert_eq!(full["BBCA.JK"][0].date, "2026-01-01");
+        assert_eq!(full["BBCA.JK"][2].date, "2026-01-03");
+        assert_eq!(full["ASII.JK"].len(), 2);
+
+        assert!(repo.get_latest_prices_for(&[]).unwrap().is_empty());
+        let latest = repo
+            .get_latest_prices_for(&["BBCA.JK".into(), "MISSING.JK".into()])
+            .unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest["BBCA.JK"].date, "2026-01-03");
+        assert_eq!(latest["BBCA.JK"].close, 9200.0);
+    }
 }

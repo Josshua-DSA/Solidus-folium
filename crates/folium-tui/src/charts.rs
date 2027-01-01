@@ -1,4 +1,4 @@
-//! High-craft Spotify Dark Ratatui chart renderers:
+//! High-craft Obsidian Emerald Ratatui chart renderers:
 //! - Unicode Braille 2x4 subpixel canvas with integer Bresenham interpolation
 //! - Polished OHLC candlesticks with subtle #282828 gridlines & volume separator
 //! - Dual-plane Equity vs Benchmark + underwater drawdown
@@ -15,7 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::theme::SpotifyTheme;
+use crate::theme::ObsidianTheme;
 
 const BRAILLE_DOT: [[u8; 4]; 2] = [
     [0x01, 0x02, 0x04, 0x40], // left column: dots 1, 2, 3, 7
@@ -263,7 +263,7 @@ pub fn stacked_prob_bar_spans(
     neutral: f64,
     loss: f64,
     width: usize,
-    theme: &SpotifyTheme,
+    theme: &ObsidianTheme,
 ) -> Vec<Span<'static>> {
     let w = width.clamp(6, 60);
     let counts = allocate_segments(&[profit, neutral, loss], w, None);
@@ -298,7 +298,7 @@ pub fn render_range_meter_spans(
     width: usize,
     left_label: &str,
     right_label: &str,
-    theme: &SpotifyTheme,
+    theme: &ObsidianTheme,
 ) -> Vec<Span<'static>> {
     let w = width.clamp(5, 40);
     let (norm, pos) = if !low.is_finite() || !current.is_finite() || !high.is_finite() || high <= low {
@@ -338,7 +338,7 @@ pub fn render_range_meter_spans(
 pub fn ksei_ownership_bar_spans(
     ksei: &KseiFlowDelta,
     width: usize,
-    theme: &SpotifyTheme,
+    theme: &ObsidianTheme,
 ) -> Vec<Span<'static>> {
     let w = width.clamp(8, 48);
     let fi = if ksei.foreign_inst_pct.is_finite() {
@@ -389,7 +389,7 @@ pub fn factor_pillar_line(
     raw_value: &str,
     label_w: usize,
     bar_w: usize,
-    theme: &SpotifyTheme,
+    theme: &ObsidianTheme,
 ) -> Line<'static> {
     let lw = label_w.clamp(3, 16);
     let bw = bar_w.clamp(4, 30);
@@ -426,7 +426,7 @@ pub fn signed_bar_line(
     unit: &str,
     label_w: usize,
     half_bar_w: usize,
-    theme: &SpotifyTheme,
+    theme: &ObsidianTheme,
 ) -> Line<'static> {
     let lw = label_w.clamp(4, 24);
     let hw = half_bar_w.clamp(2, 16);
@@ -477,7 +477,7 @@ pub fn capital_bar_spans(
     free_cash: f64,
     risk_at_stop: f64,
     width: usize,
-    theme: &SpotifyTheme,
+    theme: &ObsidianTheme,
 ) -> Vec<Span<'static>> {
     let w = width.clamp(8, 48);
     let dep = if deployed_equity.is_finite() {
@@ -526,7 +526,7 @@ pub fn shap_driver_line(
     max_abs: f64,
     label_w: usize,
     half_bar_w: usize,
-    theme: &SpotifyTheme,
+    theme: &ObsidianTheme,
 ) -> Line<'static> {
     let lw = label_w.clamp(4, 24);
     let hw = half_bar_w.clamp(2, 16);
@@ -567,7 +567,7 @@ pub fn shap_driver_line(
 }
 
 /// 5-pip confidence indicator (`●●●●○`).
-pub fn confidence_pips_spans(level: u8, max_level: u8, theme: &SpotifyTheme) -> Vec<Span<'static>> {
+pub fn confidence_pips_spans(level: u8, max_level: u8, theme: &ObsidianTheme) -> Vec<Span<'static>> {
     let max_l = max_level.clamp(1, 5);
     let lvl = level.min(max_l);
     let mut spans = Vec::with_capacity(2);
@@ -619,7 +619,7 @@ pub fn render_braille_line_chart(
     secondary: Option<&[f64]>,
     primary_fg: Color,
     secondary_fg: Color,
-    theme: &SpotifyTheme,
+    theme: &ObsidianTheme,
 ) {
     if area.width < 4 || area.height == 0 {
         return;
@@ -752,7 +752,7 @@ pub fn render_mini_price_sparkline(
     f: &mut Frame<'_>,
     area: Rect,
     bars: &[OhlcvBar],
-    theme: &SpotifyTheme,
+    theme: &ObsidianTheme,
 ) {
     if area.width < 4 || area.height == 0 {
         return;
@@ -784,7 +784,7 @@ pub fn render_candlestick_chart(
     bars: &[OhlcvBar],
     sma20: &[Option<f64>],
     crosshair_idx: Option<usize>,
-    theme: &SpotifyTheme,
+    theme: &ObsidianTheme,
     focused: bool,
 ) {
     let block = if focused {
@@ -1132,7 +1132,7 @@ pub fn render_equity_drawdown_chart(
     title: &str,
     equity: &[EquityPoint],
     benchmark: &[EquityPoint],
-    theme: &SpotifyTheme,
+    theme: &ObsidianTheme,
     focused: bool,
 ) {
     let block = if focused {
@@ -1270,7 +1270,7 @@ pub fn render_ksei_bar_chart(
     area: Rect,
     title: &str,
     ksei_rows: &[KseiFlowDelta],
-    theme: &SpotifyTheme,
+    theme: &ObsidianTheme,
     focused: bool,
 ) {
     let block = if focused {
@@ -1502,7 +1502,7 @@ mod tests {
 
     #[test]
     fn braille_canvas_and_micro_viz_contracts() {
-        let theme = SpotifyTheme::new(false);
+        let theme = ObsidianTheme::new(false);
         let mut c = BrailleCanvas::new(10, 4);
         c.line(0, 0, 19, 15);
         assert_ne!(c.glyph(0, 0), ' ');
@@ -1534,8 +1534,8 @@ mod tests {
 
     #[test]
     fn micro_graphics_segments_edge_cases_and_no_color() {
-        let theme = SpotifyTheme::new(false);
-        let no_color = SpotifyTheme::new(true);
+        let theme = ObsidianTheme::new(false);
+        let no_color = ObsidianTheme::new(true);
 
         // KSEI ownership bar sums to exact width (both 0..1 and 0..100 inputs + NO_COLOR glyphs)
         let ksei = KseiFlowDelta {
@@ -1608,7 +1608,7 @@ mod tests {
 
     #[test]
     fn sparkline_and_gauge_spans_handle_all_sizes() {
-        let theme = SpotifyTheme::new(false);
+        let theme = ObsidianTheme::new(false);
         let spans = gauge_bar_spans(0.0, 12, theme.positive(), theme.track_style());
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].content.chars().count(), 12);
@@ -1630,7 +1630,7 @@ mod tests {
 
     #[test]
     fn charts_render_normal_and_tiny_viewports_without_panics() {
-        let theme = SpotifyTheme::new(false);
+        let theme = ObsidianTheme::new(false);
         let bars = sample_ohlcv(80);
         let sma20: Vec<Option<f64>> = bars.iter().map(|b| Some(b.close * 0.99)).collect();
         let (eq, bm) = sample_equity(60);
@@ -1656,7 +1656,7 @@ mod tests {
 
     #[test]
     fn charts_handle_empty_and_flat_series() {
-        let theme = SpotifyTheme::new(false);
+        let theme = ObsidianTheme::new(false);
         let flat_bars = vec![OhlcvBar {
             date: "2026-01-01".into(),
             ticker: "BBCA.JK".into(),

@@ -504,3 +504,164 @@ def test_import_v2_rejects_bad_golden_and_wrong_seq_shape(tmp_path: pathlib.Path
 
     assert not (artifacts / "models" / "neural_v003").exists()
     assert not state_db.exists()
+
+
+def test_import_version_id_override_preserves_source_and_matches_manifest_sha(
+    tmp_path: pathlib.Path,
+) -> None:
+    src_dir = _build_minimal_onnx_bundle(tmp_path / "src_dir_override", version_id="neural_v001")
+    src_manifest_path = src_dir / "manifest.json"
+    src_manifest_bytes = src_manifest_path.read_bytes()
+    src_manifest_sha = hashlib.sha256(src_manifest_bytes).hexdigest()
+
+    artifacts = tmp_path / "artifacts"
+    state_db = tmp_path / "state.db"
+    _seed_legacy_state_db(state_db)
+
+    res = import_kaggle_bundle(
+        src_dir,
+        artifacts_dir=artifacts,
+        state_db=state_db,
+        promote=False,
+        version_id_override="neural_v009",
+    )
+    assert res["status"] == "imported"
+    assert res["version_id"] == "neural_v009"
+
+    # Source directory manifest must remain untouched.
+    assert src_manifest_path.read_bytes() == src_manifest_bytes
+    assert json.loads(src_manifest_path.read_text(encoding="utf-8"))["version_id"] == "neural_v001"
+
+    dst_manifest_path = artifacts / "models" / "neural_v009" / "manifest.json"
+    assert dst_manifest_path.is_file()
+    dst_manifest = json.loads(dst_manifest_path.read_text(encoding="utf-8"))
+    dst_sha = _sha256(dst_manifest_path)
+    assert dst_manifest["version_id"] == "neural_v009"
+    assert dst_sha != src_manifest_sha
+    assert res["manifest_sha256"] == dst_sha
+
+    conn = sqlite3.connect(str(state_db))
+    row = conn.execute(
+        "SELECT version_id, version_num, manifest_sha256, bundle_dir, stage "
+        "FROM model_versions WHERE version_id = ?",
+        ("neural_v009",),
+    ).fetchone()
+    conn.close()
+    assert row == ("neural_v009", 9, dst_sha, "models/neural_v009", "staging")
+
+    # Re-importing with same override is idempotent.
+    res2 = import_kaggle_bundle(
+        src_dir,
+        artifacts_dir=artifacts,
+        state_db=state_db,
+        promote=False,
+        version_id_override="neural_v009",
+    )
+    assert res2["status"] == "already_imported"
+    assert res2["version_id"] == "neural_v009"
+    assert res2["manifest_sha256"] == dst_sha
+
+
+@pytest.mark.parametrize("bad_vid", ["", "   ", "../evil", "neural/v002", ".hidden", "a..b"])
+def test_import_rejects_unsafe_version_id_override(tmp_path: pathlib.Path, bad_vid: str) -> None:
+    src_dir = _build_minimal_onnx_bundle(tmp_path / "src_bad_vid")
+    artifacts = tmp_path / "artifacts"
+    state_db = tmp_path / "state.db"
+
+    with pytest.raises(ValueError):
+        import_kaggle_bundle(
+            src_dir,
+            artifacts_dir=artifacts,
+            state_db=state_db,
+            version_id_override=bad_vid,
+        )
+
+    assert not artifacts.exists()
+    assert not state_db.exists()
+
+
+def test_import_promote_existing_staged_bundle(tmp_path: pathlib.Path) -> None:
+    bundle = _build_minimal_onnx_bundle(tmp_path / "src_promote_existing")
+    zpath = _zip_dir(bundle, tmp_path / "neural_v001_existing.zip")
+    artifacts = tmp_path / "artifacts"
+    state_db = tmp_path / "state.db"
+    _seed_legacy_state_db(state_db)
+
+    first = import_kaggle_bundle(zpath, artifacts_dir=artifacts, state_db=state_db, promote=False)
+    assert first["status"] == "imported"
+
+    second = import_kaggle_bundle(zpath, artifacts_dir=artifacts, state_db=state_db, promote=True)
+    assert second == {
+        "status": "promoted_existing",
+        "track": "production",
+        "version_id": "neural_v001",
+        "promoted": True,
+        "stage": "production",
+        "manifest_sha256": first["manifest_sha256"],
+        "golden_max_abs_diff": first["golden_max_abs_diff"],
+        "oos_stats": first["oos_stats"],
+    }
+
+    conn = sqlite3.connect(str(state_db))
+    stages = dict(conn.execute("SELECT version_id, stage FROM model_versions").fetchall())
+    audit = conn.execute(
+        "SELECT version_id, from_stage, to_stage, actor FROM promotion_audit_log ORDER BY id ASC"
+    ).fetchall()
+    conn.close()
+    assert stages == {"xgboost_v001": "archived", "neural_v001": "production"}
+    assert ("xgboost_v001", "production", "archived", "kaggle_import") in audit
+    assert ("neural_v001", "staging", "production", "kaggle_import") in audit
+
+    third = import_kaggle_bundle(zpath, artifacts_dir=artifacts, state_db=state_db, promote=True)
+    assert third["status"] == "already_imported"
+    assert third["stage"] == "production"
+
+
+def test_import_cleans_up_orphan_dir_on_db_error(tmp_path: pathlib.Path) -> None:
+    from ml_lab.registry import _connect
+
+    bundle = _build_minimal_onnx_bundle(tmp_path / "src_db_err", version_id="neural_v001")
+    artifacts = tmp_path / "artifacts"
+    state_db = tmp_path / "state.db"
+    _seed_legacy_state_db(state_db)
+
+    # Migrate schema so 'neural' is allowed, then occupy (model_type='neural', version_num=1)
+    # under a different version_id to trigger a real UNIQUE IntegrityError inside register_bundle.
+    conn = _connect(state_db)
+    conn.execute(
+        """
+        INSERT INTO model_versions VALUES (
+            'neural_conflict', 'neural', 1, 'production', 'staging', 'onnx', 15,
+            'models/neural_conflict', 'x', 'y', 'z', '2026-01-01T00:00:00Z', NULL,
+            0.4, 0.6, 0.9, 'conflict', '{}', '{}', '[]'
+        )
+        """
+    )
+    conn.close()
+
+    with pytest.raises(sqlite3.IntegrityError):
+        import_kaggle_bundle(bundle, artifacts_dir=artifacts, state_db=state_db, promote=False)
+
+    assert not (artifacts / "models" / "neural_v001").exists()
+
+
+def test_cli_import_kaggle_passes_version_id(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+    from ml_lab import cli
+
+    captured: dict[str, object] = {}
+
+    def fake_import(source: pathlib.Path, **kwargs: object) -> dict[str, object]:
+        captured["source"] = source
+        captured.update(kwargs)
+        return {"status": "imported"}
+
+    src = tmp_path / "bundle.zip"
+    monkeypatch.setattr(cli, "import_kaggle_bundle", fake_import)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["folium-ml", "import-kaggle", str(src), "--version-id", "neural_v007", "--promote"],
+    )
+    cli.main()
+    assert captured["source"] == src
+    assert captured["version_id_override"] == "neural_v007"
+    assert captured["promote"] is True

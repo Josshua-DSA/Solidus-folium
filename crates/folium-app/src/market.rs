@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use folium_domain::{KseiFlowDelta, MacroRegimeRow, OhlcvBar, ScreenerPitRow};
 use folium_features::v2::{compute_v2_features_single, V2ContextBar, V2TabContext, LOOKBACK_BARS_V2};
@@ -11,7 +12,7 @@ use crate::{AppResult, FoliumApp, ScannerSignal, TechnicalSnapshot, TickerInspec
 
 const MIN_LIVE_BUY_ADV_IDR: f64 = 1_000_000_000.0;
 
-struct V2MarketContext {
+pub(crate) struct V2MarketContext {
     daily: HashMap<String, V2ContextBar>,
     rank_ret_20d: HashMap<String, f64>,
     rank_vol_20d: HashMap<String, f64>,
@@ -21,13 +22,29 @@ struct V2MarketContext {
 fn v2_signal_from_prediction(pred: &V2Prediction) -> &'static str {
     let [p_loss, _p_neutral, p_profit] = pred.probabilities;
     let edge = p_profit - p_loss;
-    let meta_ok = pred.meta_confidence.map(|c| c >= 0.50).unwrap_or(true);
+    let meta_ok = pred
+        .meta_confidence
+        .map(|c| c.is_finite() && c >= 0.50)
+        .unwrap_or(false);
     if p_profit >= 0.65 && edge >= 0.05 && meta_ok {
         "BUY"
     } else if p_loss >= 0.55 && edge <= -0.05 {
         "SELL"
     } else {
         "HOLD"
+    }
+}
+
+fn median(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid])
+    } else {
+        Some((values[mid - 1] + values[mid]) / 2.0)
     }
 }
 
@@ -90,10 +107,21 @@ fn percent_ranks(mut entries: Vec<(String, f64)>) -> HashMap<String, f64> {
 }
 
 fn build_v2_market_ctx(panel: &[(String, Vec<OhlcvBar>)]) -> V2MarketContext {
-    // shortcut: aggregates market breadth/return and cross-sectional ranks over loaded scan tickers.
-    let mut acc: HashMap<String, (f64, usize, usize, usize)> = HashMap::new();
+    // Aggregates market return/breadth using liquid tickers (ADV20 >= MIN_LIVE_BUY_ADV_IDR)
+    // when >= 5 liquid tickers are present, falling back to all tickers on sparse dates/panels.
+    struct DateAcc {
+        rets_liq: Vec<f64>,
+        rets_all: Vec<f64>,
+        above_50_liq: usize,
+        cnt_50_liq: usize,
+        above_50_all: usize,
+        cnt_50_all: usize,
+    }
+    let mut acc: HashMap<String, DateAcc> = HashMap::new();
     let mut rets_20d: Vec<(String, f64)> = Vec::new();
     let mut vols_20d: Vec<(String, f64)> = Vec::new();
+    let mut mom_liq: Vec<f64> = Vec::new();
+    let mut mom_all: Vec<f64> = Vec::new();
 
     for (tk, bars) in panel {
         let n = bars.len();
@@ -102,34 +130,70 @@ fn build_v2_market_ctx(panel: &[(String, Vec<OhlcvBar>)]) -> V2MarketContext {
         }
         let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
         let sma50 = sma(&closes, 50);
+        let mut dvol_prefix = Vec::with_capacity(n + 1);
+        dvol_prefix.push(0.0_f64);
+        for b in bars {
+            let dv = if b.close.is_finite() && b.close > 0.0 && b.volume >= 0 {
+                b.close * (b.volume as f64)
+            } else {
+                0.0
+            };
+            dvol_prefix.push(dvol_prefix.last().copied().unwrap_or(0.0) + dv);
+        }
         let mut log_rets = vec![f64::NAN; n];
-        for i in 1..n {
-            if closes[i - 1].is_finite()
+        let mut last_is_liq = false;
+        for i in 0..n {
+            let start = i.saturating_sub(19);
+            let adv20 = (dvol_prefix[i + 1] - dvol_prefix[start]) / ((i - start + 1) as f64);
+            let is_liq = adv20.is_finite() && adv20 >= MIN_LIVE_BUY_ADV_IDR;
+            if i == n - 1 {
+                last_is_liq = is_liq;
+            }
+            let entry = acc.entry(bars[i].date.clone()).or_insert_with(|| DateAcc {
+                rets_liq: Vec::new(),
+                rets_all: Vec::new(),
+                above_50_liq: 0,
+                cnt_50_liq: 0,
+                above_50_all: 0,
+                cnt_50_all: 0,
+            });
+            if i >= 1
+                && closes[i - 1].is_finite()
                 && closes[i].is_finite()
                 && closes[i - 1] > 0.0
                 && closes[i] > 0.0
             {
+                let simple_r = (closes[i] / closes[i - 1] - 1.0).clamp(-0.35, 0.35);
+                entry.rets_all.push(simple_r);
+                if is_liq {
+                    entry.rets_liq.push(simple_r);
+                }
                 log_rets[i] = (closes[i] / closes[i - 1]).ln().clamp(-0.35, 0.35);
-            }
-        }
-        for i in 0..n {
-            let entry = acc.entry(bars[i].date.clone()).or_insert((0.0, 0, 0, 0));
-            if log_rets[i].is_finite() {
-                entry.0 += log_rets[i];
-                entry.1 += 1;
             }
             if let Some(m50) = sma50[i] {
                 if m50.is_finite() && closes[i].is_finite() {
-                    entry.3 += 1;
+                    entry.cnt_50_all += 1;
                     if closes[i] > m50 {
-                        entry.2 += 1;
+                        entry.above_50_all += 1;
+                    }
+                    if is_liq {
+                        entry.cnt_50_liq += 1;
+                        if closes[i] > m50 {
+                            entry.above_50_liq += 1;
+                        }
                     }
                 }
             }
         }
         if n >= 21 && closes[n - 1].is_finite() && closes[n - 21].is_finite() && closes[n - 21] > 0.0
         {
-            rets_20d.push((tk.clone(), closes[n - 1] / closes[n - 21] - 1.0));
+            let r20 = closes[n - 1] / closes[n - 21] - 1.0;
+            rets_20d.push((tk.clone(), r20));
+            let r20_clamped = r20.clamp(-0.8, 2.0);
+            mom_all.push(r20_clamped);
+            if last_is_liq {
+                mom_liq.push(r20_clamped);
+            }
             let win = &log_rets[(n - 20)..n];
             if win.iter().all(|v| v.is_finite()) {
                 let mean = win.iter().sum::<f64>() / 20.0;
@@ -140,17 +204,16 @@ fn build_v2_market_ctx(panel: &[(String, Vec<OhlcvBar>)]) -> V2MarketContext {
     }
 
     let mut daily: HashMap<String, V2ContextBar> = HashMap::with_capacity(acc.len());
-    let mut daily_rets: Vec<(String, f64)> = Vec::new();
-    for (date, (sum_ret, cnt_ret, above_50, cnt_50)) in acc {
-        let mkt_ret_1d = if cnt_ret > 0 {
-            let r = sum_ret / (cnt_ret as f64);
-            daily_rets.push((date.clone(), r));
-            Some(r)
+    for (date, mut d) in acc {
+        let mkt_ret_1d = if d.rets_liq.len() >= 5 {
+            median(&mut d.rets_liq)
         } else {
-            None
+            median(&mut d.rets_all)
         };
-        let mkt_breadth_50d = if cnt_50 > 0 {
-            Some((above_50 as f64) / (cnt_50 as f64))
+        let mkt_breadth_50d = if d.cnt_50_liq >= 5 {
+            Some((d.above_50_liq as f64) / (d.cnt_50_liq as f64))
+        } else if d.cnt_50_all > 0 {
+            Some((d.above_50_all as f64) / (d.cnt_50_all as f64))
         } else {
             None
         };
@@ -163,15 +226,10 @@ fn build_v2_market_ctx(panel: &[(String, Vec<OhlcvBar>)]) -> V2MarketContext {
         );
     }
 
-    daily_rets.sort_by(|a, b| a.0.cmp(&b.0));
-    let mkt_mom_20d = if daily_rets.len() >= 20 {
-        let sum_20: f64 = daily_rets[(daily_rets.len() - 20)..]
-            .iter()
-            .map(|(_, r)| *r)
-            .sum();
-        Some(sum_20.exp() - 1.0)
+    let mkt_mom_20d = if mom_liq.len() >= 5 {
+        median(&mut mom_liq)
     } else {
-        None
+        median(&mut mom_all)
     };
 
     V2MarketContext {
@@ -183,14 +241,71 @@ fn build_v2_market_ctx(panel: &[(String, Vec<OhlcvBar>)]) -> V2MarketContext {
 }
 
 impl FoliumApp {
+    fn max_price_date(&self) -> String {
+        self.market
+            .date_range()
+            .ok()
+            .and_then(|(_, max)| max)
+            .unwrap_or_default()
+    }
+
+    fn get_or_build_v2_market_ctx(
+        &self,
+        max_date: &str,
+        panel_opt: Option<&[(String, Vec<OhlcvBar>)]>,
+    ) -> AppResult<Arc<V2MarketContext>> {
+        if !max_date.is_empty() {
+            if let Ok(guard) = self.v2_ctx_cache.lock() {
+                if let Some((cached_date, ctx)) = guard.as_ref() {
+                    if cached_date == max_date {
+                        return Ok(ctx.clone());
+                    }
+                }
+            }
+        }
+        let owned_panel;
+        let panel = if let Some(p) = panel_opt {
+            p
+        } else {
+            let mut all_vec: Vec<(String, Vec<OhlcvBar>)> = self
+                .market
+                .load_recent_ohlcv_all(220)?
+                .into_iter()
+                .collect();
+            all_vec.sort_by(|a, b| a.0.cmp(&b.0));
+            owned_panel = all_vec;
+            &owned_panel
+        };
+        let ctx = Arc::new(build_v2_market_ctx(panel));
+        if !max_date.is_empty() {
+            if let Ok(mut guard) = self.v2_ctx_cache.lock() {
+                *guard = Some((max_date.to_string(), ctx.clone()));
+            }
+        }
+        Ok(ctx)
+    }
+
     pub fn scan_signals(&self, limit: usize) -> AppResult<Vec<ScannerSignal>> {
-        let tickers = self.market.get_available_tickers()?;
+        let clamped_limit = limit.clamp(1, 500);
         let model = self.try_load_production_model();
-        let is_v2 = model.as_ref().map(|m| m.contract()) == Some(FeatureContract::V2Foundation);
         let mut out = Vec::new();
 
-        if is_v2 {
-            let m = model.expect("checked Some for v2");
+        if let Some(m) = model
+            .as_ref()
+            .filter(|m| m.contract() == FeatureContract::V2Foundation)
+        {
+            let max_date = self.max_price_date();
+            let cache_key = (m.version_id.clone(), max_date.clone(), clamped_limit);
+            if !max_date.is_empty() {
+                if let Ok(guard) = self.scan_cache.lock() {
+                    if let Some((k, cached)) = guard.as_ref() {
+                        if *k == cache_key {
+                            return Ok(cached.clone());
+                        }
+                    }
+                }
+            }
+
             let macro_row = self.snapshot.macro_recent(2).ok().and_then(|mut v| v.pop());
             let screener_map: HashMap<String, ScreenerPitRow> = self
                 .snapshot
@@ -199,19 +314,25 @@ impl FoliumApp {
                 .into_iter()
                 .map(|r| (r.symbol.clone(), r))
                 .collect();
-            let mut panel = Vec::new();
-            for tk in tickers.into_iter().take(limit.clamp(1, 500)) {
-                let Ok(bars) = self.market.load_ohlcv(&tk, Some(220)) else {
-                    continue;
-                };
+            let ksei_map = self.snapshot.latest_ksei_all().unwrap_or_default();
+
+            let mut full_panel: Vec<(String, Vec<OhlcvBar>)> = self
+                .market
+                .load_recent_ohlcv_all(220)?
+                .into_iter()
+                .collect();
+            full_panel.sort_by(|a, b| a.0.cmp(&b.0));
+            let mkt_ctx = self.get_or_build_v2_market_ctx(&max_date, Some(&full_panel))?;
+
+            let mut selected: Vec<(String, Vec<OhlcvBar>, f64)> = Vec::new();
+            let mut valid_indices: Vec<usize> = Vec::new();
+            let mut seqs_flat: Vec<f32> = Vec::new();
+            let mut tabs_flat: Vec<f32> = Vec::new();
+
+            for (tk, bars) in full_panel.into_iter().take(clamped_limit) {
                 if bars.len() < LOOKBACK_BARS_V2 {
                     continue;
                 }
-                panel.push((tk, bars));
-            }
-            let mkt_ctx = build_v2_market_ctx(&panel);
-            for (tk, bars) in panel {
-                let last = &bars[bars.len() - 1];
                 let adv_window = &bars[bars.len().saturating_sub(20)..];
                 let adv20 = adv_window
                     .iter()
@@ -222,20 +343,52 @@ impl FoliumApp {
                     .iter()
                     .map(|b| mkt_ctx.daily.get(&b.date).copied().unwrap_or_default())
                     .collect();
-                let ksei_row = self.snapshot.ksei(&tk, 1).ok().and_then(|mut v| v.pop());
                 let tab_ctx = build_v2_tab_ctx(
                     macro_row.as_ref(),
                     screener_map.get(&tk),
-                    ksei_row.as_ref(),
+                    ksei_map.get(&tk),
                     mkt_ctx.rank_ret_20d.get(&tk).copied(),
                     mkt_ctx.rank_vol_20d.get(&tk).copied(),
                     ctx_bars.last().and_then(|c| c.mkt_breadth_50d),
                     mkt_ctx.mkt_mom_20d,
                 );
-                let pred = compute_v2_features_single(&bars, &ctx_bars, &tab_ctx)
-                    .and_then(|(seq_flat, tab)| m.predict_v2(&seq_flat, &tab).ok());
-                let (mut signal, score_pct, p_l, p_n, p_p, track, model_id) = if let Some(p) = pred
-                {
+                let row_idx = selected.len();
+                if let Some((seq, tab)) = compute_v2_features_single(&bars, &ctx_bars, &tab_ctx) {
+                    seqs_flat.extend_from_slice(&seq);
+                    tabs_flat.extend_from_slice(&tab);
+                    valid_indices.push(row_idx);
+                }
+                selected.push((tk, bars, adv20));
+            }
+
+            let mut preds_by_row: Vec<Option<V2Prediction>> = vec![None; selected.len()];
+            if !valid_indices.is_empty() {
+                match m.predict_v2_batch(&seqs_flat, &tabs_flat, valid_indices.len()) {
+                    Ok(preds) => {
+                        for (row_idx, pred) in valid_indices.into_iter().zip(preds) {
+                            preds_by_row[row_idx] = Some(pred);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("predict_v2_batch failed in scan_signals: {e}");
+                    }
+                }
+            }
+
+            for ((tk, bars, adv20), pred_opt) in selected.into_iter().zip(preds_by_row) {
+                let last = &bars[bars.len() - 1];
+                let (
+                    mut signal,
+                    score_pct,
+                    p_l,
+                    p_n,
+                    p_p,
+                    track,
+                    model_id,
+                    meta_confidence,
+                    uncertainty,
+                    model_contract,
+                ) = if let Some(p) = pred_opt {
                     let edge = p.probabilities[2] - p.probabilities[0];
                     let sig = v2_signal_from_prediction(&p);
                     let sc = ((edge as f64) * 50.0 + 50.0).clamp(0.0, 99.9);
@@ -247,9 +400,13 @@ impl FoliumApp {
                         Some(p.probabilities[2] as f64),
                         "production".to_string(),
                         Some(m.version_id.clone()),
+                        p.meta_confidence.map(|v| v as f64),
+                        p.uncertainty.map(|v| v as f64),
+                        Some("v2".to_string()),
                     )
                 } else {
-                    Self::momentum_fallback(&bars)
+                    let (sig, sc, pl, pn, pp, tr, mid) = Self::momentum_fallback(&bars);
+                    (sig, sc, pl, pn, pp, tr, mid, None, None, None)
                 };
                 if signal == "BUY" && (!adv20.is_finite() || adv20 < MIN_LIVE_BUY_ADV_IDR) {
                     signal = "HOLD".to_string();
@@ -267,13 +424,22 @@ impl FoliumApp {
                     rr_ratio: 1.5,
                     track,
                     model_id,
+                    meta_confidence,
+                    uncertainty,
+                    model_contract,
                 });
             }
             out.sort_by(|a, b| b.score_pct.total_cmp(&a.score_pct));
+            if !max_date.is_empty() {
+                if let Ok(mut guard) = self.scan_cache.lock() {
+                    *guard = Some((cache_key, out.clone()));
+                }
+            }
             return Ok(out);
         }
 
-        for tk in tickers.into_iter().take(limit.clamp(1, 500)) {
+        let tickers = self.market.get_available_tickers()?;
+        for tk in tickers.into_iter().take(clamped_limit) {
             let Ok(bars) = self.market.load_ohlcv(&tk, Some(60)) else {
                 continue;
             };
@@ -290,32 +456,36 @@ impl FoliumApp {
             let feats = compute_features_single(&bars);
             let f_last = &feats[feats.len() - 1];
 
-            let (mut signal, score_pct, p_l, p_n, p_p, track, model_id) = if let Some(ref m) = model {
-                if let Ok(probs) = m.predict_single(f_last) {
-                    let edge = probs[2] - probs[0];
-                    let sig = if probs[2] >= 0.55 && edge >= 0.05 {
-                        "BUY"
-                    } else if probs[0] >= 0.50 && edge <= -0.05 {
-                        "SELL"
+            let (mut signal, score_pct, p_l, p_n, p_p, track, model_id, model_contract) =
+                if let Some(ref m) = model {
+                    if let Ok(probs) = m.predict_single(f_last) {
+                        let edge = probs[2] - probs[0];
+                        let sig = if probs[2] >= 0.55 && edge >= 0.05 {
+                            "BUY"
+                        } else if probs[0] >= 0.50 && edge <= -0.05 {
+                            "SELL"
+                        } else {
+                            "HOLD"
+                        };
+                        let sc = ((edge as f64) * 50.0 + 50.0).clamp(0.0, 99.9);
+                        (
+                            sig.to_string(),
+                            sc,
+                            Some(probs[0] as f64),
+                            Some(probs[1] as f64),
+                            Some(probs[2] as f64),
+                            "production".to_string(),
+                            Some(m.version_id.clone()),
+                            Some("v1".to_string()),
+                        )
                     } else {
-                        "HOLD"
-                    };
-                    let sc = ((edge as f64) * 50.0 + 50.0).clamp(0.0, 99.9);
-                    (
-                        sig.to_string(),
-                        sc,
-                        Some(probs[0] as f64),
-                        Some(probs[1] as f64),
-                        Some(probs[2] as f64),
-                        "production".to_string(),
-                        Some(m.version_id.clone()),
-                    )
+                        let (s, sc, pl, pn, pp, tr, mid) = Self::momentum_fallback(&bars);
+                        (s, sc, pl, pn, pp, tr, mid, None)
+                    }
                 } else {
-                    Self::momentum_fallback(&bars)
-                }
-            } else {
-                Self::momentum_fallback(&bars)
-            };
+                    let (s, sc, pl, pn, pp, tr, mid) = Self::momentum_fallback(&bars);
+                    (s, sc, pl, pn, pp, tr, mid, None)
+                };
 
             if signal == "BUY" && (!adv20.is_finite() || adv20 < MIN_LIVE_BUY_ADV_IDR) {
                 signal = "HOLD".to_string();
@@ -336,6 +506,9 @@ impl FoliumApp {
                 rr_ratio: 1.5,
                 track,
                 model_id,
+                meta_confidence: None,
+                uncertainty: None,
+                model_contract,
             });
         }
         out.sort_by(|a, b| b.score_pct.total_cmp(&a.score_pct));
@@ -344,8 +517,11 @@ impl FoliumApp {
 
     #[allow(clippy::type_complexity)]
     fn momentum_fallback(bars: &[OhlcvBar]) -> (String, f64, Option<f64>, Option<f64>, Option<f64>, String, Option<String>) {
+        if bars.is_empty() {
+            return ("HOLD".to_string(), 50.0, None, None, None, "momentum".to_string(), None);
+        }
         let last = bars[bars.len() - 1].close;
-        let prev = bars[bars.len() - 21].close;
+        let prev = bars[bars.len().saturating_sub(21)].close;
         let ret = if prev > 0.0 { (last / prev) - 1.0 } else { 0.0 };
         let sig = if ret > 0.02 { "BUY" } else if ret < -0.02 { "SELL" } else { "HOLD" };
         let score = (50.0 + ret * 300.0).clamp(10.0, 99.0);
@@ -359,51 +535,68 @@ impl FoliumApp {
         let fundamentals = self.market.load_fundamentals(&tk).ok().flatten();
         let ksei_history = self.snapshot.ksei(&tk, 12).unwrap_or_default();
 
-        let (ml_probs, ml_model_id) = if let Some(m) = self.try_load_production_model() {
-            match m.contract() {
-                FeatureContract::V1Flat29 if ohlcv.len() > LOOKBACK_BARS_REQUIRED => {
-                    let feats = compute_features_single(&ohlcv);
-                    let f_last = &feats[feats.len() - 1];
-                    match m.predict_single(f_last) {
-                        Ok(p) => (Some(p), Some(m.version_id.clone())),
-                        Err(_) => (None, None),
+        let (ml_probs, ml_model_id, ml_meta_confidence, ml_uncertainty, ml_contract) =
+            if let Some(m) = self.try_load_production_model() {
+                match m.contract() {
+                    FeatureContract::V1Flat29 if ohlcv.len() > LOOKBACK_BARS_REQUIRED => {
+                        let feats = compute_features_single(&ohlcv);
+                        let f_last = &feats[feats.len() - 1];
+                        match m.predict_single(f_last) {
+                            Ok(p) => (
+                                Some(p),
+                                Some(m.version_id.clone()),
+                                None,
+                                None,
+                                Some("v1".to_string()),
+                            ),
+                            Err(_) => (None, None, None, None, None),
+                        }
                     }
-                }
-                FeatureContract::V2Foundation => {
-                    let extra = if ohlcv.len() >= LOOKBACK_BARS_V2 {
-                        None
-                    } else {
-                        self.market.load_ohlcv(&tk, Some(220)).ok()
-                    };
-                    let bars_v2 = extra.as_deref().unwrap_or(&ohlcv);
-                    let macro_row = self.snapshot.macro_recent(2).ok().and_then(|mut v| v.pop());
-                    let screener_row = self
-                        .snapshot
-                        .screener(false, 0.0, 1000)
-                        .ok()
-                        .and_then(|rows| rows.into_iter().find(|r| r.symbol == tk));
-                    // shortcut: single-ticker inspect omits cross-sectional ranks and daily market ctx_bars.
-                    let tab_ctx = build_v2_tab_ctx(
-                        macro_row.as_ref(),
-                        screener_row.as_ref(),
-                        ksei_history.last(),
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
-                    match compute_v2_features_single(bars_v2, &[], &tab_ctx)
-                        .and_then(|(seq_flat, tab)| m.predict_v2(&seq_flat, &tab).ok())
-                    {
-                        Some(p) => (Some(p.probabilities), Some(m.version_id.clone())),
-                        None => (None, None),
+                    FeatureContract::V2Foundation => {
+                        let extra = if ohlcv.len() == 220 {
+                            None
+                        } else {
+                            self.market.load_ohlcv(&tk, Some(220)).ok()
+                        };
+                        let bars_v2 = extra.as_deref().unwrap_or(&ohlcv);
+                        let max_date = self.max_price_date();
+                        let mkt_ctx = self.get_or_build_v2_market_ctx(&max_date, None).ok();
+                        let ctx_bars: Vec<V2ContextBar> = match mkt_ctx.as_ref() {
+                            Some(ctx) => bars_v2
+                                .iter()
+                                .map(|b| ctx.daily.get(&b.date).copied().unwrap_or_default())
+                                .collect(),
+                            None => Vec::new(),
+                        };
+                        let macro_row = self.snapshot.macro_recent(2).ok().and_then(|mut v| v.pop());
+                        let screener_row = self.snapshot.screener_row(&tk).ok().flatten();
+                        let tab_ctx = build_v2_tab_ctx(
+                            macro_row.as_ref(),
+                            screener_row.as_ref(),
+                            ksei_history.last(),
+                            mkt_ctx.as_ref().and_then(|c| c.rank_ret_20d.get(&tk).copied()),
+                            mkt_ctx.as_ref().and_then(|c| c.rank_vol_20d.get(&tk).copied()),
+                            ctx_bars.last().and_then(|c| c.mkt_breadth_50d),
+                            mkt_ctx.as_ref().and_then(|c| c.mkt_mom_20d),
+                        );
+                        match compute_v2_features_single(bars_v2, &ctx_bars, &tab_ctx)
+                            .and_then(|(seq_flat, tab)| m.predict_v2(&seq_flat, &tab).ok())
+                        {
+                            Some(p) => (
+                                Some(p.probabilities),
+                                Some(m.version_id.clone()),
+                                p.meta_confidence.map(|v| v as f64),
+                                p.uncertainty.map(|v| v as f64),
+                                Some("v2".to_string()),
+                            ),
+                            None => (None, None, None, None, None),
+                        }
                     }
+                    _ => (None, None, None, None, None),
                 }
-                _ => (None, None),
-            }
-        } else {
-            (None, None)
-        };
+            } else {
+                (None, None, None, None, None)
+            };
 
         let research_signal = self
             .snapshot
@@ -420,6 +613,9 @@ impl FoliumApp {
             ksei_history,
             ml_probs,
             ml_model_id,
+            ml_meta_confidence,
+            ml_uncertainty,
+            ml_contract,
             technicals,
             sma_5_series,
             sma_20_series,
@@ -470,6 +666,7 @@ impl FoliumApp {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             }
         }
+        self.clear_market_caches();
         Ok(results)
     }
 }
@@ -583,7 +780,13 @@ mod tests {
             meta_confidence: None,
             ..base
         };
-        assert_eq!(v2_signal_from_prediction(&no_meta), "BUY");
+        assert_eq!(v2_signal_from_prediction(&no_meta), "HOLD");
+
+        let nan_meta = V2Prediction {
+            meta_confidence: Some(f32::NAN),
+            ..base
+        };
+        assert_eq!(v2_signal_from_prediction(&nan_meta), "HOLD");
 
         let low_meta = V2Prediction {
             meta_confidence: Some(0.49),

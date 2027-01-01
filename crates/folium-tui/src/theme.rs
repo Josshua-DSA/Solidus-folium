@@ -1,4 +1,4 @@
-//! Locked Spotify Dark theme tokens and two-tier framing widgets for Folium Terminal TUI.
+//! Locked Obsidian Emerald theme tokens and two-tier framing widgets for Folium Terminal TUI.
 //! Supports truecolor RGB default and NO_COLOR graceful fallback.
 //! All readable body/metadata text meets WCAG AA (>= 4.5:1 on dark surfaces).
 
@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding};
 
 #[derive(Debug, Clone, Copy)]
-pub struct SpotifyTheme {
+pub struct ObsidianTheme {
     pub no_color: bool,
     pub bg: Color,
     pub panel: Color,
@@ -28,7 +28,7 @@ pub struct SpotifyTheme {
     pub on_warning: Color,
 }
 
-impl SpotifyTheme {
+impl ObsidianTheme {
     pub fn from_env() -> Self {
         let no_color = std::env::var_os("NO_COLOR").is_some();
         Self::new(no_color)
@@ -69,7 +69,7 @@ impl SpotifyTheme {
             text_secondary: Color::Rgb(0xB3, 0xB3, 0xB3), // #B3B3B3 (8.47:1 on #181818)
             text_dim: Color::Rgb(0x9A, 0x9A, 0x9A),       // #9A9A9A (6.31:1 on #181818)
             text_muted: Color::Rgb(0x72, 0x72, 0x72),     // #727272 non-text decor only
-            accent: Color::Rgb(0x1D, 0xB9, 0x54),         // #1DB954 Spotify Green
+            accent: Color::Rgb(0x1D, 0xB9, 0x54),         // #1DB954 Obsidian Emerald
             accent_hover: Color::Rgb(0x1E, 0xD7, 0x60),   // #1ED760 terminal dot / focus
             on_accent: Color::Rgb(0x00, 0x00, 0x00),      // #000000
             negative: Color::Rgb(0xE2, 0x21, 0x34),       // #E22134 glyphs / badges / chart fills
@@ -120,7 +120,7 @@ impl SpotifyTheme {
             .style(self.panel_block())
     }
 
-    /// Borderless Spotify elevated card with crisp top hairline rule only (kills double walls).
+    /// Borderless Obsidian Emerald elevated card with crisp top hairline rule only (kills double walls).
     pub fn panel_card_widget<'a>(&self, title: &'a str) -> Block<'a> {
         let title_line = Line::from(Span::styled(
             format!(" {title} "),

@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{mpsc, Arc};
 
 use folium_app::{
     FoliumApp, HealthStatus, OrderPreviewResponse, PortfolioSummary, RiskStatus, ScannerSignal,
@@ -12,7 +12,7 @@ use folium_domain::{
 };
 
 use crate::format::{sort_screener_rows, CmdUniverse, SortKey};
-use crate::theme::SpotifyTheme;
+use crate::theme::ObsidianTheme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -143,6 +143,11 @@ pub(crate) struct WatchlistEntry {
     pub(crate) is_live: bool,
 }
 
+pub(crate) enum BgResult {
+    Arena(Vec<ArenaEntry>, Option<Box<BacktestReport>>),
+    LiveSignals(Vec<ScannerSignal>),
+}
+
 pub struct TuiState {
     pub screen: Screen,
     pub mode: TuiBackendMode,
@@ -158,7 +163,7 @@ pub struct TuiState {
     pub show_tape: bool,
     pub status_line: String,
     pub app: Arc<FoliumApp>,
-    pub theme: SpotifyTheme,
+    pub theme: ObsidianTheme,
     pub health_cache: HealthStatus,
     pub market_date_range: (Option<String>, Option<String>),
     pub live_ticker_set: HashSet<String>,
@@ -171,6 +176,7 @@ pub struct TuiState {
     pub scan_ksei_rows: Vec<KseiFlowDelta>,
     pub scan_live_ohlcv: Vec<OhlcvBar>,
     pub cmd_spotlight: Option<TickerInspectData>,
+    pub cmd_spotlight_cache: HashMap<String, TickerInspectData>,
     pub cmd_spotlight_ksei: Vec<KseiFlowDelta>,
     pub inspect_data: Option<TickerInspectData>,
     pub crosshair_idx: Option<usize>,
@@ -187,11 +193,16 @@ pub struct TuiState {
     pub prompt_mode: bool,
     pub prompt_input: String,
     pub should_quit: bool,
+    bg_tx: mpsc::Sender<BgResult>,
+    bg_rx: mpsc::Receiver<BgResult>,
+    pub loading_arena: bool,
+    pub loading_signals: bool,
+    interactive: bool,
 }
 
 impl TuiState {
     pub fn new(app: Arc<FoliumApp>, mode: TuiBackendMode) -> Self {
-        let theme = SpotifyTheme::from_env();
+        let theme = ObsidianTheme::from_env();
         let health_cache = app.health();
         let market_date_range = app.market.date_range().unwrap_or((None, None));
         let snapshot_meta = app.snapshot_meta().unwrap_or(SnapshotMeta {
@@ -230,6 +241,10 @@ impl TuiState {
         } else {
             None
         };
+        let mut cmd_spotlight_cache = HashMap::new();
+        if let Some(ref d) = cmd_spotlight {
+            cmd_spotlight_cache.insert(active_ticker.clone(), d.clone());
+        }
         let cmd_spotlight_ksei = ksei_rows.clone();
         let models = app.list_models().unwrap_or_default();
         let portfolio = app.portfolio_summary().ok();
@@ -243,6 +258,7 @@ impl TuiState {
             recent_events: Vec::new(),
         });
 
+        let (bg_tx, bg_rx) = mpsc::channel();
         Self {
             screen: Screen::Cmd,
             mode,
@@ -271,6 +287,7 @@ impl TuiState {
             scan_ksei_rows,
             scan_live_ohlcv: Vec::new(),
             cmd_spotlight,
+            cmd_spotlight_cache,
             cmd_spotlight_ksei,
             inspect_data,
             crosshair_idx: None,
@@ -297,12 +314,32 @@ impl TuiState {
             prompt_mode: false,
             prompt_input: String::new(),
             should_quit: false,
+            bg_tx,
+            bg_rx,
+            loading_arena: false,
+            loading_signals: false,
+            interactive: false,
         }
     }
 
     pub fn refresh_health(&mut self) {
+        let prev_model = self.health_cache.prod_model.clone();
+        let prev_contract = self.health_cache.prod_model_contract.clone();
+        let prev_rows = self.health_cache.price_rows;
+        let prev_range = self.market_date_range.clone();
         self.health_cache = self.app.health();
         self.market_date_range = self.app.market.date_range().unwrap_or((None, None));
+        if self.health_cache.prod_model != prev_model
+            || self.health_cache.prod_model_contract != prev_contract
+            || self.health_cache.price_rows != prev_rows
+            || self.market_date_range != prev_range
+        {
+            self.cmd_spotlight_cache.clear();
+        }
+    }
+
+    pub fn clear_cmd_spotlight_cache(&mut self) {
+        self.cmd_spotlight_cache.clear();
     }
 
     pub fn refresh_ticker(&mut self, ticker: String) {
@@ -333,7 +370,14 @@ impl TuiState {
         let sym = entry.symbol.clone();
         self.cmd_spotlight_ksei = self.app.snapshot_ksei(&sym, 12).unwrap_or_default();
         self.cmd_spotlight = if self.live_ticker_set.contains(&sym) {
-            self.app.inspect_ticker(&sym, 60).ok()
+            if let Some(cached) = self.cmd_spotlight_cache.get(&sym) {
+                Some(cached.clone())
+            } else if let Ok(data) = self.app.inspect_ticker(&sym, 60) {
+                self.cmd_spotlight_cache.insert(sym, data.clone());
+                Some(data)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -351,8 +395,7 @@ impl TuiState {
             let sigs = self.filtered_live_signals();
             self.scan_live_ohlcv = sigs
                 .get(self.selected_idx)
-                .and_then(|s| self.app.inspect_ticker(&s.ticker, 60).ok())
-                .map(|d| d.ohlcv)
+                .and_then(|s| self.app.market.load_ohlcv(&s.ticker, Some(60)).ok())
                 .unwrap_or_default();
         }
     }
@@ -528,17 +571,93 @@ impl TuiState {
         }
     }
 
-    pub fn ensure_backtest(&mut self) {
-        if self.arena_entries.is_empty() {
-            if let Ok(entries) = self.app.run_arena() {
-                self.arena_entries = entries;
-                self.arena_selected_idx = 0;
+    pub fn set_interactive(&mut self, interactive: bool) {
+        self.interactive = interactive;
+    }
+
+    pub fn poll_background(&mut self) -> bool {
+        let mut updated = false;
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            updated = true;
+            match msg {
+                BgResult::Arena(entries, rep) => {
+                    self.loading_arena = false;
+                    if !entries.is_empty() {
+                        self.arena_entries = entries;
+                        self.arena_selected_idx = self
+                            .arena_selected_idx
+                            .min(self.arena_entries.len().saturating_sub(1));
+                    }
+                    if let Some(report) = rep {
+                        self.backtest_report = Some(*report);
+                    }
+                    self.status_line =
+                        format!("Arena ready ({} strategies)", self.arena_entries.len());
+                }
+                BgResult::LiveSignals(sigs) => {
+                    self.loading_signals = false;
+                    self.live_signals = sigs;
+                    self.selected_idx = 0;
+                    self.portfolio_cand_idx = 0;
+                    self.refresh_scan_ksei();
+                    self.status_line =
+                        format!("Live ONNX ready ({} tickers)", self.live_signals.len());
+                }
             }
         }
-        if self.backtest_report.is_none() {
-            if let Ok(rep) = self.app.run_backtest(&BacktestConfig::default()) {
-                self.backtest_report = Some(rep);
+        updated
+    }
+
+    pub fn spawn_arena_load(&mut self) {
+        if self.interactive {
+            if self.loading_arena {
+                return;
             }
+            self.loading_arena = true;
+            self.status_line = "Loading Walk-Forward Arena...".into();
+            let app = Arc::clone(&self.app);
+            let tx = self.bg_tx.clone();
+            std::thread::spawn(move || {
+                let entries = app.run_arena().unwrap_or_default();
+                let rep = app.run_backtest(&BacktestConfig::default()).ok().map(Box::new);
+                let _ = tx.send(BgResult::Arena(entries, rep));
+            });
+        } else {
+            if self.arena_entries.is_empty() {
+                if let Ok(entries) = self.app.run_arena() {
+                    self.arena_entries = entries;
+                    self.arena_selected_idx = 0;
+                }
+            }
+            if self.backtest_report.is_none() {
+                if let Ok(rep) = self.app.run_backtest(&BacktestConfig::default()) {
+                    self.backtest_report = Some(rep);
+                }
+            }
+        }
+    }
+
+    pub fn spawn_live_signals_load(&mut self) {
+        if self.interactive {
+            if self.loading_signals {
+                return;
+            }
+            self.loading_signals = true;
+            self.status_line = "Scanning Live ONNX signals...".into();
+            let app = Arc::clone(&self.app);
+            let tx = self.bg_tx.clone();
+            std::thread::spawn(move || {
+                let sigs = app.scan_signals(100).unwrap_or_default();
+                let _ = tx.send(BgResult::LiveSignals(sigs));
+            });
+        } else {
+            self.refresh_live_signals();
+        }
+    }
+
+    pub fn ensure_backtest(&mut self) {
+        if self.arena_entries.is_empty() || self.backtest_report.is_none() {
+            self.spawn_arena_load();
         }
     }
 
@@ -547,7 +666,7 @@ impl TuiState {
             Screen::Cmd => self.refresh_portfolio(),
             Screen::Scan => {
                 if self.scan_mode == ScanMode::LiveOnnx && self.live_signals.is_empty() {
-                    self.refresh_live_signals();
+                    self.spawn_live_signals_load();
                 } else {
                     self.refresh_scan_ksei();
                 }
@@ -566,7 +685,7 @@ impl TuiState {
                     .unwrap_or(true)
                     && self.live_signals.is_empty()
                 {
-                    self.refresh_live_signals();
+                    self.spawn_live_signals_load();
                 }
             }
             Screen::Backtest => self.ensure_backtest(),

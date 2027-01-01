@@ -46,14 +46,14 @@ Rendered directly from the live release binary (`./target/release/folium tui --s
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/screen-system.svg" alt="Folium Terminal 6:SYSTEM real capture" width="100%" />
-      <p align="center"><sub><strong>6:SYSTEM</strong>: 9 registered models, single active <code>production</code> (<code>neural_v002</code>), <code>403 RESEARCH LOCKED</code> isolation, <code>457/500</code> live coverage, and survivorship notice.</sub></p>
+      <p align="center"><sub><strong>6:SYSTEM</strong>: Real capture of the earlier 9-model <code>neural_v002</code> baseline (live registry now holds 12 models with <code>neural_v004</code> active in <code>production</code>), <code>403 RESEARCH LOCKED</code> isolation, <code>457/500</code> live coverage, and survivorship notice.</sub></p>
     </td>
   </tr>
 </table>
 
 ## Why Folium Terminal
 
-- **Native Rust speed:** Twelve workspace crates compile into one `folium` binary covering domain math, SQLite storage, canonical 29-feature engineering, dynamic ONNX Runtime inference, risk gating, execution, and backtesting, with zero Python dependency at runtime.
+- **Native Rust speed:** Twelve workspace crates compile into one `folium` binary covering domain math, SQLite storage, canonical v1 (`29` flat) and v2.0.0 dual-input (`seq_in` + `tab_in`) feature engineering, dynamic ONNX Runtime inference, risk gating, execution, and backtesting, with zero Python dependency at runtime.
 - **Obsidian Emerald dual UI:** High-contrast dark palette (`#121212` obsidian canvas, `#1DB954` emerald signal accent) shared across the Ratatui terminal UI and the embedded Svelte 5 web interface over loopback `127.0.0.1` against the same `folium-app` core and live WebSocket event stream.
 - **Zero-leakage deep learning stack:** PyTorch ensembles and pretrained `amazon/chronos-bolt-small` (48M) pipelines train inside an isolated `ml_lab/` workflow using `PurgedWalkForwardCV`, backward `join_asof` joins, fold-local `RobustNorm` baked into ONNX graphs, and SHA-256 plus golden-vector import gates.
 - **Institutional guardrails:** IDX lot and tick validation, global single-active-production promotion, `production` versus `research` track isolation (`403 / ResearchTrackBlocked`), configurable position/sector/drawdown limits, an append-only ledger, and a one-key kill-switch (`K`) lock down every order path.
@@ -64,10 +64,10 @@ Rendered directly from the live release binary (`./target/release/folium tui --s
 | :--- | :--- | :--- |
 | `1` | `CMD` | Market regime summary, macro snapshot, spotlight ticker Braille curve, KSEI ownership movers, and pinned kill-switch status |
 | `2` | `SCAN` | IDX screener with PIT fundamentals, KSEI 12M smart-vs-retail ownership deltas, `ADV20 >= Rp 1B/day` liquidity filter, net-edge (`p_profit - p_loss`) conviction gating, and model signal ranking |
-| `3` | `INSPECT` | Interactive Unicode Braille OHLC + volume + SMA20 chart with crosshair, KSEI 12M flow delta bars, live ONNX probability distribution (`LOSS` / `NEUTRAL` / `PROFIT`), and Gradient x Input feature driver bars |
+| `3` | `INSPECT` | Interactive Unicode Braille OHLC + volume + SMA20 chart with crosshair, KSEI 12M flow delta bars, live ONNX probability distribution (`LOSS` / `NEUTRAL` / `PROFIT`, plus `meta_confidence` and `uncertainty` on v2.0.0 models), and Gradient x Input feature driver bars |
 | `4` | `PORTFOLIO` | Cash, holdings, mark-to-market P&L, lot/tick-validated paper order ticket, Vol-Kelly + hard-cap sizing preview, risk budget meters, and append-only ledger history |
 | `5` | `BACKTEST` | Walk-Forward Arena replay with `ADV20 >= Rp 1B/day` gating, 5% participation cap, sqrt ADV market-impact slippage, ARA/ARB locks, Vol-Kelly sizing, `min_hold=5` / `max_pos=8` / `top-2/day` caps, `-5%` protective stop, Ulcer Index, Pain Ratio, and Deflated Sharpe Ratio |
-| `6` | `SYSTEM` | Model registry, global single-active-production promotion across all `model_type`s, staged bundle inspection, risk policy settings, database health, survivorship notice, and one-key kill-switch toggle (`K`) |
+| `6` | `SYSTEM` | Model registry (12 registered models), global single-active-production promotion (`folium promote <version_id>`), staged bundle inspection, risk policy settings, database health, survivorship notice, and one-key kill-switch toggle (`K`) |
 
 ## Verified Out-of-Sample Highlights
 
@@ -75,10 +75,14 @@ Chronological purged 4-fold walk-forward results (`label_end_date < test_start`,
 
 | Highlight | Track | Metric Summary | Runtime / Notes |
 | :--- | :--- | :--- | :--- |
-| `neural_v002` | `production` | **0.7207** AUC / **0.5221** F1 / **0.9005** LogLoss | `693 KB` ONNX 3-arch ensemble (Conv+GRU, TCN, Self-Attention + GRN) |
-| `lightgbm_v001` | `production` | 0.6423 AUC / 0.4299 F1 / 0.9794 LogLoss | Live ONNX opset 15 (`[batch, 29]`) |
-| `xgboost_v001` | `production` | 0.6420 AUC / 0.4277 F1 / 0.9806 LogLoss | Live ONNX opset 15 (`[batch, 29]`) |
+| `neural_v004` *(active)* | `production` | 0.5678 AUC / 0.3669 F1 / 0.9973 LogLoss *(Profile A 10D)* | `151.60 MiB` 10-member Dual-Scale ONNX (`v2.0.0` `seq_in` + `tab_in`), **48/48** golden parity (`5.96e-08`) |
+| `neural_v002` *(archived)* | `production` | **0.7207** AUC / **0.5221** F1 / **0.9005** LogLoss *(v1 5D)* | `693 KB` ONNX 3-arch ensemble (Conv+GRU, TCN, Self-Attention + GRN) |
+| `lightgbm_v001` *(staging)* | `production` | 0.6423 AUC / 0.4299 F1 / 0.9794 LogLoss *(v1 5D)* | Live ONNX opset 15 (`[batch, 29]`) |
+| `xgboost_v001` *(archived)* | `production` | 0.6420 AUC / 0.4277 F1 / 0.9806 LogLoss *(v1 5D)* | Live ONNX opset 15 (`[batch, 29]`) |
+| `idx_tsfm_master_v2` | `research` | 0.7290 AUC / **+0.1185** OOS RankIC / **+1.39** ICIR | Active snapshot replay (`5,974` rows), `amazon/chronos-bolt-small` 48M |
 | `idx_tsfm_master_v1_edge` | `research` | 0.7278 AUC / **+0.1672** 60D RankIC / **+0.97** ICIR | `amazon/chronos-bolt-small` 48M backbone, beta `0.70-0.77` (replay only) |
+
+*Note: `neural_v004` (`v2.0.0`) trains on Profile A (`10D +1.5 ATR14 TP / -3.0 ATR14 SL`, `ADV20 >= Rp 1B/day`, `close >= 200`, `min_breadth_50d = 0.45`), so its headline AUC/F1/LogLoss are not apples-to-apples comparable to the v1 `5D +/-3%` baselines.*
 
 Walk-Forward Arena live stability-gated replay (ML models over 457 tickers with `ADV20 >= Rp 1B/day`, 5% ADV cap, sqrt market-impact slippage, ARA/ARB locks, Vol-Kelly sizing, `min_hold=5`, `max_pos=8`, `max_daily_entries=2`, `-5%` protective stop, no same-bar stop re-entry, IDX fees; `Momentum 20D` runs on 25 tickers with ADV/ARA-ARB/impact rules only):
 
@@ -92,7 +96,7 @@ Walk-Forward Arena live stability-gated replay (ML models over 457 tickers with 
 
 *Under unthrottled Layer 5+4+6 rules (before `min_hold=5`), `LightGBM v001` returned `+7.9%` (MaxDD `-16.5%`, Win `65.6%`) and `XGBoost v001` returned `+3.9%` (MaxDD `-4.8%`, Win `63.3%`), whereas `Neural v001/v002` lost `-35.8%` / `-25.5%` from heavy fee/impact turnover (`2,087` / `2,228` trades). Historical IDX datasets still carry upward survivorship bias toward currently listed issuers and use a simplified sqrt impact approximation rather than L2 order-book spreads.*
 
-See the full 8-model purged leaderboard, historical 44-ticker baseline, and operations commands in [docs/README.md](docs/README.md).
+See the full 12-model registry, purged leaderboard, historical 44-ticker baseline, and operations commands in [docs/README.md](docs/README.md).
 
 ## 60-Second Quick Start
 
@@ -114,8 +118,9 @@ cargo build --release -p folium-cli --offline
 ## Documentation Hub
 
 - [docs/README.md](docs/README.md): system architecture diagram, 12-crate workspace layout, full OOS benchmarks, CLI and data operations reference, guardrails, Docker Compose, and verification gates.
-- [ml_lab/kaggle/README.md](ml_lab/kaggle/README.md): 4-phase Kaggle GPU deep learning workflow (`neural_v002`, `idx_multimodal_dl_v2`, `idx_tsfm_master_v2`) and fail-closed importer contract.
-- [spec/feature_spec.json](spec/feature_spec.json): canonical 29-feature schema contract shared between Rust (`folium-features`) and Python (`ml_lab`).
+- [ml_lab/kaggle/README.md](ml_lab/kaggle/README.md): 5-track Kaggle GPU/TPU deep learning workflow (`neural_v002`, `idx_multimodal_dl_v2`, `idx_tsfm_master_v2`, Track 4 `neural_v003`/`neural_v004`, and Track 5 non-GRU `neural_v005`) and fail-closed importer contract.
+- [spec/feature_spec_v2.json](spec/feature_spec_v2.json): dual-input `v2.0.0` schema contract (`seq_in [batch, 120, 12]` + `tab_in [batch, 48]`) shared between Rust (`folium-features` / `folium-ml`) and Python (`ml_lab`).
+- [spec/feature_spec.json](spec/feature_spec.json): legacy `v1.0.0` canonical 29-feature schema contract shared between Rust (`folium-features`) and Python (`ml_lab`).
 - [config/config.yaml](config/config.yaml): risk limits, initial capital, fees, and walk-forward settings.
 
 The pre-Rust Python v7 codebase remains in git history at tag `archive/python-v7` (`git show archive/python-v7`).

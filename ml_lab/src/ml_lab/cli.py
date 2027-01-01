@@ -69,6 +69,11 @@ def main() -> None:
         type=pathlib.Path,
         default=REPO_ROOT / "data" / "folium_snapshot.db",
     )
+    imp_p.add_argument(
+        "--version-id",
+        default=None,
+        help="Optional safe version_id override for production bundles (rewritten in staged copy)",
+    )
     imp_p.add_argument("--max-date", default=DEFAULT_MAX_DATE)
 
     args = parser.parse_args()
@@ -103,6 +108,7 @@ def main() -> None:
             rebuild_snapshot=args.rebuild_snapshot,
             snapshot_out=args.snapshot_out,
             max_date=args.max_date,
+            version_id_override=args.version_id,
         )
         print(json.dumps(res, indent=2))
 

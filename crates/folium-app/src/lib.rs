@@ -55,6 +55,8 @@ pub struct HealthStatus {
     pub price_rows: i64,
     pub ticker_count: usize,
     pub prod_model: Option<String>,
+    #[serde(default)]
+    pub prod_model_contract: Option<String>,
     pub snapshot_available: bool,
     pub jats_label: String,
     pub jats_open: bool,
@@ -146,6 +148,12 @@ pub struct ScannerSignal {
     pub rr_ratio: f64,
     pub track: String,
     pub model_id: Option<String>,
+    #[serde(default)]
+    pub meta_confidence: Option<f64>,
+    #[serde(default)]
+    pub uncertainty: Option<f64>,
+    #[serde(default)]
+    pub model_contract: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -194,6 +202,12 @@ pub struct TickerInspectData {
     pub ml_probs: Option<[f32; 3]>,
     pub ml_model_id: Option<String>,
     #[serde(default)]
+    pub ml_meta_confidence: Option<f64>,
+    #[serde(default)]
+    pub ml_uncertainty: Option<f64>,
+    #[serde(default)]
+    pub ml_contract: Option<String>,
+    #[serde(default)]
     pub technicals: TechnicalSnapshot,
     #[serde(default)]
     pub sma_5_series: Vec<Option<f64>>,
@@ -211,6 +225,9 @@ struct StoredPreview {
     created_at: Instant,
 }
 
+type ScanCacheEntry = ((String, String, usize), Vec<ScannerSignal>);
+type ArenaCacheEntry = (String, Vec<folium_backtest::ArenaEntry>);
+
 pub struct FoliumApp {
     pub config: FoliumConfig,
     pub market: MarketRepo,
@@ -221,6 +238,10 @@ pub struct FoliumApp {
     pub kill_switch: Arc<AtomicBool>,
     prod_model: Mutex<Option<Arc<ProductionModel>>>,
     previews: Mutex<HashMap<String, StoredPreview>>,
+    v2_ctx_cache: Mutex<Option<(String, Arc<market::V2MarketContext>)>>,
+    scan_cache: Mutex<Option<ScanCacheEntry>>,
+    arena_cache: Mutex<Option<ArenaCacheEntry>>,
+    arena_lock: Mutex<()>,
 }
 
 impl FoliumApp {
@@ -255,26 +276,45 @@ impl FoliumApp {
             kill_switch: Arc::new(AtomicBool::new(false)),
             prod_model: Mutex::new(None),
             previews: Mutex::new(HashMap::new()),
+            v2_ctx_cache: Mutex::new(None),
+            scan_cache: Mutex::new(None),
+            arena_cache: Mutex::new(None),
+            arena_lock: Mutex::new(()),
         })
     }
 
+    pub(crate) fn clear_market_caches(&self) {
+        if let Ok(mut g) = self.v2_ctx_cache.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.scan_cache.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.arena_cache.lock() {
+            *g = None;
+        }
+    }
+
     pub fn try_load_production_model(&self) -> Option<Arc<ProductionModel>> {
-        if let Ok(guard) = self.prod_model.lock() {
-            if let Some(m) = guard.as_ref() {
-                return Some(m.clone());
+        let mut guard = self.prod_model.lock().ok()?;
+        let Some(rec) = self.state.get_active_production_model().ok().flatten() else {
+            *guard = None;
+            return None;
+        };
+        if let Some(cached) = guard.as_ref() {
+            if cached.version_id == rec.version_id {
+                return Some(cached.clone());
             }
         }
-        let rec = self.state.get_active_production_model().ok().flatten()?;
         match ProductionModel::load_verified(&rec, &self.config.artifacts_dir, false) {
             Ok(loaded) => {
                 let arc = Arc::new(loaded);
-                if let Ok(mut guard) = self.prod_model.lock() {
-                    *guard = Some(arc.clone());
-                }
+                *guard = Some(arc.clone());
                 Some(arc)
             }
             Err(e) => {
                 tracing::warn!("production model load gate failed closed: {e}");
+                *guard = None;
                 None
             }
         }
@@ -285,12 +325,17 @@ impl FoliumApp {
             (Ok(r), Ok(t)) => (r, t.len(), true),
             _ => (0, 0, false),
         };
-        let prod_model = self
-            .state
-            .get_active_production_model()
-            .ok()
-            .flatten()
-            .map(|m| m.version_id);
+        let (prod_model, prod_model_contract) = match self.state.get_active_production_model().ok().flatten() {
+            Some(m) => {
+                let contract = if m.feature_schema_hash == folium_features::v2::FEATURE_SCHEMA_HASH_V2 {
+                    "v2"
+                } else {
+                    "v1"
+                };
+                (Some(m.version_id), Some(contract.to_string()))
+            }
+            None => (None, None),
+        };
         let (label, open, clock) = jats_session_status(Utc::now());
         HealthStatus {
             status: "ok".to_string(),
@@ -301,6 +346,7 @@ impl FoliumApp {
             price_rows: rows,
             ticker_count: tickers,
             prod_model,
+            prod_model_contract,
             snapshot_available: self.snapshot.is_available(),
             jats_label: label.to_string(),
             jats_open: open,
@@ -316,6 +362,12 @@ impl FoliumApp {
         match self.state.promote_model(version_id, actor, reason) {
             Ok(m) => {
                 if let Ok(mut g) = self.prod_model.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = self.scan_cache.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = self.arena_cache.lock() {
                     *g = None;
                 }
                 Ok(m)
@@ -335,6 +387,12 @@ impl FoliumApp {
         match self.state.archive_model(version_id, actor, reason) {
             Ok(m) => {
                 if let Ok(mut g) = self.prod_model.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = self.scan_cache.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = self.arena_cache.lock() {
                     *g = None;
                 }
                 Ok(m)
@@ -369,6 +427,7 @@ impl FoliumApp {
         let client = MarketFeedClient::new()?;
         let bars = client.fetch_yahoo_daily(ticker, "6mo").await?;
         let n = self.market.save_prices(ticker, &bars)?;
+        self.clear_market_caches();
         Ok(n)
     }
 

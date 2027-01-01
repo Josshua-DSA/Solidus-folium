@@ -179,6 +179,8 @@ fn replay_oos_csv_and_html_report_contracts() {
             p_neutral: 0.20,
             p_profit: if i >= 18 { 0.10 } else { 0.70 },
             alpha_z: Some(if i >= 18 { -1.5 } else { 1.8 }),
+            meta_confidence: None,
+            uncertainty: None,
         })
         .collect();
     let mut rep = replay_oos_predictions(&bars_map, &oos, &BacktestConfig::default(), 0.45);

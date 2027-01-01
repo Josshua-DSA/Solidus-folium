@@ -6,8 +6,8 @@ use ratatui::Frame;
 
 use crate::charts;
 use crate::format::{
-    fmt_adv_compact, fmt_idr_compact, fmt_idr_int, parse_driver_pairs, short_str,
-    signed_pct_cell, signed_pct_spans, split_ticker_spans, strip_jk, visible_window,
+    fmt_adv_compact, fmt_contract_semver, fmt_idr_compact, fmt_idr_int, parse_driver_pairs,
+    short_str, signed_pct_cell, signed_pct_spans, split_ticker_spans, strip_jk, visible_window,
 };
 use crate::state::{TuiState, WatchlistEntry};
 
@@ -26,6 +26,14 @@ fn draw_cmd_risk_card(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     }
     ks_line.push(Span::styled("  ", t.muted()));
     ks_line.push(Span::styled(short_str(prod_m, 14), t.label()));
+    if let Some(cv) = fmt_contract_semver(state.health_cache.prod_model_contract.as_deref()) {
+        let cv_st = if cv.starts_with("v2") {
+            t.positive()
+        } else {
+            t.muted()
+        };
+        ks_line.push(Span::styled(format!(" [{cv}]"), cv_st));
+    }
     risk_lines.push(Line::from(ks_line));
 
     if let Some(ref s) = state.portfolio {

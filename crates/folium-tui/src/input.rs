@@ -490,7 +490,9 @@ pub fn handle_key(state: &mut TuiState, code: KeyCode, mods: KeyModifiers) {
                     "Promoted from Folium TUI [6] SYSTEM",
                 ) {
                     Ok(updated) => {
+                        state.clear_cmd_spotlight_cache();
                         state.refresh_models();
+                        state.refresh_health();
                         state.status_line =
                             format!("Promoted {} -> stage={}", updated.version_id, updated.stage);
                     }
@@ -511,7 +513,9 @@ pub fn handle_key(state: &mut TuiState, code: KeyCode, mods: KeyModifiers) {
                     "Archived from Folium TUI [6] SYSTEM",
                 ) {
                     Ok(updated) => {
+                        state.clear_cmd_spotlight_cache();
                         state.refresh_models();
+                        state.refresh_health();
                         state.status_line =
                             format!("Archived {} -> stage={}", updated.version_id, updated.stage);
                     }

@@ -224,24 +224,64 @@ pub fn draw_inspect(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let onnx_lines = if let Some(ref d) = state.inspect_data {
         if let Some(p) = d.ml_probs {
             let (pl, pn, pp) = (p[0] as f64, p[1] as f64, p[2] as f64);
+            let inner_w = right_chunks[2].width.saturating_sub(2) as usize;
             let bar_w = right_chunks[2].width.saturating_sub(4).clamp(12, 48) as usize;
-            vec![
+            let prob_hdr = if inner_w >= 41 {
                 Line::from(vec![
-                    Span::styled(format!("PROFIT {:4.1}%  ", pp * 100.0), t.positive()),
-                    Span::styled(format!("NEUT {:4.1}%  ", pn * 100.0), t.label()),
-                    Span::styled(format!("LOSS {:4.1}%", pl * 100.0), t.label()),
-                ]),
+                    Span::styled(format!("P(Up) {:4.1}%  ", pp * 100.0), t.positive()),
+                    Span::styled(format!("P(Flat) {:4.1}%  ", pn * 100.0), t.label()),
+                    Span::styled(format!("P(Down) {:4.1}%", pl * 100.0), t.label()),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(format!("P(Up) {:4.1}%  ", pp * 100.0), t.positive()),
+                    Span::styled(format!("Flat {:4.1}%  ", pn * 100.0), t.label()),
+                    Span::styled(format!("Dn {:4.1}%", pl * 100.0), t.label()),
+                ])
+            };
+            let mut lines = vec![
+                prob_hdr,
                 Line::from(charts::stacked_prob_bar_spans(pp, pn, pl, bar_w, t)),
+            ];
+            let mut meta_spans = Vec::new();
+            if let Some(mc) = d.ml_meta_confidence {
+                meta_spans.push(Span::styled("MC% ", t.muted()));
+                meta_spans.push(Span::styled(
+                    format!("{:4.1}%", mc * 100.0),
+                    if mc >= 0.50 { t.positive() } else { t.warning() },
+                ));
+            }
+            if let Some(unc) = d.ml_uncertainty {
+                if !meta_spans.is_empty() {
+                    meta_spans.push(Span::styled("  ", t.muted()));
+                }
+                meta_spans.push(Span::styled("Unc ", t.muted()));
+                meta_spans.push(Span::styled(format!("{unc:.3}"), t.label()));
+            }
+            if !meta_spans.is_empty() {
+                lines.push(Line::from(meta_spans));
+            }
+            let mut model_spans = vec![Span::styled(
+                format!("Model: {}", d.ml_model_id.as_deref().unwrap_or("production")),
+                t.muted(),
+            )];
+            if let Some(ref c) = d.ml_contract {
+                model_spans.push(Span::styled(
+                    format!(" [{c}]"),
+                    if c == "v2" { t.positive() } else { t.muted() },
+                ));
+            }
+            lines.push(Line::from(model_spans));
+            lines
+        } else {
+            vec![
+                Line::from(Span::styled("No ONNX probabilities", t.muted())),
                 Line::from(Span::styled(
-                    format!("Model: {}", d.ml_model_id.as_deref().unwrap_or("production")),
+                    "(need >=200 bars for v2, >=60 for v1)",
                     t.muted(),
                 )),
+                Line::from(Span::styled("Press [/] for live symbol.", t.muted())),
             ]
-        } else {
-            vec![Line::from(Span::styled(
-                "No ONNX probabilities (need >=60 local bars). Press [/] for live symbol.",
-                t.muted(),
-            ))]
         }
     } else {
         vec![Line::from(Span::styled(
@@ -250,7 +290,9 @@ pub fn draw_inspect(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
         ))]
     };
     f.render_widget(
-        Paragraph::new(onnx_lines).block(t.panel_card_widget("ONNX DISTRIBUTION")),
+        Paragraph::new(onnx_lines)
+            .block(t.panel_card_widget("ONNX DISTRIBUTION"))
+            .wrap(Wrap { trim: false }),
         right_chunks[2],
     );
 

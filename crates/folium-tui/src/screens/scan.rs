@@ -369,6 +369,7 @@ pub fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             let vp_rows = tbl_inner.height.saturating_sub(1) as usize;
             let (win_start, win_end) = visible_window(state.selected_idx, filtered.len(), vp_rows);
 
+            let mid_narrow = !compact && area.width < 110;
             let (header, widths): (Row<'_>, Vec<Constraint>) = if compact {
                 (
                     Row::new([
@@ -380,9 +381,33 @@ pub fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                     .style(t.table_header()),
                     vec![
                         Constraint::Min(8),
+                        Constraint::Length(5),
+                        Constraint::Length(7),
                         Constraint::Length(6),
-                        Constraint::Length(8),
+                    ],
+                )
+            } else if mid_narrow {
+                (
+                    Row::new([
+                        Cell::from("Ticker"),
+                        Cell::from("Sig"),
+                        Cell::from(Line::from("Price").right_aligned()),
+                        Cell::from(Line::from("Score").right_aligned()),
+                        Cell::from(Line::from("P(W)").right_aligned()),
+                        Cell::from(Line::from("MC%").right_aligned()),
+                        Cell::from(Line::from("R:R").right_aligned()),
+                        Cell::from("Ver"),
+                    ])
+                    .style(t.table_header()),
+                    vec![
+                        Constraint::Length(7),
+                        Constraint::Length(5),
+                        Constraint::Length(7),
                         Constraint::Length(6),
+                        Constraint::Length(6),
+                        Constraint::Length(5),
+                        Constraint::Length(4),
+                        Constraint::Length(3),
                     ],
                 )
             } else {
@@ -393,22 +418,24 @@ pub fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                         Cell::from(Line::from("Price").right_aligned()),
                         Cell::from(Line::from("Score").right_aligned()),
                         Cell::from(Line::from("P(W)").right_aligned()),
+                        Cell::from(Line::from("MC%").right_aligned()),
                         Cell::from(Line::from("SL").right_aligned()),
                         Cell::from(Line::from("TP").right_aligned()),
                         Cell::from(Line::from("R:R").right_aligned()),
-                        Cell::from("Track"),
+                        Cell::from("Ver"),
                     ])
                     .style(t.table_header()),
                     vec![
-                        Constraint::Length(8),
-                        Constraint::Length(6),
-                        Constraint::Length(8),
-                        Constraint::Length(6),
-                        Constraint::Length(6),
-                        Constraint::Length(7),
                         Constraint::Length(7),
                         Constraint::Length(5),
-                        Constraint::Min(6),
+                        Constraint::Length(7),
+                        Constraint::Length(6),
+                        Constraint::Length(6),
+                        Constraint::Length(5),
+                        Constraint::Length(7),
+                        Constraint::Length(7),
+                        Constraint::Length(4),
+                        Constraint::Length(3),
                     ],
                 )
             };
@@ -427,9 +454,9 @@ pub fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                         t.row_odd()
                     };
                     let sig_cell = match s.signal.as_str() {
-                        "BUY" => Cell::from(" BUY  ").style(t.positive()),
-                        "SELL" => Cell::from(" SELL ").style(t.badge_negative()),
-                        other => Cell::from(format!(" {other:<4} ")).style(t.warning()),
+                        "BUY" => Cell::from("BUY").style(t.positive()),
+                        "SELL" => Cell::from("SELL").style(t.badge_negative()),
+                        other => Cell::from(short_str(other, 4)).style(t.warning()),
                     };
                     let tk_line = Line::from(vec![
                         if selected { Span::styled("▎", t.positive()) } else { Span::raw(" ") },
@@ -440,18 +467,58 @@ pub fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                     if compact {
                         Row::new([Cell::from(tk_line), sig_cell, px_cell, sc_cell]).style(row_style)
                     } else {
-                        Row::new([
-                            Cell::from(tk_line),
-                            sig_cell,
-                            px_cell,
-                            sc_cell,
-                            Cell::from(Line::from(s.p_profit.map(|v| format!("{:4.1}%", v * 100.0)).unwrap_or_else(|| "--".into())).right_aligned()).style(t.label()),
-                            Cell::from(Line::from(fmt_idr_int(s.stop_loss_idr)).right_aligned()).style(t.label()),
-                            Cell::from(Line::from(fmt_idr_int(s.take_profit_idr)).right_aligned()).style(t.positive()),
-                            Cell::from(Line::from(format!("{:.2}", s.rr_ratio)).right_aligned()).style(t.label()),
-                            Cell::from(short_str(&s.track, 8)).style(t.muted()),
-                        ])
-                        .style(row_style)
+                        let pw_cell = Cell::from(
+                            Line::from(s.p_profit.map(|v| format!("{:4.1}%", v * 100.0)).unwrap_or_else(|| "--".into()))
+                                .right_aligned(),
+                        )
+                        .style(t.label());
+                        let mc_cell = Cell::from(
+                            Line::from(
+                                s.meta_confidence
+                                    .map(|v| format!("{:.0}%", v * 100.0))
+                                    .unwrap_or_else(|| "--".into()),
+                            )
+                            .right_aligned(),
+                        )
+                        .style(match s.meta_confidence {
+                            Some(v) if v >= 0.50 => t.positive(),
+                            Some(_) => t.warning(),
+                            None => t.muted(),
+                        });
+                        let rr_cell = Cell::from(Line::from(format!("{:.2}", s.rr_ratio)).right_aligned()).style(t.label());
+                        let ver_cell = match s.model_contract.as_deref() {
+                            Some("v2") => Cell::from("v2").style(t.positive()),
+                            Some("v1") => Cell::from("v1").style(t.label()),
+                            Some(other) => Cell::from(short_str(other, 3)).style(t.muted()),
+                            None => Cell::from("--").style(t.muted()),
+                        };
+                        if mid_narrow {
+                            Row::new([
+                                Cell::from(tk_line),
+                                sig_cell,
+                                px_cell,
+                                sc_cell,
+                                pw_cell,
+                                mc_cell,
+                                rr_cell,
+                                ver_cell,
+                            ])
+                            .style(row_style)
+                        } else {
+                            Row::new([
+                                Cell::from(tk_line),
+                                sig_cell,
+                                px_cell,
+                                sc_cell,
+                                pw_cell,
+                                mc_cell,
+                                Cell::from(Line::from(fmt_idr_int(s.stop_loss_idr)).right_aligned()).style(t.label()),
+                                Cell::from(Line::from(fmt_idr_int(s.take_profit_idr)).right_aligned()).style(t.positive()),
+                                rr_cell,
+                                ver_cell,
+                            ])
+                            .style(row_style)
+                        }
                     }
                 })
                 .collect();
@@ -532,9 +599,17 @@ pub fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                         ),
                         t.label(),
                     )));
+                    let ver_badge = sig.model_contract.as_deref().unwrap_or("fb");
                     attr_lines.push(Line::from(vec![
                         Span::styled("Model ", t.muted()),
-                        Span::styled(sig.model_id.as_deref().unwrap_or("momentum_fallback"), t.header()),
+                        Span::styled(
+                            short_str(sig.model_id.as_deref().unwrap_or("momentum_fallback"), 18),
+                            t.header(),
+                        ),
+                        Span::styled(
+                            format!(" [{ver_badge}]"),
+                            if ver_badge == "v2" { t.positive() } else { t.muted() },
+                        ),
                         Span::styled(format!(" ({})", sig.track), t.muted()),
                     ]));
                     attr_lines.push(Line::from(Span::styled(
@@ -569,6 +644,33 @@ pub fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                             Span::styled("━", t.negative_glyph()),
                             Span::styled(" Loss", t.muted()),
                         ]));
+                        let mut meta_spans = Vec::new();
+                        if let Some(mc) = sig.meta_confidence {
+                            meta_spans.push(Span::styled("MC ", t.muted()));
+                            meta_spans.push(Span::styled(
+                                format!("{:4.1}%", mc * 100.0),
+                                if mc >= 0.50 { t.positive() } else { t.warning() },
+                            ));
+                        }
+                        if let Some(unc) = sig.uncertainty {
+                            if !meta_spans.is_empty() {
+                                meta_spans.push(Span::styled(" · ", t.muted()));
+                            }
+                            meta_spans.push(Span::styled("Unc ", t.muted()));
+                            meta_spans.push(Span::styled(format!("{unc:.3}"), t.label()));
+                        }
+                        if let Some(ref c) = sig.model_contract {
+                            if !meta_spans.is_empty() {
+                                meta_spans.push(Span::styled(" · ", t.muted()));
+                            }
+                            meta_spans.push(Span::styled(
+                                c.clone(),
+                                if c == "v2" { t.positive() } else { t.muted() },
+                            ));
+                        }
+                        if !meta_spans.is_empty() {
+                            prob_lines.push(Line::from(meta_spans));
+                        }
                     } else {
                         prob_lines.push(Line::from(Span::styled(
                             "Momentum fallback (no ONNX model probs)",

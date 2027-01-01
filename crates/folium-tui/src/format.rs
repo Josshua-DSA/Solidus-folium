@@ -3,7 +3,7 @@ use folium_domain::{FoliumConfig, KseiFlowDelta, ScreenerPitRow, LOT_SIZE};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Cell;
 
-use crate::theme::SpotifyTheme;
+use crate::theme::ObsidianTheme;
 use crate::Screen;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +195,7 @@ pub(crate) fn strip_jk(symbol: &str) -> &str {
     symbol.strip_suffix(".JK").unwrap_or(symbol)
 }
 
-pub(crate) fn split_ticker_spans(symbol: &str, theme: &SpotifyTheme) -> Vec<Span<'static>> {
+pub(crate) fn split_ticker_spans(symbol: &str, theme: &ObsidianTheme) -> Vec<Span<'static>> {
     if let Some(base) = symbol.strip_suffix(".JK") {
         vec![
             Span::styled(base.to_string(), theme.header()),
@@ -207,7 +207,7 @@ pub(crate) fn split_ticker_spans(symbol: &str, theme: &SpotifyTheme) -> Vec<Span
 }
 
 /// AA-safe dual-encoded percentage cell (red glyph `▼` + #B3B3B3 text for negative, neutral at 0%).
-pub(crate) fn signed_pct_cell(val: Option<f64>, scale: f64, width: usize, theme: &SpotifyTheme) -> Cell<'static> {
+pub(crate) fn signed_pct_cell(val: Option<f64>, scale: f64, width: usize, theme: &ObsidianTheme) -> Cell<'static> {
     let Some(raw) = val else {
         return Cell::from(Line::from(format!("{:>width$}", "--")).right_aligned()).style(theme.muted());
     };
@@ -244,7 +244,7 @@ pub(crate) fn signed_pct_spans(
     scale: f64,
     decimals: usize,
     invert: bool,
-    theme: &SpotifyTheme,
+    theme: &ObsidianTheme,
 ) -> Vec<Span<'static>> {
     let Some(raw) = val else {
         return vec![Span::styled("--", theme.muted())];
@@ -469,5 +469,18 @@ pub(crate) fn retail_ksei_tag(ksei: &[KseiFlowDelta]) -> (&'static str, Option<f
         Some(v) if v < -0.005 => ("DISTRIB", Some(v)),
         Some(v) => ("NEUTRAL", Some(v)),
         None => ("NO DATA", None),
+    }
+}
+
+pub(crate) fn fmt_contract_semver(contract: Option<&str>) -> Option<String> {
+    let c = contract?.trim();
+    if c.is_empty() {
+        return None;
+    }
+    match c {
+        "v2" => Some("v2.0.0".to_string()),
+        "v1" => Some("v1.0.0".to_string()),
+        other if other.starts_with('v') => Some(other.to_string()),
+        other => Some(format!("v{other}")),
     }
 }

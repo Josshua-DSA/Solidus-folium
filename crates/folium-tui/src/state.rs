@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use folium_app::{
@@ -12,7 +12,7 @@ use folium_domain::{
 };
 
 use crate::format::{sort_screener_rows, CmdUniverse, SortKey};
-use crate::theme::SpotifyTheme;
+use crate::theme::ObsidianTheme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -158,7 +158,7 @@ pub struct TuiState {
     pub show_tape: bool,
     pub status_line: String,
     pub app: Arc<FoliumApp>,
-    pub theme: SpotifyTheme,
+    pub theme: ObsidianTheme,
     pub health_cache: HealthStatus,
     pub market_date_range: (Option<String>, Option<String>),
     pub live_ticker_set: HashSet<String>,
@@ -171,6 +171,7 @@ pub struct TuiState {
     pub scan_ksei_rows: Vec<KseiFlowDelta>,
     pub scan_live_ohlcv: Vec<OhlcvBar>,
     pub cmd_spotlight: Option<TickerInspectData>,
+    pub cmd_spotlight_cache: HashMap<String, TickerInspectData>,
     pub cmd_spotlight_ksei: Vec<KseiFlowDelta>,
     pub inspect_data: Option<TickerInspectData>,
     pub crosshair_idx: Option<usize>,
@@ -191,7 +192,7 @@ pub struct TuiState {
 
 impl TuiState {
     pub fn new(app: Arc<FoliumApp>, mode: TuiBackendMode) -> Self {
-        let theme = SpotifyTheme::from_env();
+        let theme = ObsidianTheme::from_env();
         let health_cache = app.health();
         let market_date_range = app.market.date_range().unwrap_or((None, None));
         let snapshot_meta = app.snapshot_meta().unwrap_or(SnapshotMeta {
@@ -230,6 +231,10 @@ impl TuiState {
         } else {
             None
         };
+        let mut cmd_spotlight_cache = HashMap::new();
+        if let Some(ref d) = cmd_spotlight {
+            cmd_spotlight_cache.insert(active_ticker.clone(), d.clone());
+        }
         let cmd_spotlight_ksei = ksei_rows.clone();
         let models = app.list_models().unwrap_or_default();
         let portfolio = app.portfolio_summary().ok();
@@ -271,6 +276,7 @@ impl TuiState {
             scan_ksei_rows,
             scan_live_ohlcv: Vec::new(),
             cmd_spotlight,
+            cmd_spotlight_cache,
             cmd_spotlight_ksei,
             inspect_data,
             crosshair_idx: None,
@@ -301,8 +307,23 @@ impl TuiState {
     }
 
     pub fn refresh_health(&mut self) {
+        let prev_model = self.health_cache.prod_model.clone();
+        let prev_contract = self.health_cache.prod_model_contract.clone();
+        let prev_rows = self.health_cache.price_rows;
+        let prev_range = self.market_date_range.clone();
         self.health_cache = self.app.health();
         self.market_date_range = self.app.market.date_range().unwrap_or((None, None));
+        if self.health_cache.prod_model != prev_model
+            || self.health_cache.prod_model_contract != prev_contract
+            || self.health_cache.price_rows != prev_rows
+            || self.market_date_range != prev_range
+        {
+            self.cmd_spotlight_cache.clear();
+        }
+    }
+
+    pub fn clear_cmd_spotlight_cache(&mut self) {
+        self.cmd_spotlight_cache.clear();
     }
 
     pub fn refresh_ticker(&mut self, ticker: String) {
@@ -333,7 +354,14 @@ impl TuiState {
         let sym = entry.symbol.clone();
         self.cmd_spotlight_ksei = self.app.snapshot_ksei(&sym, 12).unwrap_or_default();
         self.cmd_spotlight = if self.live_ticker_set.contains(&sym) {
-            self.app.inspect_ticker(&sym, 60).ok()
+            if let Some(cached) = self.cmd_spotlight_cache.get(&sym) {
+                Some(cached.clone())
+            } else if let Ok(data) = self.app.inspect_ticker(&sym, 60) {
+                self.cmd_spotlight_cache.insert(sym, data.clone());
+                Some(data)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -351,8 +379,7 @@ impl TuiState {
             let sigs = self.filtered_live_signals();
             self.scan_live_ohlcv = sigs
                 .get(self.selected_idx)
-                .and_then(|s| self.app.inspect_ticker(&s.ticker, 60).ok())
-                .map(|d| d.ohlcv)
+                .and_then(|s| self.app.market.load_ohlcv(&s.ticker, Some(60)).ok())
                 .unwrap_or_default();
         }
     }

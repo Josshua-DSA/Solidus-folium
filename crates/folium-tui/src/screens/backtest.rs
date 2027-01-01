@@ -333,7 +333,7 @@ pub fn draw_backtest(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
             if sel.n_trades == 0 {
                 let max_d = state.market_date_range.1.as_deref().unwrap_or("--");
                 let reason = if !sel.notes.trim().is_empty() {
-                    short_str(&sel.notes.replace('—', "-"), v_rect.width.saturating_sub(4) as usize)
+                    short_str(&sel.notes.replace('\u{2014}', "-"), v_rect.width.saturating_sub(4) as usize)
                 } else if sel.track == "research" {
                     format!("0 trades: live DB ends {max_d} before replay")
                 } else {

@@ -639,7 +639,7 @@ pub fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 sec_lines.push(Line::from(vec![
                     Span::styled(format!(" {} ", short_str(&al.severity, 6)), sev_st),
                     Span::styled(
-                        format!(" {}: {}", short_str(&al.code, 10), short_str(&al.message.replace('—', "-"), iw_b.saturating_sub(20).max(8))),
+                        format!(" {}: {}", short_str(&al.code, 10), short_str(&al.message.replace('\u{2014}', "-"), iw_b.saturating_sub(20).max(8))),
                         t.label(),
                     ),
                 ]));

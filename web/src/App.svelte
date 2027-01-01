@@ -103,6 +103,8 @@
 
   // Scanner state
   let scannerMode = $state<ScannerMode>('pit');
+  let scannerLoading = $state(false);
+  let scannerError = $state('');
   let inIdx500 = $state(true);
   let scannerFilter = $state('');
   let pitSortKey = $state<
@@ -122,6 +124,7 @@
   let onnxSortAsc = $state(false);
 
   // Order ticket state (fail-closed)
+  let orderTicker = $state('BBCA.JK');
   let orderSide = $state<Side>('BUY');
   let orderLots = $state(1);
   let orderPrice = $state(9000);
@@ -165,6 +168,8 @@
   let ddChart: IChartApi | null = null;
 
   const currentMacro = $derived(macroRows.length > 0 ? macroRows[macroRows.length - 1] : null);
+  const prodContract = $derived(formatContractBadge(health?.prod_model_contract));
+  const inspectMlContract = $derived(formatContractBadge(inspectData?.ml_contract));
 
   const slicedInspect = $derived.by(() => {
     const bars = inspectData?.ohlcv ?? [];
@@ -357,11 +362,11 @@
       tickers = tList;
       if (!tickers.includes(activeTicker) && tickers.length > 0) {
         activeTicker = tickers[0];
+        orderTicker = tickers[0];
       }
       await Promise.all([
         loadInspect(activeTicker),
         loadPortfolioAndRisk(),
-        loadScannerOnnx(),
         loadArenaAndModels(),
       ]);
     } catch {
@@ -379,10 +384,14 @@
   }
 
   async function loadScannerOnnx() {
+    scannerLoading = true;
+    scannerError = '';
     try {
       onnxSignals = await fetchScannerSignals(60);
-    } catch {
-      // ignore
+    } catch (e) {
+      scannerError = e instanceof Error ? e.message : 'Failed to load Live ONNX signals';
+    } finally {
+      scannerLoading = false;
     }
   }
 
@@ -395,9 +404,11 @@
       ]);
       inspectData = data;
       researchHistory = resRows;
-      const bar = data.ohlcv[data.ohlcv.length - 1];
-      if (bar) orderPrice = Math.round(bar.close);
-      orderPreview = null;
+      if (orderTicker.trim().toUpperCase() === symbol.toUpperCase()) {
+        const bar = data.ohlcv[data.ohlcv.length - 1];
+        if (bar) orderPrice = Math.round(bar.close);
+        orderPreview = null;
+      }
       await tick();
       renderMainChart();
       renderKseiChart();
@@ -498,7 +509,7 @@
     orderMsg = '';
     try {
       const res = await previewOrder({
-        ticker: activeTicker,
+        ticker: orderTicker.trim().toUpperCase(),
         side: orderSide,
         lots: Number(orderLots),
         price_idr: Number(orderPrice),
@@ -507,7 +518,7 @@
       orderPreview = res;
       orderMsg =
         res.verdict === 'APPROVED'
-          ? 'APPROVED — ready to submit'
+          ? 'APPROVED - ready to submit'
           : `REJECTED: ${(res.reasons ?? []).join('; ')}`;
     } catch (e) {
       orderPreview = null;
@@ -522,7 +533,7 @@
     orderBusy = true;
     try {
       const fill = await executeOrder({
-        ticker: activeTicker,
+        ticker: orderTicker.trim().toUpperCase(),
         side: orderSide,
         lots: Number(orderLots),
         price_idr: Number(orderPrice),
@@ -541,7 +552,7 @@
   }
 
   function selectPitRow(row: ScreenerPitRow) {
-    activeTicker = row.symbol;
+    orderTicker = row.symbol;
     orderPrice = Math.round(row.close_idr);
     orderPreview = null;
     if (row.research_model_id) {
@@ -556,7 +567,7 @@
   }
 
   function selectOnnxSignal(sig: ScannerSignal) {
-    activeTicker = sig.ticker;
+    orderTicker = sig.ticker;
     orderPrice = Math.round(sig.price_idr);
     orderSide = sig.signal === 'SELL' ? 'SELL' : 'BUY';
     orderPreview = null;
@@ -588,16 +599,31 @@
     }
   }
 
+  async function refreshAfterModelChange() {
+    const [nextModels, nextHealth, nextArena] = await Promise.all([
+      fetchModels(),
+      fetchHealth().catch(() => health),
+      fetchArena().catch(() => arenaEntries),
+    ]);
+    models = nextModels;
+    health = nextHealth;
+    arenaEntries = nextArena;
+    onnxSignals = [];
+    if (activeView === 'scanner' && scannerMode === 'onnx') {
+      await loadScannerOnnx();
+    }
+  }
+
   async function handlePromoteModel(m: ModelVersion) {
     modelMsg = '';
     modelError = '';
     try {
       const updated = await promoteModel(m.version_id);
       modelMsg = `Promoted ${updated.version_id} to production`;
-      models = await fetchModels();
+      await refreshAfterModelChange();
     } catch (e) {
       if (e instanceof ApiHttpError && e.status === 403) {
-        modelError = `403 FORBIDDEN — ${e.message}`;
+        modelError = `403 FORBIDDEN - ${e.message}`;
       } else {
         modelError = e instanceof Error ? e.message : 'Promote failed';
       }
@@ -610,7 +636,7 @@
     try {
       const updated = await archiveModel(m.version_id);
       modelMsg = `Archived ${updated.version_id}`;
-      models = await fetchModels();
+      await refreshAfterModelChange();
     } catch (e) {
       modelError = e instanceof Error ? e.message : 'Archive failed';
     }
@@ -844,10 +870,40 @@
     } else if (ev.type === 'SyncProgress') {
       liveNotice = `Sync ${ev.payload.ticker} (${ev.payload.done}/${ev.payload.total})`;
     } else if (ev.type === 'PriceTick') {
-      if (ev.payload.ticker === activeTicker) {
+      if (ev.payload.ticker === orderTicker.trim().toUpperCase()) {
         orderPrice = Math.round(ev.payload.price_idr);
       }
     }
+  }
+
+  function formatContractBadge(contract: string | null | undefined): string | null {
+    if (!contract) return null;
+    const c = contract.trim().toLowerCase();
+    if (c === 'v2' || c === '2' || c === 'v2.0.0') return 'v2.0.0';
+    if (c === 'v1' || c === '1' || c === 'v1.0.0') return 'v1.0.0';
+    return contract;
+  }
+
+  function contractBadgeTone(contract: string | null | undefined, solid = false): string {
+    const label = formatContractBadge(contract);
+    if (label === 'v2.0.0') {
+      return solid
+        ? 'bg-[#1DB954] text-black'
+        : 'bg-[#121212] border border-[#1DB954] text-[#1DB954]';
+    }
+    return solid
+      ? 'bg-[#242424] text-[#B3B3B3] border border-[#535353]'
+      : 'bg-[#242424] border border-[#535353] text-[#B3B3B3]';
+  }
+
+  function formatMetaConfidence(val: number | null | undefined): string {
+    if (val === null || val === undefined || !Number.isFinite(val)) return '-';
+    return `${(val * 100).toFixed(1)}%`;
+  }
+
+  function formatUncertainty(val: number | null | undefined): string {
+    if (val === null || val === undefined || !Number.isFinite(val)) return '-';
+    return val.toFixed(3);
   }
 
   function toPct(val: number | null | undefined): number {
@@ -859,12 +915,12 @@
   }
 
   function formatDeltaPct(pct: number | null | undefined, decimals = 2): string {
-    if (pct === null || pct === undefined || !Number.isFinite(pct)) return '—';
+    if (pct === null || pct === undefined || !Number.isFinite(pct)) return '-';
     return `${pct >= 0 ? '+' : ''}${pct.toFixed(decimals)}%`;
   }
 
   function formatIdr(val: number | null | undefined): string {
-    if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+    if (val === null || val === undefined || !Number.isFinite(val)) return '-';
     return `Rp ${val.toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
   }
 
@@ -898,7 +954,6 @@
       });
     } else if (view === 'scanner') {
       loadScreenerData();
-      loadScannerOnnx();
     } else if (view === 'backtest') {
       loadArenaAndModels();
       if (backtest) tick().then(renderBacktestCharts);
@@ -1028,7 +1083,7 @@
           bind:this={searchInput}
           bind:value={tickerSearch}
           placeholder="/ Jump ticker (BBCA)"
-          class="bg-[#121212] border border-[#282828] rounded-[2px] px-2 py-0.5 text-xs text-white placeholder-[#727272] w-36 md:w-44 focus:border-[#535353]"
+          class="bg-[#121212] border border-[#282828] rounded-[2px] px-2 py-0.5 text-xs text-white placeholder-[#9A9A9A] w-36 md:w-44 focus:border-[#535353]"
         />
       </form>
 
@@ -1078,7 +1133,7 @@
           <span class="inline-block w-2 h-2 rounded-full {health.jats_open ? 'bg-[#1DB954]' : 'bg-[#727272]'}"></span>
           {health.jats_label}
         </span>
-        <span class="hidden xl:inline text-[#727272]">{health.clock_wib}</span>
+        <span class="hidden xl:inline text-[#9A9A9A]">{health.clock_wib}</span>
       {/if}
     </div>
   </header>
@@ -1087,11 +1142,27 @@
   <div class="h-[26px] shrink-0 flex items-center justify-between gap-4 px-3 bg-[#121212] border-b border-[#282828] text-[11px] mono overflow-x-auto whitespace-nowrap">
     <div class="flex items-center gap-4">
       {#if currentMacro}
-        <span class="text-[#727272]">
-          USD/IDR <span class="text-[#B3B3B3]">{currentMacro.usdidr_mid?.toFixed(0) ?? '—'}</span>
+        <span class="text-[#9A9A9A]">
+          USD/IDR <span class="text-[#B3B3B3]">{currentMacro.usdidr_mid?.toFixed(0) ?? '-'}</span>
         </span>
         <span class="px-1.5 py-0.5 rounded-[2px] bg-[#E8B84B] text-[#121212] font-semibold">
           REGIME {currentMacro.regime_tag ?? 'NEUTRAL'}
+        </span>
+      {/if}
+      {#if health?.prod_model}
+        <span class="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[2px] bg-[#181818] border border-[#282828] text-[10px]">
+          <span class="text-[#9A9A9A]">PROD</span>
+          <span class="text-white font-semibold">{health.prod_model}</span>
+          {#if prodContract}
+            <span class="px-1 rounded-[2px] font-bold {contractBadgeTone(health.prod_model_contract, true)}">
+              {prodContract}
+            </span>
+          {/if}
+        </span>
+      {:else if health}
+        <span class="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[2px] bg-[#181818] border border-[#282828] text-[10px]">
+          <span class="text-[#9A9A9A]">PROD</span>
+          <span class="text-[#9A9A9A]">NONE</span>
         </span>
       {/if}
       {#each screenerRows.slice(0, 6) as r}
@@ -1140,7 +1211,7 @@
 
               {#if lastBar}
                 <span class="text-[#FFFFFF] font-semibold">{formatIdr(lastBar.close)}</span>
-                <span class="text-[11px] text-[#727272]">O {lastBar.open.toFixed(0)} H {lastBar.high.toFixed(0)} L {lastBar.low.toFixed(0)}</span>
+                <span class="text-[11px] text-[#9A9A9A]">O {lastBar.open.toFixed(0)} H {lastBar.high.toFixed(0)} L {lastBar.low.toFixed(0)}</span>
               {/if}
 
               <span class="text-[11px] text-[#E8B84B]">SMA5</span>
@@ -1148,7 +1219,7 @@
 
               {#if inspectData?.ml_model_id}
                 <span class="px-1.5 py-0.5 text-[10px] rounded-[2px] bg-[#1DB954] text-black font-semibold">
-                  LIVE {inspectData.ml_model_id}
+                  LIVE {inspectData.ml_model_id}{inspectMlContract ? ` · ${inspectMlContract}` : ''}
                 </span>
               {/if}
             </div>
@@ -1168,7 +1239,7 @@
               </div>
 
               <span class="px-1.5 py-0.5 text-[10px] mono rounded-[2px] bg-[#E8B84B] text-[#121212] font-semibold">
-                RESEARCH AS-OF {snapMeta.data_as_of ?? '2026-12-28'}
+                RESEARCH AS-OF {snapMeta.data_as_of ?? 'N/A'}
               </span>
             </div>
           </div>
@@ -1184,7 +1255,7 @@
                   <button
                     class="px-1.5 py-0.5 rounded-[2px] cursor-pointer {kseiMode === 'spread3m'
                       ? 'bg-[#242424] text-[#1DB954] font-semibold'
-                      : 'text-[#727272] hover:text-white'}"
+                      : 'text-[#9A9A9A] hover:text-white'}"
                     onclick={() => switchKseiMode('spread3m')}
                   >
                     Smart vs Retail 3M
@@ -1192,7 +1263,7 @@
                   <button
                     class="px-1.5 py-0.5 rounded-[2px] cursor-pointer {kseiMode === 'flows1m'
                       ? 'bg-[#242424] text-[#1DB954] font-semibold'
-                      : 'text-[#727272] hover:text-white'}"
+                      : 'text-[#9A9A9A] hover:text-white'}"
                     onclick={() => switchKseiMode('flows1m')}
                   >
                     Foreign vs Retail 1M
@@ -1202,7 +1273,7 @@
 
               {#if currentKsei}
                 <div class="flex flex-wrap items-center gap-3 text-[11px]">
-                  <span class="text-[#727272]">PIT {currentKsei.avail_date}</span>
+                  <span class="text-[#9A9A9A]">PIT {currentKsei.avail_date}</span>
                   <span class="text-[#B3B3B3]">FOREIGN {(currentKsei.foreign_pct * 100).toFixed(2)}%</span>
                   <span class="text-[#B3B3B3]">RETAIL {(currentKsei.local_retail_pct * 100).toFixed(2)}%</span>
                   <span class="font-semibold {deltaColor((currentKsei.smart_vs_retail_d3m ?? 0) * 100)}">
@@ -1210,13 +1281,13 @@
                   </span>
                 </div>
               {:else}
-                <span class="text-[#727272]">No KSEI snapshot rows for {activeTicker}</span>
+                <span class="text-[#9A9A9A]">No KSEI snapshot rows for {activeTicker}</span>
               {/if}
             </div>
             {#if inspectData?.ksei_history?.length}
               <div class="h-[112px] w-full" bind:this={kseiContainer}></div>
             {:else}
-              <div class="h-[54px] flex items-center px-3 text-xs mono text-[#727272]">
+              <div class="h-[54px] flex items-center px-3 text-xs mono text-[#9A9A9A]">
                 No KSEI 12M history available for {activeTicker}.
               </div>
             {/if}
@@ -1228,66 +1299,66 @@
           <!-- Technicals Grid -->
           <div class="p-3 border-b border-[#282828]">
             <div class="flex items-center justify-between mb-2">
-              <h2 class="text-[11px] uppercase tracking-wider text-[#727272] font-semibold">Technicals</h2>
-              <span class="text-[10px] mono text-[#727272]">{activeTicker}</span>
+              <h2 class="text-[11px] uppercase tracking-wider text-[#9A9A9A] font-semibold">Technicals</h2>
+              <span class="text-[10px] mono text-[#9A9A9A]">{activeTicker}</span>
             </div>
             {#if inspectData?.technicals}
               <div class="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs mono">
                 <div class="flex justify-between">
-                  <span class="text-[#727272]">RSI 14</span>
+                  <span class="text-[#9A9A9A]">RSI 14</span>
                   <span
                     class={inspectData.technicals.rsi_14 == null
-                      ? 'text-[#727272]'
+                      ? 'text-[#9A9A9A]'
                       : inspectData.technicals.rsi_14 >= 70
                         ? 'text-[#E22134]'
                         : inspectData.technicals.rsi_14 <= 30
                           ? 'text-[#1DB954]'
                           : 'text-white'}
                   >
-                    {inspectData.technicals.rsi_14?.toFixed(1) ?? '—'}
+                    {inspectData.technicals.rsi_14?.toFixed(1) ?? '-'}
                   </span>
                 </div>
                 <div class="flex justify-between">
-                  <span class="text-[#727272]">Vol 20D</span>
+                  <span class="text-[#9A9A9A]">Vol 20D</span>
                   <span class="text-[#B3B3B3]">
                     {inspectData.technicals.vol_20d_ann != null
                       ? `${inspectData.technicals.vol_20d_ann.toFixed(1)}%`
-                      : '—'}
+                      : '-'}
                   </span>
                 </div>
                 <div class="flex justify-between">
-                  <span class="text-[#727272]">MACD</span>
-                  <span class="text-[#B3B3B3]">{inspectData.technicals.macd?.toFixed(1) ?? '—'}</span>
+                  <span class="text-[#9A9A9A]">MACD</span>
+                  <span class="text-[#B3B3B3]">{inspectData.technicals.macd?.toFixed(1) ?? '-'}</span>
                 </div>
                 <div class="flex justify-between">
-                  <span class="text-[#727272]">MACD Sig</span>
-                  <span class="text-[#B3B3B3]">{inspectData.technicals.macd_signal?.toFixed(1) ?? '—'}</span>
+                  <span class="text-[#9A9A9A]">MACD Sig</span>
+                  <span class="text-[#B3B3B3]">{inspectData.technicals.macd_signal?.toFixed(1) ?? '-'}</span>
                 </div>
                 <div class="flex justify-between">
-                  <span class="text-[#727272]">MACD Hist</span>
+                  <span class="text-[#9A9A9A]">MACD Hist</span>
                   <span class={deltaColor(inspectData.technicals.macd_hist ?? 0)}>
-                    {inspectData.technicals.macd_hist?.toFixed(1) ?? '—'}
+                    {inspectData.technicals.macd_hist?.toFixed(1) ?? '-'}
                   </span>
                 </div>
                 <div class="flex justify-between">
-                  <span class="text-[#727272]">ATR 14</span>
-                  <span class="text-[#B3B3B3]">{inspectData.technicals.atr_14?.toFixed(0) ?? '—'}</span>
+                  <span class="text-[#9A9A9A]">ATR 14</span>
+                  <span class="text-[#B3B3B3]">{inspectData.technicals.atr_14?.toFixed(0) ?? '-'}</span>
                 </div>
                 <div class="flex justify-between">
                   <span class="text-[#E8B84B]">SMA 5</span>
-                  <span class="text-white">{inspectData.technicals.sma_5?.toFixed(0) ?? '—'}</span>
+                  <span class="text-white">{inspectData.technicals.sma_5?.toFixed(0) ?? '-'}</span>
                 </div>
                 <div class="flex justify-between">
                   <span class="text-[#B3B3B3]">SMA 20</span>
-                  <span class="text-white">{inspectData.technicals.sma_20?.toFixed(0) ?? '—'}</span>
+                  <span class="text-white">{inspectData.technicals.sma_20?.toFixed(0) ?? '-'}</span>
                 </div>
                 <div class="flex justify-between">
-                  <span class="text-[#727272]">BB Upper</span>
-                  <span class="text-[#B3B3B3]">{inspectData.technicals.bb_upper?.toFixed(0) ?? '—'}</span>
+                  <span class="text-[#9A9A9A]">BB Upper</span>
+                  <span class="text-[#B3B3B3]">{inspectData.technicals.bb_upper?.toFixed(0) ?? '-'}</span>
                 </div>
                 <div class="flex justify-between">
-                  <span class="text-[#727272]">BB Lower</span>
-                  <span class="text-[#B3B3B3]">{inspectData.technicals.bb_lower?.toFixed(0) ?? '—'}</span>
+                  <span class="text-[#9A9A9A]">BB Lower</span>
+                  <span class="text-[#B3B3B3]">{inspectData.technicals.bb_lower?.toFixed(0) ?? '-'}</span>
                 </div>
               </div>
             {/if}
@@ -1295,9 +1366,18 @@
 
           <!-- ONNX Probability Bars -->
           <div class="p-3 border-b border-[#282828]">
-            <div class="flex items-center justify-between mb-2">
-              <h2 class="text-[11px] uppercase tracking-wider text-[#727272] font-semibold">Production ONNX (5D)</h2>
-              <span class="text-[10px] mono text-[#1DB954]">{inspectData?.ml_model_id ?? 'NONE'}</span>
+            <div class="flex items-center justify-between gap-2 mb-2">
+              <h2 class="text-[11px] uppercase tracking-wider text-[#9A9A9A] font-semibold shrink-0">Production ONNX (5D)</h2>
+              <div class="flex items-center gap-1.5 min-w-0">
+                {#if inspectMlContract}
+                  <span class="px-1 py-0.5 text-[10px] mono font-semibold rounded-[2px] shrink-0 {contractBadgeTone(inspectData?.ml_contract)}">
+                    {inspectMlContract}
+                  </span>
+                {/if}
+                <span class="text-[10px] mono text-[#1DB954] truncate" title={inspectData?.ml_model_id ?? 'NONE'}>
+                  {inspectData?.ml_model_id ?? 'NONE'}
+                </span>
+              </div>
             </div>
             {#if inspectData?.ml_probs}
               <div class="space-y-2 text-xs mono">
@@ -1328,16 +1408,28 @@
                     <div class="h-full bg-[#E22134]" style="width: {(inspectData.ml_probs[0] * 100).toFixed(1)}%"></div>
                   </div>
                 </div>
+                {#if inspectData.ml_meta_confidence != null || inspectData.ml_uncertainty != null}
+                  <div class="grid grid-cols-2 gap-2 pt-2 border-t border-[#242424]">
+                    <div class="bg-[#121212] border border-[#282828] px-2 py-1 rounded-[2px]">
+                      <div class="text-[10px] text-[#9A9A9A]">MC%</div>
+                      <div class="text-white font-semibold">{formatMetaConfidence(inspectData.ml_meta_confidence)}</div>
+                    </div>
+                    <div class="bg-[#121212] border border-[#282828] px-2 py-1 rounded-[2px]">
+                      <div class="text-[10px] text-[#9A9A9A]">Unc</div>
+                      <div class="text-[#B3B3B3] font-semibold">{formatUncertainty(inspectData.ml_uncertainty)}</div>
+                    </div>
+                  </div>
+                {/if}
               </div>
             {:else}
-              <p class="text-xs text-[#727272] mono">No verified production ONNX artifact loaded.</p>
+              <p class="text-xs text-[#9A9A9A] mono">No verified production ONNX artifact loaded.</p>
             {/if}
           </div>
 
           <!-- Research Attribution Card -->
           <div class="p-3 border-b border-[#282828]">
             <div class="flex items-center justify-between mb-2">
-              <h2 class="text-[11px] uppercase tracking-wider text-[#727272] font-semibold">Research Attribution</h2>
+              <h2 class="text-[11px] uppercase tracking-wider text-[#9A9A9A] font-semibold">Research Attribution</h2>
               {#if activeResearch}
                 <span class="px-1.5 py-0.5 text-[10px] mono font-bold rounded-[2px] bg-[#E8B84B] text-[#121212]">
                   RESEARCH ONLY
@@ -1347,17 +1439,17 @@
             {#if activeResearch}
               <div class="p-2.5 bg-[#121212] border border-[#282828] rounded-[2px] text-xs mono space-y-2">
                 <div class="flex justify-between">
-                  <span class="text-[#727272]">Model</span>
+                  <span class="text-[#9A9A9A]">Model</span>
                   <span class="text-white truncate max-w-[160px]" title={activeResearch.model_id}>{activeResearch.model_id}</span>
                 </div>
                 <div class="flex justify-between">
-                  <span class="text-[#727272]">Alpha Z</span>
+                  <span class="text-[#9A9A9A]">Alpha Z</span>
                   <span class={deltaColor(activeResearch.alpha_z ?? 0)}>
-                    {activeResearch.alpha_z != null ? activeResearch.alpha_z.toFixed(2) : '—'}
+                    {activeResearch.alpha_z != null ? activeResearch.alpha_z.toFixed(2) : '-'}
                   </span>
                 </div>
                 <div class="flex justify-between items-center">
-                  <span class="text-[#727272]">Confidence</span>
+                  <span class="text-[#9A9A9A]">Confidence</span>
                   <div class="flex items-center gap-1">
                     {#each [1, 2, 3, 4, 5] as pip}
                       <span
@@ -1371,7 +1463,7 @@
                 </div>
                 {#if parsedTopDrivers.length > 0}
                   <div class="pt-1 border-t border-[#242424]">
-                    <div class="text-[10px] text-[#727272] mb-1">TOP DRIVERS</div>
+                    <div class="text-[10px] text-[#9A9A9A] mb-1">TOP DRIVERS</div>
                     <div class="flex flex-wrap gap-1">
                       {#each parsedTopDrivers as drv}
                         <span class="px-1.5 py-0.5 text-[10px] rounded-[2px] bg-[#242424] text-[#B3B3B3] border border-[#282828]">
@@ -1383,35 +1475,35 @@
                 {/if}
               </div>
             {:else}
-              <p class="text-xs text-[#727272] mono">No research signal row for {activeTicker}.</p>
+              <p class="text-xs text-[#9A9A9A] mono">No research signal row for {activeTicker}.</p>
             {/if}
           </div>
 
           <!-- Fundamentals & Watchlist -->
           <div class="p-3 border-b border-[#282828]">
-            <h2 class="text-[11px] uppercase tracking-wider text-[#727272] font-semibold mb-2">Fundamentals</h2>
+            <h2 class="text-[11px] uppercase tracking-wider text-[#9A9A9A] font-semibold mb-2">Fundamentals</h2>
             {#if inspectData?.fundamentals}
               <div class="grid grid-cols-2 gap-y-1 text-xs mono">
-                <span class="text-[#727272]">Sector</span>
+                <span class="text-[#9A9A9A]">Sector</span>
                 <span class="text-right text-white">{inspectData.fundamentals.sector ?? 'Unclassified'}</span>
-                <span class="text-[#727272]">P/E</span>
-                <span class="text-right text-[#B3B3B3]">{inspectData.fundamentals.pe?.toFixed(1) ?? '—'}x</span>
-                <span class="text-[#727272]">P/B</span>
-                <span class="text-right text-[#B3B3B3]">{inspectData.fundamentals.pb?.toFixed(1) ?? '—'}x</span>
-                <span class="text-[#727272]">ROE</span>
+                <span class="text-[#9A9A9A]">P/E</span>
+                <span class="text-right text-[#B3B3B3]">{inspectData.fundamentals.pe?.toFixed(1) ?? '-'}x</span>
+                <span class="text-[#9A9A9A]">P/B</span>
+                <span class="text-right text-[#B3B3B3]">{inspectData.fundamentals.pb?.toFixed(1) ?? '-'}x</span>
+                <span class="text-[#9A9A9A]">ROE</span>
                 <span class="text-right text-[#1DB954]">
-                  {inspectData.fundamentals.roe != null ? `${(inspectData.fundamentals.roe * 100).toFixed(1)}%` : '—'}
+                  {inspectData.fundamentals.roe != null ? `${(inspectData.fundamentals.roe * 100).toFixed(1)}%` : '-'}
                 </span>
-                <span class="text-[#727272]">D/E</span>
-                <span class="text-right text-[#B3B3B3]">{inspectData.fundamentals.der?.toFixed(2) ?? '—'}</span>
+                <span class="text-[#9A9A9A]">D/E</span>
+                <span class="text-right text-[#B3B3B3]">{inspectData.fundamentals.der?.toFixed(2) ?? '-'}</span>
               </div>
             {:else}
-              <p class="text-xs text-[#727272] mono">No local fundamentals row.</p>
+              <p class="text-xs text-[#9A9A9A] mono">No local fundamentals row.</p>
             {/if}
           </div>
 
           <div class="p-3 flex-1 min-h-[160px] flex flex-col">
-            <h2 class="text-[11px] uppercase tracking-wider text-[#727272] font-semibold mb-2">Watchlist</h2>
+            <h2 class="text-[11px] uppercase tracking-wider text-[#9A9A9A] font-semibold mb-2">Watchlist</h2>
             <div class="space-y-1 max-h-48 overflow-y-auto mono text-xs">
               {#each tickers.slice(0, 30) as tk}
                 <button
@@ -1424,7 +1516,7 @@
                 </button>
               {/each}
             </div>
-            <p class="text-[11px] text-[#727272] border-t border-[#282828] pt-2 mt-auto">
+            <p class="text-[11px] text-[#9A9A9A] border-t border-[#282828] pt-2 mt-auto">
               Simulasi sudut pandang. Bukan nasihat investasi.
             </p>
           </div>
@@ -1437,31 +1529,31 @@
         <div class="shrink-0 bg-[#181818] border-b border-[#282828] px-3 py-2">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
             <div class="flex items-center gap-2 mono text-xs">
-              <span class="text-[11px] uppercase tracking-wider text-[#727272] font-semibold">Macro Regime (6-Factor PIT)</span>
+              <span class="text-[11px] uppercase tracking-wider text-[#9A9A9A] font-semibold">Macro Regime (6-Factor PIT)</span>
               {#if currentMacro}
                 <span class="px-1.5 py-0.5 text-[10px] font-bold rounded-[2px] bg-[#E8B84B] text-[#121212]">
                   {currentMacro.regime_tag ?? 'NEUTRAL'}
                 </span>
-                <span class="text-[10px] text-[#727272]">avail {currentMacro.avail_date}</span>
+                <span class="text-[10px] text-[#9A9A9A]">avail {currentMacro.avail_date}</span>
               {/if}
             </div>
             <span class="px-1.5 py-0.5 text-[10px] mono rounded-[2px] bg-[#E8B84B] text-[#121212] font-semibold">
-              RESEARCH AS-OF {snapMeta.data_as_of ?? '2026-12-28'}
+              RESEARCH AS-OF {snapMeta.data_as_of ?? 'N/A'}
             </span>
           </div>
 
           <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 mono text-xs">
             <div class="bg-[#121212] border border-[#282828] px-2.5 py-1.5 rounded-[2px]">
-              <div class="text-[10px] text-[#727272]">1. USD/IDR</div>
+              <div class="text-[10px] text-[#9A9A9A]">1. USD/IDR</div>
               <div class="text-white font-semibold">
-                {currentMacro?.usdidr_mid?.toFixed(0) ?? '—'}
+                {currentMacro?.usdidr_mid?.toFixed(0) ?? '-'}
                 <span class="text-[10px] ml-1 {deltaColor(-(currentMacro?.usdidr_ret_20d ?? 0) * 100)}">
                   {formatDeltaPct(currentMacro?.usdidr_ret_20d != null ? currentMacro.usdidr_ret_20d * 100 : null, 1)}
                 </span>
               </div>
             </div>
             <div class="bg-[#121212] border border-[#282828] px-2.5 py-1.5 rounded-[2px]">
-              <div class="text-[10px] text-[#727272]">2. EIDO Ret / Flow</div>
+              <div class="text-[10px] text-[#9A9A9A]">2. EIDO Ret / Flow</div>
               <div class="font-semibold {deltaColor((currentMacro?.eido_ret_20d ?? 0) * 100)}">
                 {formatDeltaPct(currentMacro?.eido_ret_20d != null ? currentMacro.eido_ret_20d * 100 : null, 1)}
                 <span class="text-[10px] text-[#B3B3B3] ml-1">
@@ -1470,25 +1562,25 @@
               </div>
             </div>
             <div class="bg-[#121212] border border-[#282828] px-2.5 py-1.5 rounded-[2px]">
-              <div class="text-[10px] text-[#727272]">3. IDX ETF Flow</div>
+              <div class="text-[10px] text-[#9A9A9A]">3. IDX ETF Flow</div>
               <div class="font-semibold {deltaColor((currentMacro?.idx_etf_flow_pct_20d ?? 0) * 100)}">
                 {formatDeltaPct(currentMacro?.idx_etf_flow_pct_20d != null ? currentMacro.idx_etf_flow_pct_20d * 100 : null, 2)}
               </div>
             </div>
             <div class="bg-[#121212] border border-[#282828] px-2.5 py-1.5 rounded-[2px]">
-              <div class="text-[10px] text-[#727272]">4. Brent 20D</div>
+              <div class="text-[10px] text-[#9A9A9A]">4. Brent 20D</div>
               <div class="font-semibold {deltaColor((currentMacro?.brent_ret_20d ?? 0) * 100)}">
                 {formatDeltaPct(currentMacro?.brent_ret_20d != null ? currentMacro.brent_ret_20d * 100 : null, 1)}
               </div>
             </div>
             <div class="bg-[#121212] border border-[#282828] px-2.5 py-1.5 rounded-[2px]">
-              <div class="text-[10px] text-[#727272]">5. Gold 20D</div>
+              <div class="text-[10px] text-[#9A9A9A]">5. Gold 20D</div>
               <div class="font-semibold {deltaColor((currentMacro?.gld_ret_20d ?? 0) * 100)}">
                 {formatDeltaPct(currentMacro?.gld_ret_20d != null ? currentMacro.gld_ret_20d * 100 : null, 1)}
               </div>
             </div>
             <div class="bg-[#121212] border border-[#282828] px-2.5 py-1.5 rounded-[2px]">
-              <div class="text-[10px] text-[#727272]">6. PIHPS Food MoM</div>
+              <div class="text-[10px] text-[#9A9A9A]">6. PIHPS Food MoM</div>
               <div class="font-semibold {deltaColor(-(currentMacro?.pihps_trad_mom_21d ?? 0) * 100)}">
                 {formatDeltaPct(currentMacro?.pihps_trad_mom_21d != null ? currentMacro.pihps_trad_mom_21d * 100 : null, 2)}
               </div>
@@ -1516,7 +1608,9 @@
                       : 'text-[#B3B3B3] hover:text-white'}"
                     onclick={() => {
                       scannerMode = 'onnx';
-                      loadScannerOnnx();
+                      if (onnxSignals.length === 0 && !scannerLoading) {
+                        loadScannerOnnx();
+                      }
                     }}
                   >
                     Live ONNX
@@ -1533,20 +1627,40 @@
                   >
                     {inIdx500 ? 'IDX500 ONLY' : 'ALL IDX'}
                   </button>
+                {:else}
+                  <button
+                    class="px-2 py-0.5 text-[11px] mono rounded-[2px] border border-[#535353] cursor-pointer text-[#B3B3B3] hover:text-white disabled:opacity-50"
+                    disabled={scannerLoading}
+                    onclick={loadScannerOnnx}
+                  >
+                    {scannerLoading ? 'Loading...' : 'Refresh'}
+                  </button>
                 {/if}
               </div>
 
               <input
                 bind:value={scannerFilter}
                 placeholder="Filter ticker / sector…"
-                class="bg-[#121212] border border-[#282828] rounded-[2px] px-2 py-1 text-xs mono text-white placeholder-[#727272] w-44"
+                class="bg-[#121212] border border-[#282828] rounded-[2px] px-2 py-1 text-xs mono text-white placeholder-[#9A9A9A] w-44"
               />
             </div>
+
+            {#if scannerMode === 'onnx' && scannerError}
+              <div class="mx-3 mt-2 p-2 bg-[#121212] border border-[#E22134] rounded-[2px] text-xs mono text-[#E22134] flex items-center justify-between gap-2">
+                <span>ONNX scan error: {scannerError}</span>
+                <button
+                  class="px-2 py-0.5 text-[10px] rounded-[2px] border border-[#E22134] text-[#E22134] hover:bg-[#242424] cursor-pointer shrink-0"
+                  onclick={loadScannerOnnx}
+                >
+                  Retry
+                </button>
+              </div>
+            {/if}
 
             <div class="flex-1 overflow-y-auto">
               {#if scannerMode === 'pit'}
                 <table class="w-full text-xs mono border-collapse">
-                  <thead class="sticky top-0 bg-[#181818] border-b border-[#282828] text-[#727272]">
+                  <thead class="sticky top-0 bg-[#181818] border-b border-[#282828] text-[#9A9A9A]">
                     <tr>
                       <th class="text-left px-3 py-2">
                         <button class="cursor-pointer hover:text-white" onclick={() => togglePitSort('symbol')}>Ticker</button>
@@ -1578,7 +1692,7 @@
                   <tbody>
                     {#each filteredPitRows as r, idx}
                       <tr
-                        class="border-b border-[#282828] {activeTicker === r.symbol
+                        class="border-b border-[#282828] {orderTicker.trim().toUpperCase() === r.symbol.toUpperCase()
                           ? 'bg-[#242424] border-l-2 border-l-[#1DB954]'
                           : idx % 2 === 0
                             ? 'bg-[#181818]'
@@ -1593,7 +1707,7 @@
                               {r.symbol}
                             </button>
                             <button
-                              class="text-[10px] text-[#727272] hover:text-white cursor-pointer"
+                              class="text-[10px] text-[#9A9A9A] hover:text-white cursor-pointer"
                               onclick={() => {
                                 switchView('inspect');
                                 loadInspect(r.symbol);
@@ -1605,21 +1719,21 @@
                           </div>
                         </td>
                         <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{r.close_idr?.toFixed(0)}</td>
-                        <td class="px-2 py-1.5 text-right text-[#1DB954]">{r.factor_rank_pct?.toFixed(1) ?? '—'}</td>
+                        <td class="px-2 py-1.5 text-right text-[#1DB954]">{r.factor_rank_pct?.toFixed(1) ?? '-'}</td>
                         <td class="px-2 py-1.5 text-right text-[#B3B3B3]">
-                          {r.roe_ann != null ? `${(r.roe_ann * 100).toFixed(1)}%` : '—'}
+                          {r.roe_ann != null ? `${(r.roe_ann * 100).toFixed(1)}%` : '-'}
                         </td>
                         <td class="px-2 py-1.5 text-right text-[#B3B3B3]">
-                          {r.rev_yoy != null ? `${(r.rev_yoy * 100).toFixed(1)}%` : '—'}
+                          {r.rev_yoy != null ? `${(r.rev_yoy * 100).toFixed(1)}%` : '-'}
                         </td>
                         <td class="px-2 py-1.5 text-right {deltaColor(toPct(r.smart_vs_retail_d3m))}">
-                          {r.smart_vs_retail_d3m != null ? formatDeltaPct(toPct(r.smart_vs_retail_d3m), 2) : '—'}
+                          {r.smart_vs_retail_d3m != null ? formatDeltaPct(toPct(r.smart_vs_retail_d3m), 2) : '-'}
                         </td>
                         <td class="px-2 py-1.5 text-right text-[#B3B3B3]">
-                          {r.earnings_yield_pit != null ? `${(r.earnings_yield_pit * 100).toFixed(1)}%` : '—'}
+                          {r.earnings_yield_pit != null ? `${(r.earnings_yield_pit * 100).toFixed(1)}%` : '-'}
                         </td>
                         <td class="px-2 py-1.5 text-right {deltaColor(r.alpha_z ?? 0)}">
-                          {r.alpha_z != null ? r.alpha_z.toFixed(2) : '—'}
+                          {r.alpha_z != null ? r.alpha_z.toFixed(2) : '-'}
                         </td>
                         <td class="px-3 py-1.5 whitespace-nowrap">
                           {#if r.ey_quarantined}<span class="px-1 mr-1 rounded-[2px] bg-[#E22134] text-white text-[10px] font-semibold">EY!</span>{/if}
@@ -1628,7 +1742,7 @@
                           {#if r.avail_source === 'statutory_lag'}<span class="px-1 mr-1 rounded-[2px] bg-[#282828] text-[#B3B3B3] text-[10px]">ST</span>{/if}
                           {#if r.research_model_id}<span class="px-1 rounded-[2px] bg-[#E8B84B] text-[#121212] text-[10px] font-semibold">RES</span>{/if}
                           {#if !r.ey_quarantined && !r.revenue_quarantined && !r.currency_switched && r.avail_source !== 'statutory_lag' && !r.research_model_id}
-                            <span class="text-[#727272]">—</span>
+                            <span class="text-[#9A9A9A]">-</span>
                           {/if}
                         </td>
                       </tr>
@@ -1637,7 +1751,7 @@
                 </table>
               {:else}
                 <table class="w-full text-xs mono border-collapse">
-                  <thead class="sticky top-0 bg-[#181818] border-b border-[#282828] text-[#727272]">
+                  <thead class="sticky top-0 bg-[#181818] border-b border-[#282828] text-[#9A9A9A]">
                     <tr>
                       <th class="text-left px-3 py-2">
                         <button class="cursor-pointer hover:text-white" onclick={() => toggleOnnxSort('ticker')}>Ticker</button>
@@ -1654,6 +1768,8 @@
                       <th class="text-right px-2 py-2">
                         <button class="cursor-pointer hover:text-white" onclick={() => toggleOnnxSort('p_profit')}>P(Profit)</button>
                       </th>
+                      <th class="text-right px-2 py-2">MC%</th>
+                      <th class="text-right px-2 py-2">Unc</th>
                       <th class="text-right px-2 py-2">SL</th>
                       <th class="text-right px-2 py-2">TP</th>
                       <th class="text-left px-3 py-2">
@@ -1664,7 +1780,7 @@
                   <tbody>
                     {#each filteredOnnxSignals as s, idx}
                       <tr
-                        class="border-b border-[#282828] {activeTicker === s.ticker
+                        class="border-b border-[#282828] {orderTicker.trim().toUpperCase() === s.ticker.toUpperCase()
                           ? 'bg-[#242424] border-l-2 border-l-[#1DB954]'
                           : idx % 2 === 0
                             ? 'bg-[#181818]'
@@ -1684,25 +1800,40 @@
                         <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{s.price_idr.toFixed(0)}</td>
                         <td class="px-2 py-1.5 text-right text-white">{s.score_pct.toFixed(1)}%</td>
                         <td class="px-2 py-1.5 text-right text-[#1DB954]">
-                          {s.p_profit != null ? `${(s.p_profit * 100).toFixed(1)}%` : '—'}
+                          {s.p_profit != null ? `${(s.p_profit * 100).toFixed(1)}%` : '-'}
                         </td>
+                        <td class="px-2 py-1.5 text-right text-white">{formatMetaConfidence(s.meta_confidence)}</td>
+                        <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{formatUncertainty(s.uncertainty)}</td>
                         <td class="px-2 py-1.5 text-right text-[#E22134]">{s.stop_loss_idr.toFixed(0)}</td>
                         <td class="px-2 py-1.5 text-right text-[#1DB954]">{s.take_profit_idr.toFixed(0)}</td>
-                        <td class="px-3 py-1.5">
-                          <span
-                            class="px-1.5 py-0.5 text-[10px] rounded-[2px] font-semibold {s.track === 'production'
-                              ? 'bg-[#1DB954] text-black'
-                              : s.track.includes('research')
-                                ? 'bg-[#E8B84B] text-[#121212]'
-                                : 'bg-[#282828] text-[#B3B3B3]'}"
-                          >
-                            {s.track.toUpperCase()}
-                          </span>
+                        <td class="px-3 py-1.5 whitespace-nowrap">
+                          <div class="inline-flex items-center gap-1">
+                            <span
+                              class="px-1.5 py-0.5 text-[10px] rounded-[2px] font-semibold {s.track === 'production'
+                                ? 'bg-[#1DB954] text-black'
+                                : s.track.includes('research')
+                                  ? 'bg-[#E8B84B] text-[#121212]'
+                                  : 'bg-[#282828] text-[#B3B3B3]'}"
+                            >
+                              {s.track.toUpperCase()}
+                            </span>
+                            {#if formatContractBadge(s.model_contract)}
+                              <span class="px-1 py-0.5 text-[10px] rounded-[2px] font-semibold {contractBadgeTone(s.model_contract)}">
+                                {formatContractBadge(s.model_contract)}
+                              </span>
+                            {/if}
+                          </div>
                         </td>
                       </tr>
                     {:else}
                       <tr>
-                        <td colspan="8" class="px-3 py-4 text-[#727272]">No live signals (authenticate via `folium ui` or check OHLCV bars).</td>
+                        <td colspan="10" class="px-3 py-4 text-[#9A9A9A]">
+                          {scannerLoading
+                            ? 'Loading Live ONNX signals...'
+                            : scannerError
+                              ? 'Failed to load Live ONNX signals. Retry above.'
+                              : 'No live signals (authenticate via `folium ui` or check OHLCV bars).'}
+                        </td>
                       </tr>
                     {/each}
                   </tbody>
@@ -1755,7 +1886,7 @@
             <label class="text-xs text-[#B3B3B3] block">
               Ticker
               <input
-                bind:value={activeTicker}
+                bind:value={orderTicker}
                 oninput={() => {
                   orderPreview = null;
                   orderLockedResearch = false;
@@ -1789,7 +1920,7 @@
 
             {#if orderModelId}
               <div class="flex items-center justify-between text-[11px] mono px-2 py-1 bg-[#121212] border border-[#282828] rounded-[2px]">
-                <span class="text-[#727272]">Model Attribution</span>
+                <span class="text-[#9A9A9A]">Model Attribution</span>
                 <span class={orderLockedResearch ? 'text-[#E8B84B]' : 'text-[#1DB954]'}>{orderModelId}</span>
               </div>
             {/if}
@@ -1805,7 +1936,7 @@
             {#if orderPreview}
               <div class="p-3 bg-[#121212] border border-[#282828] rounded-[2px] text-xs mono space-y-1">
                 <div class="flex justify-between">
-                  <span class="text-[#727272]">Verdict</span>
+                  <span class="text-[#9A9A9A]">Verdict</span>
                   <span class={orderPreview.verdict === 'APPROVED' ? 'text-[#1DB954] font-bold' : 'text-[#E22134] font-bold'}>
                     {orderPreview.verdict}
                   </span>
@@ -1822,7 +1953,7 @@
                   <span>
                     {orderPreview.portfolio_var_95_pct != null
                       ? `${orderPreview.portfolio_var_95_pct.toFixed(2)}%`
-                      : '—'}
+                      : '-'}
                   </span>
                 </div>
               </div>
@@ -1842,11 +1973,11 @@
                 : riskStatus?.kill_switch_active
                   ? 'Kill-Switch Active'
                   : wsStatus !== 'connected'
-                    ? 'WS Disconnected — Locked'
+                    ? 'WS Disconnected - Locked'
                     : 'Submit Order'}
             </button>
 
-            <p class="text-[11px] text-[#727272] mt-auto border-t border-[#282828] pt-2">
+            <p class="text-[11px] text-[#9A9A9A] mt-auto border-t border-[#282828] pt-2">
               Simulasi sudut pandang. Bukan nasihat investasi.
             </p>
           </aside>
@@ -1859,11 +1990,11 @@
         <div class="bg-[#181818] border border-[#282828] rounded-[2px]">
           <div class="px-3 py-2 border-b border-[#282828] flex items-center justify-between">
             <h2 class="text-xs font-semibold uppercase tracking-wider text-white">Walk-Forward Arena</h2>
-            <span class="text-[11px] mono text-[#727272]">Single-slippage IDX costs · Real OOS / OHLCV replay</span>
+            <span class="text-[11px] mono text-[#9A9A9A]">Single-slippage IDX costs · Real OOS / OHLCV replay</span>
           </div>
           <div class="overflow-x-auto">
             <table class="w-full text-xs mono border-collapse">
-              <thead class="text-[#727272] border-b border-[#282828]">
+              <thead class="text-[#9A9A9A] border-b border-[#282828]">
                 <tr>
                   <th class="text-left px-3 py-2">Strategy</th>
                   <th class="text-left px-2 py-2">Track</th>
@@ -1894,7 +2025,7 @@
                         {a.track.toUpperCase()}
                       </span>
                     </td>
-                    <td class="px-2 py-1.5 text-right {a.available ? deltaColor(a.total_return_pct) : 'text-[#727272]'}">
+                    <td class="px-2 py-1.5 text-right {a.available ? deltaColor(a.total_return_pct) : 'text-[#9A9A9A]'}">
                       {a.available ? `${a.total_return_pct.toFixed(2)}%` : '-'}
                     </td>
                     <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? `${a.cagr_pct.toFixed(2)}%` : '-'}</td>
@@ -1904,7 +2035,7 @@
                     <td class="px-2 py-1.5 text-right text-[#E22134]">{a.available ? `${a.max_drawdown_pct.toFixed(2)}%` : '-'}</td>
                     <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? `${a.win_rate.toFixed(1)}%` : '-'}</td>
                     <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{a.available ? a.n_trades : '-'}</td>
-                    <td class="px-2 py-1.5 text-[#727272] max-w-[220px] truncate" title={a.notes}>{a.notes}</td>
+                    <td class="px-2 py-1.5 text-[#9A9A9A] max-w-[220px] truncate" title={a.notes}>{a.notes}</td>
                     <td class="px-3 py-1.5 text-right">
                       <button
                         disabled={!a.available}
@@ -1920,7 +2051,7 @@
                   </tr>
                 {:else}
                   <tr>
-                    <td colspan="12" class="px-3 py-3 text-[#727272]">Arena entries unavailable (check session authentication).</td>
+                    <td colspan="12" class="px-3 py-3 text-[#9A9A9A]">Arena entries unavailable (check session authentication).</td>
                   </tr>
                 {/each}
               </tbody>
@@ -1996,9 +2127,10 @@
               ['DSR', backtest.metrics.deflated_sharpe != null ? `${(backtest.metrics.deflated_sharpe * 100).toFixed(0)}%` : '-'],
               ['Win Rate', `${backtest.metrics.win_rate_pct.toFixed(1)}%`],
               ['Trades', `${backtest.metrics.n_trades}`],
+              ['Gated', `${(backtest.metrics.blocked_illiquid ?? 0) + (backtest.metrics.blocked_ara_arb ?? 0)}`],
             ] as [k, v]}
               <div class="bg-[#181818] border border-[#282828] p-2.5 rounded-[2px]">
-                <div class="text-[10px] text-[#727272]">{k}</div>
+                <div class="text-[10px] text-[#9A9A9A]">{k}</div>
                 <div class="text-sm font-semibold text-white truncate" title={v}>{v}</div>
               </div>
             {/each}
@@ -2008,7 +2140,7 @@
             <div class="bg-[#181818] border border-[#282828] p-2 rounded-[2px]">
               <div class="flex justify-between items-center px-1 pb-1 text-[11px] mono">
                 <span class="text-[#B3B3B3]">Equity vs Benchmark (IDR)</span>
-                <span class="text-[#727272]">Green: Strategy · Dashed: Benchmark</span>
+                <span class="text-[#9A9A9A]">Green: Strategy · Dashed: Benchmark</span>
               </div>
               <div bind:this={eqContainer}></div>
             </div>
@@ -2025,7 +2157,7 @@
             </div>
             <div class="overflow-x-auto">
               <table class="w-full text-xs mono border-collapse">
-                <thead class="text-[#727272] border-b border-[#282828]">
+                <thead class="text-[#9A9A9A] border-b border-[#282828]">
                   <tr>
                     <th class="text-left px-3 py-1.5">Fold</th>
                     <th class="text-left px-2 py-1.5">Start</th>
@@ -2064,7 +2196,7 @@
             </div>
             <div class="max-h-64 overflow-y-auto">
               <table class="w-full text-xs mono border-collapse">
-                <thead class="sticky top-0 bg-[#181818] text-[#727272] border-b border-[#282828]">
+                <thead class="sticky top-0 bg-[#181818] text-[#9A9A9A] border-b border-[#282828]">
                   <tr>
                     <th class="text-left px-3 py-1.5">Date</th>
                     <th class="text-left px-2 py-1.5">Ticker</th>
@@ -2077,24 +2209,24 @@
                 <tbody>
                   {#each backtest.trades.slice(0, 200) as tr}
                     <tr class="border-b border-[#282828]">
-                      <td class="px-3 py-1 text-[#727272]">{tr.date}</td>
+                      <td class="px-3 py-1 text-[#9A9A9A]">{tr.date}</td>
                       <td class="px-2 py-1 text-white font-semibold">{tr.ticker}</td>
                       <td class="px-2 py-1 {tr.side === 'BUY' ? 'text-[#1DB954]' : 'text-[#E22134]'}">{tr.side}</td>
                       <td class="px-2 py-1 text-right text-[#B3B3B3]">{tr.shares}</td>
                       <td class="px-2 py-1 text-right text-[#B3B3B3]">{formatIdr(tr.price_idr)}</td>
-                      <td class="px-3 py-1 text-right {tr.pnl_idr != null ? deltaColor(tr.pnl_idr) : 'text-[#727272]'}">
-                        {tr.pnl_idr != null ? formatIdr(tr.pnl_idr) : '—'}
+                      <td class="px-3 py-1 text-right {tr.pnl_idr != null ? deltaColor(tr.pnl_idr) : 'text-[#9A9A9A]'}">
+                        {tr.pnl_idr != null ? formatIdr(tr.pnl_idr) : '-'}
                       </td>
                     </tr>
                   {:else}
-                    <tr><td colspan="6" class="px-3 py-3 text-[#727272]">No trades simulated.</td></tr>
+                    <tr><td colspan="6" class="px-3 py-3 text-[#9A9A9A]">No trades simulated.</td></tr>
                   {/each}
                 </tbody>
               </table>
             </div>
           </div>
         {:else}
-          <div class="text-xs text-[#727272] mono p-4 bg-[#181818] border border-[#282828] rounded-[2px]">
+          <div class="text-xs text-[#9A9A9A] mono p-4 bg-[#181818] border border-[#282828] rounded-[2px]">
             Select a strategy from the Walk-Forward Arena or dropdown above and click "Run Backtest".
           </div>
         {/if}
@@ -2125,7 +2257,7 @@
               ['Total Return', `${portfolio.total_return_pct >= 0 ? '+' : ''}${portfolio.total_return_pct.toFixed(2)}%`],
             ] as [k, v]}
               <div class="bg-[#181818] border border-[#282828] p-3 rounded-[2px]">
-                <div class="text-[10px] text-[#727272]">{k}</div>
+                <div class="text-[10px] text-[#9A9A9A]">{k}</div>
                 <div class="text-sm font-semibold text-white">{v}</div>
               </div>
             {/each}
@@ -2238,7 +2370,7 @@
             <div class="lg:col-span-5 bg-[#181818] border border-[#282828] rounded-[2px] p-3">
               <div class="flex items-center justify-between border-b border-[#282828] pb-2 mb-2.5">
                 <h3 class="text-xs font-semibold uppercase tracking-wider text-white">Sector Exposure</h3>
-                <span class="text-[10px] mono text-[#727272]">CAP 30.0%</span>
+                <span class="text-[10px] mono text-[#9A9A9A]">CAP 30.0%</span>
               </div>
               {#if sectorExposures.length}
                 <div class="space-y-2 text-xs mono">
@@ -2258,7 +2390,7 @@
                   {/each}
                 </div>
               {:else}
-                <p class="text-xs mono text-[#727272]">No open sector allocations.</p>
+                <p class="text-xs mono text-[#9A9A9A]">No open sector allocations.</p>
               {/if}
             </div>
           </div>
@@ -2268,7 +2400,7 @@
             <div class="px-3 py-2 border-b border-[#282828] text-xs font-semibold uppercase text-white">Holdings</div>
             <div class="overflow-x-auto">
               <table class="w-full text-xs mono">
-                <thead class="text-[#727272] border-b border-[#282828]">
+                <thead class="text-[#9A9A9A] border-b border-[#282828]">
                   <tr>
                     <th class="text-left px-3 py-2">Ticker</th>
                     <th class="text-right px-2 py-2">Lots</th>
@@ -2288,10 +2420,10 @@
                       <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{p.last_price_idr.toFixed(0)}</td>
                       <td class="px-2 py-1.5 text-right {deltaColor(p.unrealized_pnl_pct)}">{p.unrealized_pnl_pct.toFixed(2)}%</td>
                       <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{p.weight_pct.toFixed(1)}%</td>
-                      <td class="px-3 py-1.5 text-[#727272]">{p.sector}</td>
+                      <td class="px-3 py-1.5 text-[#9A9A9A]">{p.sector}</td>
                     </tr>
                   {:else}
-                    <tr><td colspan="7" class="px-3 py-3 text-[#727272]">No open positions.</td></tr>
+                    <tr><td colspan="7" class="px-3 py-3 text-[#9A9A9A]">No open positions.</td></tr>
                   {/each}
                 </tbody>
               </table>
@@ -2307,7 +2439,7 @@
             </div>
             <div class="overflow-x-auto">
               <table class="w-full text-xs mono">
-                <thead class="text-[#727272] border-b border-[#282828]">
+                <thead class="text-[#9A9A9A] border-b border-[#282828]">
                   <tr>
                     <th class="text-left px-3 py-2">Version</th>
                     <th class="text-left px-2 py-2">Type</th>
@@ -2333,8 +2465,8 @@
                         </span>
                       </td>
                       <td class="px-2 py-1.5 text-[#B3B3B3]">{m.stage}</td>
-                      <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{m.oos_f1_macro?.toFixed(3) ?? '—'}</td>
-                      <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{m.oos_auc_ovr?.toFixed(3) ?? '—'}</td>
+                      <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{m.oos_f1_macro?.toFixed(3) ?? '-'}</td>
+                      <td class="px-2 py-1.5 text-right text-[#B3B3B3]">{m.oos_auc_ovr?.toFixed(3) ?? '-'}</td>
                       <td class="px-3 py-1.5 text-right space-x-1.5 whitespace-nowrap">
                         {#if m.track === 'research'}
                           <span class="px-2 py-0.5 text-[10px] font-bold rounded-[2px] bg-[#242424] border border-[#E8B84B] text-[#E8B84B]">
@@ -2361,7 +2493,7 @@
                       </td>
                     </tr>
                   {:else}
-                    <tr><td colspan="7" class="px-3 py-3 text-[#727272]">No registered model artifacts.</td></tr>
+                    <tr><td colspan="7" class="px-3 py-3 text-[#9A9A9A]">No registered model artifacts.</td></tr>
                   {/each}
                 </tbody>
               </table>
@@ -2374,20 +2506,20 @@
               <div class="px-3 py-2 border-b border-[#282828] text-xs font-semibold uppercase text-white">Recent Fills (Append-Only Ledger)</div>
               <div class="max-h-60 overflow-y-auto">
                 <table class="w-full text-xs mono">
-                  <thead class="sticky top-0 bg-[#181818] text-[#727272] border-b border-[#282828]">
+                  <thead class="sticky top-0 bg-[#181818] text-[#9A9A9A] border-b border-[#282828]">
                     <tr><th class="text-left px-3 py-1.5">Time</th><th class="text-left px-2 py-1.5">Ticker</th><th class="text-left px-2 py-1.5">Side</th><th class="text-right px-2 py-1.5">Shares</th><th class="text-right px-3 py-1.5">Exec Price</th></tr>
                   </thead>
                   <tbody>
                     {#each fills as fl}
                       <tr class="border-b border-[#282828]">
-                        <td class="px-3 py-1 text-[#727272]">{fl.executed_at.slice(0, 19)}</td>
+                        <td class="px-3 py-1 text-[#9A9A9A]">{fl.executed_at.slice(0, 19)}</td>
                         <td class="px-2 py-1 text-white">{fl.ticker}</td>
                         <td class="px-2 py-1 {fl.side === 'BUY' ? 'text-[#1DB954]' : 'text-[#E22134]'}">{fl.side}</td>
                         <td class="px-2 py-1 text-right text-[#B3B3B3]">{fl.quantity_shares}</td>
                         <td class="px-3 py-1 text-right text-[#B3B3B3]">Rp {(fl.execution_price_sen / 100).toFixed(0)}</td>
                       </tr>
                     {:else}
-                      <tr><td colspan="5" class="px-3 py-3 text-[#727272]">No fills recorded yet.</td></tr>
+                      <tr><td colspan="5" class="px-3 py-3 text-[#9A9A9A]">No fills recorded yet.</td></tr>
                     {/each}
                   </tbody>
                 </table>
@@ -2398,13 +2530,13 @@
               <div class="px-3 py-2 border-b border-[#282828] text-xs font-semibold uppercase text-white">Risk Audit Log</div>
               <div class="max-h-60 overflow-y-auto">
                 <table class="w-full text-xs mono">
-                  <thead class="sticky top-0 bg-[#181818] text-[#727272] border-b border-[#282828]">
+                  <thead class="sticky top-0 bg-[#181818] text-[#9A9A9A] border-b border-[#282828]">
                     <tr><th class="text-left px-3 py-1.5">Time</th><th class="text-left px-2 py-1.5">Severity</th><th class="text-left px-2 py-1.5">Event</th><th class="text-left px-3 py-1.5">Details</th></tr>
                   </thead>
                   <tbody>
                     {#each riskStatus?.recent_events ?? [] as ev}
                       <tr class="border-b border-[#282828]">
-                        <td class="px-3 py-1 text-[#727272]">{ev.created_at.slice(0, 19)}</td>
+                        <td class="px-3 py-1 text-[#9A9A9A]">{ev.created_at.slice(0, 19)}</td>
                         <td class="px-2 py-1 {ev.severity === 'CRITICAL' ? 'text-[#E22134]' : ev.severity === 'WARNING' ? 'text-[#E8B84B]' : 'text-[#1DB954]'}">
                           {ev.severity}
                         </td>
@@ -2412,7 +2544,7 @@
                         <td class="px-3 py-1 text-[#B3B3B3] max-w-[200px] truncate" title={ev.details_json}>{ev.details_json}</td>
                       </tr>
                     {:else}
-                      <tr><td colspan="4" class="px-3 py-3 text-[#727272]">No risk audit events recorded.</td></tr>
+                      <tr><td colspan="4" class="px-3 py-3 text-[#9A9A9A]">No risk audit events recorded.</td></tr>
                     {/each}
                   </tbody>
                 </table>
@@ -2420,7 +2552,7 @@
             </div>
           </div>
         {:else}
-          <div class="text-xs text-[#727272] mono">Open via `folium ui` to attach ephemeral session cookie.</div>
+          <div class="text-xs text-[#9A9A9A] mono">Open via `folium ui` to attach ephemeral session cookie.</div>
         {/if}
       </div>
     {/if}

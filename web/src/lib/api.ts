@@ -11,6 +11,7 @@ export interface HealthStatus {
   price_rows: number;
   ticker_count: number;
   prod_model: string | null;
+  prod_model_contract?: string | null;
   snapshot_available: boolean;
   jats_label: string;
   jats_open: boolean;
@@ -102,6 +103,9 @@ export interface TickerInspectData {
   ksei_history: KseiFlowDelta[];
   ml_probs: [number, number, number] | null;
   ml_model_id: string | null;
+  ml_meta_confidence?: number | null;
+  ml_uncertainty?: number | null;
+  ml_contract?: string | null;
   technicals: TechnicalSnapshot;
   sma_5_series: (number | null)[];
   sma_20_series: (number | null)[];
@@ -170,6 +174,9 @@ export interface ScannerSignal {
   rr_ratio: number;
   track: string;
   model_id: string | null;
+  meta_confidence?: number | null;
+  uncertainty?: number | null;
+  model_contract?: string | null;
 }
 
 export interface MacroRegimeRow {
@@ -473,30 +480,80 @@ async function parseErrorMessage(res: Response): Promise<{ message: string; body
   }
 }
 
-async function apiGet<T>(url: string): Promise<T> {
-  const res = await fetch(url, {
-    credentials: 'include',
-    headers: buildAuthHeaders(),
-  });
-  if (!res.ok) {
-    const err = await parseErrorMessage(res);
-    throw new ApiHttpError(res.status, err.message, err.body);
+const DEFAULT_TIMEOUT_MS = 30_000;
+const LONG_TIMEOUT_MS = 90_000;
+
+function defaultTimeoutForUrl(url: string): number {
+  if (url.startsWith('/api/v1/backtest') || url.startsWith('/api/v1/arena')) {
+    return LONG_TIMEOUT_MS;
   }
-  return (await res.json()) as T;
+  return DEFAULT_TIMEOUT_MS;
 }
 
-async function apiPost<T>(url: string, body: unknown = {}): Promise<T> {
-  const res = await fetch(url, {
-    method: 'POST',
-    credentials: 'include',
-    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const err = await parseErrorMessage(res);
-    throw new ApiHttpError(res.status, err.message, err.body);
+function combineSignals(
+  callerSignal: AbortSignal | null | undefined,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup: () => void } {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!callerSignal) {
+    return { signal: timeoutSignal, cleanup: () => {} };
   }
-  return (await res.json()) as T;
+  if (typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any([callerSignal, timeoutSignal]), cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort(callerSignal.reason);
+  const onTimeoutAbort = () => controller.abort(timeoutSignal.reason);
+  if (callerSignal.aborted) onCallerAbort();
+  else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  if (timeoutSignal.aborted) onTimeoutAbort();
+  else timeoutSignal.addEventListener('abort', onTimeoutAbort, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+      timeoutSignal.removeEventListener('abort', onTimeoutAbort);
+    },
+  };
+}
+
+async function fetchJson<T>(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = defaultTimeoutForUrl(url),
+): Promise<T> {
+  const { signal, cleanup } = combineSignals(init.signal, timeoutMs);
+  try {
+    const res = await fetch(url, {
+      ...init,
+      credentials: init.credentials ?? 'include',
+      headers: buildAuthHeaders(init.headers as Record<string, string> | undefined),
+      signal,
+    });
+    if (!res.ok) {
+      const err = await parseErrorMessage(res);
+      throw new ApiHttpError(res.status, err.message, err.body);
+    }
+    return (await res.json()) as T;
+  } finally {
+    cleanup();
+  }
+}
+
+async function apiGet<T>(url: string, timeoutMs?: number): Promise<T> {
+  return fetchJson<T>(url, {}, timeoutMs);
+}
+
+async function apiPost<T>(url: string, body: unknown = {}, timeoutMs?: number): Promise<T> {
+  return fetchJson<T>(
+    url,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+    timeoutMs,
+  );
 }
 
 async function downloadAuthenticatedBlob(url: string, filename: string): Promise<void> {
@@ -596,7 +653,7 @@ export async function setKillSwitch(active: boolean, reason?: string): Promise<R
 }
 
 export async function fetchArena(): Promise<ArenaEntry[]> {
-  const res = await apiGet<{ entries: ArenaEntry[] }>('/api/v1/arena');
+  const res = await apiGet<{ entries: ArenaEntry[] }>('/api/v1/arena', LONG_TIMEOUT_MS);
   return res.entries ?? [];
 }
 
@@ -605,7 +662,7 @@ export async function triggerSync(ticker?: string): Promise<SyncJobResponse> {
 }
 
 export async function runBacktest(req: BacktestRequest = {}): Promise<BacktestReport> {
-  return apiPost<BacktestReport>('/api/v1/backtest', req);
+  return apiPost<BacktestReport>('/api/v1/backtest', req, LONG_TIMEOUT_MS);
 }
 
 export async function previewOrder(req: OrderPreviewRequest): Promise<OrderPreviewResponse> {

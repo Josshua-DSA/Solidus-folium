@@ -544,5 +544,19 @@ mod tests {
         assert_eq!(all["ASII.JK"].len(), 2);
         assert_eq!(all["ASII.JK"][0].date, "2026-01-02");
         assert_eq!(all["ASII.JK"][1].date, "2026-01-03");
+
+        let full = repo.load_all_ohlcv().unwrap();
+        assert_eq!(full["BBCA.JK"].len(), 3);
+        assert_eq!(full["BBCA.JK"][0].date, "2026-01-01");
+        assert_eq!(full["BBCA.JK"][2].date, "2026-01-03");
+        assert_eq!(full["ASII.JK"].len(), 2);
+
+        assert!(repo.get_latest_prices_for(&[]).unwrap().is_empty());
+        let latest = repo
+            .get_latest_prices_for(&["BBCA.JK".into(), "MISSING.JK".into()])
+            .unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest["BBCA.JK"].date, "2026-01-03");
+        assert_eq!(latest["BBCA.JK"].close, 9200.0);
     }
 }

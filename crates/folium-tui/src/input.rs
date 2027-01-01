@@ -281,20 +281,24 @@ pub fn handle_key(state: &mut TuiState, code: KeyCode, mods: KeyModifiers) {
         // [2] SCAN dual-mode, filter, sort, navigation
         KeyCode::Char('m') if state.screen == Screen::Scan => {
             state.scan_mode = match state.scan_mode {
-                ScanMode::PitResearch => {
-                    if state.live_signals.is_empty() {
-                        state.refresh_live_signals();
-                    }
-                    ScanMode::LiveOnnx
-                }
+                ScanMode::PitResearch => ScanMode::LiveOnnx,
                 ScanMode::LiveOnnx => ScanMode::PitResearch,
             };
             state.selected_idx = 0;
+            if state.scan_mode == ScanMode::LiveOnnx && state.live_signals.is_empty() {
+                state.spawn_live_signals_load();
+                if !state.loading_signals {
+                    state.status_line = "SCAN mode: Live ONNX / Production Signals".into();
+                }
+            } else {
+                state.status_line = match state.scan_mode {
+                    ScanMode::PitResearch => {
+                        "SCAN mode: PIT + Research Screener (replay only)".into()
+                    }
+                    ScanMode::LiveOnnx => "SCAN mode: Live ONNX / Production Signals".into(),
+                };
+            }
             state.refresh_scan_ksei();
-            state.status_line = match state.scan_mode {
-                ScanMode::PitResearch => "SCAN mode: PIT + Research Screener (replay only)".into(),
-                ScanMode::LiveOnnx => "SCAN mode: Live ONNX / Production Signals".into(),
-            };
         }
         KeyCode::Char('s')
             if state.screen == Screen::Scan && state.scan_mode == ScanMode::PitResearch =>

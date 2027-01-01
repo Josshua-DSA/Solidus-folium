@@ -184,6 +184,14 @@ impl FoliumApp {
 
     fn load_bars_for_oos(&self, oos_rows: &[OosPredRow]) -> HashMap<String, Vec<OhlcvBar>> {
         let tickers: BTreeSet<&str> = oos_rows.iter().map(|r| r.ticker.as_str()).collect();
+        if tickers.len() > 25 {
+            if let Ok(all) = self.market.load_all_ohlcv() {
+                return all
+                    .into_iter()
+                    .filter(|(tk, bars)| tickers.contains(tk.as_str()) && !bars.is_empty())
+                    .collect();
+            }
+        }
         let mut bars_by_ticker = HashMap::new();
         for tk in tickers {
             if let Ok(bars) = self.market.load_ohlcv(tk, None) {
@@ -196,18 +204,55 @@ impl FoliumApp {
     }
 
     pub fn run_arena(&self) -> AppResult<Vec<ArenaEntry>> {
+        let _sf = self.arena_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let max_date = self
+            .market
+            .date_range()
+            .ok()
+            .and_then(|(_, max)| max)
+            .unwrap_or_default();
+        let all_models = self.state.list_models().unwrap_or_default();
+        let mut model_sig: Vec<String> = all_models
+            .iter()
+            .map(|m| format!("{}:{}:{}", m.version_id, m.stage, m.manifest_sha256))
+            .collect();
+        model_sig.sort();
+        let meta = self.snapshot_meta()?;
+        let res_id = meta
+            .active_research_model_id
+            .clone()
+            .unwrap_or_else(|| "idx_multimodal_lgbm_v1".to_string());
+        let cache_key = format!("{max_date}|{}|{res_id}", model_sig.join(","));
+
+        if let Ok(guard) = self.arena_cache.lock() {
+            if let Some((k, cached)) = guard.as_ref() {
+                if *k == cache_key {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
         let cfg = BacktestConfig {
-            n_trials: self
-                .state
-                .list_models()
-                .map(|v| v.len().max(1))
-                .unwrap_or(9),
+            n_trials: all_models.len().max(1),
             ..BacktestConfig::default()
         };
         let mut entries = Vec::new();
+        let all_bars = self.market.load_all_ohlcv().unwrap_or_default();
 
-        // 1. Momentum baseline
-        let mom = self.run_backtest(&cfg)?;
+        // 1. Momentum baseline (first 25 sorted tickers, last 600 bars each)
+        let mut sorted_tks: Vec<&String> = all_bars.keys().collect();
+        sorted_tks.sort();
+        let mut panels = Vec::new();
+        for tk in sorted_tks.into_iter().take(25) {
+            if let Some(bars) = all_bars.get(tk) {
+                let start = bars.len().saturating_sub(600);
+                let slice = &bars[start..];
+                if slice.len() > cfg.momentum_window + 5 {
+                    panels.push((tk.clone(), slice.to_vec()));
+                }
+            }
+        }
+        let mom = run_momentum_backtest(&panels, &cfg);
         entries.push(report_to_arena_entry(
             "momentum_20d",
             "Momentum 20D",
@@ -220,10 +265,7 @@ impl FoliumApp {
         // 2. Dynamically discover registered production models, with legacy fallback entries
         let mut prod_candidates: Vec<(String, String, std::path::PathBuf)> = Vec::new();
         let mut seen_ids: Vec<String> = Vec::new();
-        let mut reg_prod: Vec<ModelVersion> = self
-            .state
-            .list_models()
-            .unwrap_or_default()
+        let mut reg_prod: Vec<ModelVersion> = all_models
             .into_iter()
             .filter(|m| m.track == ModelTrack::Production)
             .collect();
@@ -267,9 +309,8 @@ impl FoliumApp {
             if p.is_file() {
                 match load_oos_parquet(&p) {
                     Ok(rows) if !rows.is_empty() => {
-                        let bars = self.load_bars_for_oos(&rows);
                         let threshold = resolve_oos_threshold(&rows, None);
-                        let rep = replay_oos_predictions(&bars, &rows, &cfg, threshold);
+                        let rep = replay_oos_predictions(&all_bars, &rows, &cfg, threshold);
                         entries.push(report_to_arena_entry(
                             &id,
                             &label,
@@ -303,11 +344,6 @@ impl FoliumApp {
         }
 
         // 3. Research model from snapshot
-        let meta = self.snapshot_meta()?;
-        let res_id = meta
-            .active_research_model_id
-            .clone()
-            .unwrap_or_else(|| "idx_multimodal_lgbm_v1".to_string());
         let res_label = if res_id == "idx_multimodal_lgbm_v1" {
             "IDX Multimodal LGBM (Research)".to_string()
         } else {
@@ -336,9 +372,8 @@ impl FoliumApp {
                     uncertainty: None,
                 })
                 .collect();
-            let bars = self.load_bars_for_oos(&mapped);
             let threshold = resolve_oos_threshold(&mapped, None);
-            let rep = replay_oos_predictions(&bars, &mapped, &cfg, threshold);
+            let rep = replay_oos_predictions(&all_bars, &mapped, &cfg, threshold);
             entries.push(report_to_arena_entry(
                 &res_id,
                 &res_label,
@@ -347,6 +382,10 @@ impl FoliumApp {
                 &rep,
                 &format!("Snapshot research replay ({} rows)", mapped.len()),
             ));
+        }
+
+        if let Ok(mut guard) = self.arena_cache.lock() {
+            *guard = Some((cache_key, entries.clone()));
         }
 
         Ok(entries)

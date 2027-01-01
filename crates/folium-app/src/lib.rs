@@ -226,6 +226,7 @@ struct StoredPreview {
 }
 
 type ScanCacheEntry = ((String, String, usize), Vec<ScannerSignal>);
+type ArenaCacheEntry = (String, Vec<folium_backtest::ArenaEntry>);
 
 pub struct FoliumApp {
     pub config: FoliumConfig,
@@ -239,6 +240,8 @@ pub struct FoliumApp {
     previews: Mutex<HashMap<String, StoredPreview>>,
     v2_ctx_cache: Mutex<Option<(String, Arc<market::V2MarketContext>)>>,
     scan_cache: Mutex<Option<ScanCacheEntry>>,
+    arena_cache: Mutex<Option<ArenaCacheEntry>>,
+    arena_lock: Mutex<()>,
 }
 
 impl FoliumApp {
@@ -275,6 +278,8 @@ impl FoliumApp {
             previews: Mutex::new(HashMap::new()),
             v2_ctx_cache: Mutex::new(None),
             scan_cache: Mutex::new(None),
+            arena_cache: Mutex::new(None),
+            arena_lock: Mutex::new(()),
         })
     }
 
@@ -283,6 +288,9 @@ impl FoliumApp {
             *g = None;
         }
         if let Ok(mut g) = self.scan_cache.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.arena_cache.lock() {
             *g = None;
         }
     }
@@ -359,6 +367,9 @@ impl FoliumApp {
                 if let Ok(mut g) = self.scan_cache.lock() {
                     *g = None;
                 }
+                if let Ok(mut g) = self.arena_cache.lock() {
+                    *g = None;
+                }
                 Ok(m)
             }
             Err(StorageError::Domain(DomainError::ResearchTrackBlocked(id))) => {
@@ -379,6 +390,9 @@ impl FoliumApp {
                     *g = None;
                 }
                 if let Ok(mut g) = self.scan_cache.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = self.arena_cache.lock() {
                     *g = None;
                 }
                 Ok(m)

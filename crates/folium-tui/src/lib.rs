@@ -121,11 +121,13 @@ pub async fn run_tui(app: Arc<FoliumApp>, opts: TuiLaunchOptions) -> anyhow::Res
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let mut state = TuiState::new(app, mode);
+    state.set_interactive(true);
 
     while !state.should_quit {
+        state.poll_background();
         let size = terminal.size()?;
         terminal.draw(|f| draw_ui(f, &state))?;
-        if event::poll(Duration::from_millis(250))? {
+        if event::poll(Duration::from_millis(50))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     handle_key(&mut state, key.code, key.modifiers);
@@ -812,5 +814,82 @@ mod tests {
             assert!(txt.contains("Unc 0.085"), "missing Unc 0.085");
             assert!(!txt.contains('\u{2014}'), "em dash found on INSPECT");
         }
+    }
+
+    #[test]
+    fn interactive_tab_switch_is_non_blocking_and_polls_bg() {
+        let dir = tempdir().unwrap();
+        let app = make_test_app(dir.path());
+        let mut state = TuiState::new(app, TuiBackendMode::Local);
+        state.set_interactive(true);
+
+        // Switching to Portfolio spawns background live-signal scan without blocking.
+        handle_key(&mut state, KeyCode::Char('4'), KeyModifiers::NONE);
+        assert_eq!(state.screen, Screen::Portfolio);
+        assert!(state.loading_signals);
+        assert!(state.live_signals.is_empty());
+
+        let backend = TestBackend::new(120, 36);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw_ui(f, &state)).unwrap();
+        let pf_txt: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(pf_txt.contains("Scanning Live ONNX signals..."));
+
+        // Scan LiveOnnx renders the loading message while the scan is in flight.
+        state.screen = Screen::Scan;
+        state.scan_mode = ScanMode::LiveOnnx;
+        let backend = TestBackend::new(120, 36);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw_ui(f, &state)).unwrap();
+        let sc_txt: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(sc_txt.contains("Scanning Live ONNX signals..."));
+
+        // Switching to Backtest spawns background arena/backtest load without blocking.
+        handle_key(&mut state, KeyCode::Char('5'), KeyModifiers::NONE);
+        assert_eq!(state.screen, Screen::Backtest);
+        assert!(state.loading_arena);
+        assert!(state.arena_entries.is_empty());
+
+        let backend = TestBackend::new(120, 36);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw_ui(f, &state)).unwrap();
+        let bt_txt: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(bt_txt.contains("Loading Walk-Forward Arena..."));
+
+        // Polling drains background results and clears loading flags.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_bg = false;
+        while (state.loading_arena || state.loading_signals)
+            && std::time::Instant::now() < deadline
+        {
+            if state.poll_background() {
+                saw_bg = true;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(saw_bg, "expected background results from poll_background()");
+        assert!(!state.loading_arena, "arena load did not finish in time");
+        assert!(!state.loading_signals, "live signals load did not finish in time");
+        assert!(!state.arena_entries.is_empty());
+        assert!(state.backtest_report.is_some());
     }
 }

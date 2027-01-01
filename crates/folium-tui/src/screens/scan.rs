@@ -523,11 +523,23 @@ pub fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 })
                 .collect();
 
-            let table = Table::new(rows, widths)
-                .column_spacing(1)
-                .header(header)
-                .block(tbl_block);
-            f.render_widget(table, tbl_rect);
+            if state.loading_signals && state.live_signals.is_empty() {
+                f.render_widget(
+                    Paragraph::new(vec![
+                        Line::from(""),
+                        Line::from(Span::styled("Scanning Live ONNX signals...", t.header())),
+                    ])
+                    .block(tbl_block)
+                    .wrap(Wrap { trim: false }),
+                    tbl_rect,
+                );
+            } else {
+                let table = Table::new(rows, widths)
+                    .column_spacing(1)
+                    .header(header)
+                    .block(tbl_block);
+                f.render_widget(table, tbl_rect);
+            }
 
             if let Some(r_rect) = right_rect {
                 let r_chunks = Layout::default()
@@ -677,6 +689,16 @@ pub fn draw_scan(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                             t.muted(),
                         )));
                     }
+                } else if state.loading_signals && state.live_signals.is_empty() {
+                    attr_lines.push(Line::from(Span::styled(
+                        "Scanning Live ONNX signals...",
+                        t.muted(),
+                    )));
+                    f.render_widget(Paragraph::new(attr_lines).wrap(Wrap { trim: false }), det_inner);
+                    prob_lines.push(Line::from(Span::styled(
+                        "Waiting for background signal scan...",
+                        t.muted(),
+                    )));
                 } else {
                     attr_lines.push(Line::from(Span::styled(
                         "No live signals available. Check ihsg_trading.db or press [m] for PIT+Research.",

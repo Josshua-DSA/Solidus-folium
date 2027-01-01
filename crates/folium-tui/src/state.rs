@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use folium_app::{
     FoliumApp, HealthStatus, OrderPreviewResponse, PortfolioSummary, RiskStatus, ScannerSignal,
@@ -143,6 +143,11 @@ pub(crate) struct WatchlistEntry {
     pub(crate) is_live: bool,
 }
 
+pub(crate) enum BgResult {
+    Arena(Vec<ArenaEntry>, Option<Box<BacktestReport>>),
+    LiveSignals(Vec<ScannerSignal>),
+}
+
 pub struct TuiState {
     pub screen: Screen,
     pub mode: TuiBackendMode,
@@ -188,6 +193,11 @@ pub struct TuiState {
     pub prompt_mode: bool,
     pub prompt_input: String,
     pub should_quit: bool,
+    bg_tx: mpsc::Sender<BgResult>,
+    bg_rx: mpsc::Receiver<BgResult>,
+    pub loading_arena: bool,
+    pub loading_signals: bool,
+    interactive: bool,
 }
 
 impl TuiState {
@@ -248,6 +258,7 @@ impl TuiState {
             recent_events: Vec::new(),
         });
 
+        let (bg_tx, bg_rx) = mpsc::channel();
         Self {
             screen: Screen::Cmd,
             mode,
@@ -303,6 +314,11 @@ impl TuiState {
             prompt_mode: false,
             prompt_input: String::new(),
             should_quit: false,
+            bg_tx,
+            bg_rx,
+            loading_arena: false,
+            loading_signals: false,
+            interactive: false,
         }
     }
 
@@ -555,17 +571,93 @@ impl TuiState {
         }
     }
 
-    pub fn ensure_backtest(&mut self) {
-        if self.arena_entries.is_empty() {
-            if let Ok(entries) = self.app.run_arena() {
-                self.arena_entries = entries;
-                self.arena_selected_idx = 0;
+    pub fn set_interactive(&mut self, interactive: bool) {
+        self.interactive = interactive;
+    }
+
+    pub fn poll_background(&mut self) -> bool {
+        let mut updated = false;
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            updated = true;
+            match msg {
+                BgResult::Arena(entries, rep) => {
+                    self.loading_arena = false;
+                    if !entries.is_empty() {
+                        self.arena_entries = entries;
+                        self.arena_selected_idx = self
+                            .arena_selected_idx
+                            .min(self.arena_entries.len().saturating_sub(1));
+                    }
+                    if let Some(report) = rep {
+                        self.backtest_report = Some(*report);
+                    }
+                    self.status_line =
+                        format!("Arena ready ({} strategies)", self.arena_entries.len());
+                }
+                BgResult::LiveSignals(sigs) => {
+                    self.loading_signals = false;
+                    self.live_signals = sigs;
+                    self.selected_idx = 0;
+                    self.portfolio_cand_idx = 0;
+                    self.refresh_scan_ksei();
+                    self.status_line =
+                        format!("Live ONNX ready ({} tickers)", self.live_signals.len());
+                }
             }
         }
-        if self.backtest_report.is_none() {
-            if let Ok(rep) = self.app.run_backtest(&BacktestConfig::default()) {
-                self.backtest_report = Some(rep);
+        updated
+    }
+
+    pub fn spawn_arena_load(&mut self) {
+        if self.interactive {
+            if self.loading_arena {
+                return;
             }
+            self.loading_arena = true;
+            self.status_line = "Loading Walk-Forward Arena...".into();
+            let app = Arc::clone(&self.app);
+            let tx = self.bg_tx.clone();
+            std::thread::spawn(move || {
+                let entries = app.run_arena().unwrap_or_default();
+                let rep = app.run_backtest(&BacktestConfig::default()).ok().map(Box::new);
+                let _ = tx.send(BgResult::Arena(entries, rep));
+            });
+        } else {
+            if self.arena_entries.is_empty() {
+                if let Ok(entries) = self.app.run_arena() {
+                    self.arena_entries = entries;
+                    self.arena_selected_idx = 0;
+                }
+            }
+            if self.backtest_report.is_none() {
+                if let Ok(rep) = self.app.run_backtest(&BacktestConfig::default()) {
+                    self.backtest_report = Some(rep);
+                }
+            }
+        }
+    }
+
+    pub fn spawn_live_signals_load(&mut self) {
+        if self.interactive {
+            if self.loading_signals {
+                return;
+            }
+            self.loading_signals = true;
+            self.status_line = "Scanning Live ONNX signals...".into();
+            let app = Arc::clone(&self.app);
+            let tx = self.bg_tx.clone();
+            std::thread::spawn(move || {
+                let sigs = app.scan_signals(100).unwrap_or_default();
+                let _ = tx.send(BgResult::LiveSignals(sigs));
+            });
+        } else {
+            self.refresh_live_signals();
+        }
+    }
+
+    pub fn ensure_backtest(&mut self) {
+        if self.arena_entries.is_empty() || self.backtest_report.is_none() {
+            self.spawn_arena_load();
         }
     }
 
@@ -574,7 +666,7 @@ impl TuiState {
             Screen::Cmd => self.refresh_portfolio(),
             Screen::Scan => {
                 if self.scan_mode == ScanMode::LiveOnnx && self.live_signals.is_empty() {
-                    self.refresh_live_signals();
+                    self.spawn_live_signals_load();
                 } else {
                     self.refresh_scan_ksei();
                 }
@@ -593,7 +685,7 @@ impl TuiState {
                     .unwrap_or(true)
                     && self.live_signals.is_empty()
                 {
-                    self.refresh_live_signals();
+                    self.spawn_live_signals_load();
                 }
             }
             Screen::Backtest => self.ensure_backtest(),

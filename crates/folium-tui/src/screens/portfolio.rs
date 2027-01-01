@@ -135,14 +135,25 @@ pub fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
     if sum.positions.is_empty() {
         if cands.is_empty() {
-            let empty = vec![
-                Line::from(""),
-                Line::from(Span::styled("No open positions (100% RDN Cash).", t.header())),
-                Line::from(Span::styled(
-                    "Press [o] to preview an IDX paper order or [2] SCAN to inspect live signals.",
-                    t.muted(),
-                )),
-            ];
+            let empty = if state.loading_signals && state.live_signals.is_empty() {
+                vec![
+                    Line::from(""),
+                    Line::from(Span::styled("Scanning Live ONNX signals...", t.header())),
+                    Line::from(Span::styled(
+                        "Tab switching stays responsive while background scoring runs.",
+                        t.muted(),
+                    )),
+                ]
+            } else {
+                vec![
+                    Line::from(""),
+                    Line::from(Span::styled("No open positions (100% RDN Cash).", t.header())),
+                    Line::from(Span::styled(
+                        "Press [o] to preview an IDX paper order or [2] SCAN to inspect live signals.",
+                        t.muted(),
+                    )),
+                ]
+            };
             f.render_widget(
                 Paragraph::new(empty)
                     .block(t.panel_frame_widget("HOLDINGS [0]", true))
@@ -472,6 +483,11 @@ pub fn draw_portfolio(f: &mut Frame<'_>, area: Rect, state: &TuiState) {
                         fmt_idr_int(sig.stop_loss_idr),
                         fmt_idr_int(sig.take_profit_idr)
                     ),
+                    t.muted(),
+                )));
+            } else if state.loading_signals && state.live_signals.is_empty() {
+                sz_lines.push(Line::from(Span::styled(
+                    "Scanning Live ONNX signals...",
                     t.muted(),
                 )));
             } else {

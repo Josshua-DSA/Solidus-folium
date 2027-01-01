@@ -188,27 +188,98 @@ impl MarketRepo {
         Ok(rows)
     }
 
+    pub fn get_latest_prices_for(
+        &self,
+        tickers: &[String],
+    ) -> StorageResult<HashMap<String, OhlcvBar>> {
+        let mut map = HashMap::new();
+        if tickers.is_empty() {
+            return Ok(map);
+        }
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT date, ticker, open, high, low, close, volume, log_return
+             FROM prices
+             WHERE ticker = ?1 AND close > 0 AND open > 0 AND high > 0 AND low > 0
+             ORDER BY date DESC
+             LIMIT 1",
+        )?;
+        for tk in tickers {
+            let opt = stmt
+                .query_row(params![tk], |r| {
+                    Ok(OhlcvBar {
+                        date: r.get(0)?,
+                        ticker: r.get(1)?,
+                        open: r.get(2)?,
+                        high: r.get(3)?,
+                        low: r.get(4)?,
+                        close: r.get(5)?,
+                        volume: r.get(6)?,
+                        log_return: r.get(7)?,
+                    })
+                })
+                .optional()?;
+            if let Some(b) = opt {
+                map.insert(b.ticker.clone(), b);
+            }
+        }
+        Ok(map)
+    }
+
     pub fn load_recent_ohlcv_all(
         &self,
         limit_per_ticker: usize,
     ) -> StorageResult<HashMap<String, Vec<OhlcvBar>>> {
         let lim = limit_per_ticker.clamp(1, 5_000) as i64;
         let conn = self.connect()?;
+        let tickers: Vec<String> = {
+            let mut tstmt = conn.prepare("SELECT DISTINCT ticker FROM prices ORDER BY ticker")?;
+            let rows = tstmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
         let mut stmt = conn.prepare(
-            r#"
-            SELECT date, ticker, open, high, low, close, volume, log_return
-            FROM (
-                SELECT date, ticker, open, high, low, close, volume, log_return,
-                       ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY date DESC) AS rn
-                FROM prices
-                WHERE open > 0 AND high > 0 AND low > 0 AND close > 0 AND high >= low
-            ) sub
-            WHERE rn <= ?1
-            ORDER BY ticker ASC, date ASC
-            "#,
+            "SELECT date, ticker, open, high, low, close, volume, log_return
+             FROM prices
+             WHERE ticker = ?1 AND open > 0 AND high > 0 AND low > 0 AND close > 0 AND high >= low
+             ORDER BY date DESC
+             LIMIT ?2",
+        )?;
+        let mut map: HashMap<String, Vec<OhlcvBar>> = HashMap::with_capacity(tickers.len());
+        for tk in tickers {
+            let mut bars = stmt
+                .query_map(params![&tk, lim], |r| {
+                    Ok(OhlcvBar {
+                        date: r.get(0)?,
+                        ticker: r.get(1)?,
+                        open: r.get(2)?,
+                        high: r.get(3)?,
+                        low: r.get(4)?,
+                        close: r.get(5)?,
+                        volume: r.get(6)?,
+                        log_return: r.get(7)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !bars.is_empty() {
+                bars.reverse();
+                map.insert(tk, bars);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn load_all_ohlcv(&self) -> StorageResult<HashMap<String, Vec<OhlcvBar>>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT date, ticker, open, high, low, close, volume, log_return
+             FROM prices
+             WHERE open > 0 AND high > 0 AND low > 0 AND close > 0 AND high >= low
+             ORDER BY ticker ASC, date ASC",
         )?;
         let mut map: HashMap<String, Vec<OhlcvBar>> = HashMap::new();
-        let iter = stmt.query_map(params![lim], |r| {
+        let iter = stmt.query_map([], |r| {
             Ok(OhlcvBar {
                 date: r.get(0)?,
                 ticker: r.get(1)?,

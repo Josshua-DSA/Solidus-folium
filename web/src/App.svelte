@@ -136,6 +136,9 @@
 
   // Backtest & Arena state
   let arenaEntries = $state<ArenaEntry[]>([]);
+  let arenaLoading = $state(false);
+  let arenaError = $state('');
+  let arenaInFlight: Promise<void> | null = null;
   let btStrategyChoice = $state('momentum_20d');
   let btThreshold = $state(0.55);
   let btRunning = $state(false);
@@ -145,6 +148,7 @@
 
   // Portfolio, Risk & Models state
   let portfolio = $state<PortfolioSummary | null>(null);
+  let portfolioLoading = $state(false);
   let fills = $state<FillRecord[]>([]);
   let riskStatus = $state<RiskStatus | null>(null);
   let models = $state<ModelVersion[]>([]);
@@ -364,14 +368,20 @@
         activeTicker = tickers[0];
         orderTicker = tickers[0];
       }
-      await Promise.all([
-        loadInspect(activeTicker),
-        loadPortfolioAndRisk(),
-        loadArenaAndModels(),
-      ]);
     } catch {
       // Unauthenticated preview gracefully shows public snapshot
+      return;
     }
+
+    const tasks: Promise<unknown>[] = [
+      loadInspect(activeTicker).catch(() => {}),
+      loadPortfolioAndRisk().catch(() => {}),
+      loadModels().catch(() => {}),
+    ];
+    if (activeView === 'backtest') {
+      tasks.push(loadArena(false).catch(() => {}));
+    }
+    await Promise.all(tasks);
   }
 
   async function loadScreenerData() {
@@ -418,23 +428,50 @@
   }
 
   async function loadPortfolioAndRisk() {
-    const [sum, fList, rStatus] = await Promise.all([
-      fetchPortfolioSummary(),
-      fetchPortfolioFills(40),
-      fetchRiskStatus(),
-    ]);
-    portfolio = sum;
-    fills = fList;
-    riskStatus = rStatus;
+    portfolioLoading = true;
+    try {
+      const [sum, fList, rStatus] = await Promise.all([
+        fetchPortfolioSummary(),
+        fetchPortfolioFills(40),
+        fetchRiskStatus(),
+      ]);
+      portfolio = sum;
+      fills = fList;
+      riskStatus = rStatus;
+    } finally {
+      portfolioLoading = false;
+    }
   }
 
-  async function loadArenaAndModels() {
-    const [ar, md] = await Promise.all([
-      fetchArena().catch(() => [] as ArenaEntry[]),
-      fetchModels().catch(() => [] as ModelVersion[]),
-    ]);
-    arenaEntries = ar;
-    models = md;
+  async function loadModels() {
+    try {
+      models = await fetchModels();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function loadArena(force = false): Promise<void> {
+    if (arenaInFlight) {
+      return arenaInFlight;
+    }
+    if (arenaEntries.length > 0 && !force) {
+      return;
+    }
+    arenaLoading = true;
+    arenaError = '';
+    const task = (async () => {
+      try {
+        arenaEntries = await fetchArena();
+      } catch (e) {
+        arenaError = e instanceof Error ? e.message : 'Failed to load Walk-Forward Arena';
+      } finally {
+        arenaLoading = false;
+        arenaInFlight = null;
+      }
+    })();
+    arenaInFlight = task;
+    return task;
   }
 
   async function handleSync() {
@@ -600,16 +637,17 @@
   }
 
   async function refreshAfterModelChange() {
-    const [nextModels, nextHealth, nextArena] = await Promise.all([
+    const [nextModels, nextHealth] = await Promise.all([
       fetchModels(),
       fetchHealth().catch(() => health),
-      fetchArena().catch(() => arenaEntries),
     ]);
     models = nextModels;
     health = nextHealth;
-    arenaEntries = nextArena;
+    arenaEntries = [];
     onnxSignals = [];
-    if (activeView === 'scanner' && scannerMode === 'onnx') {
+    if (activeView === 'backtest') {
+      await loadArena(true);
+    } else if (activeView === 'scanner' && scannerMode === 'onnx') {
       await loadScannerOnnx();
     }
   }
@@ -955,11 +993,14 @@
     } else if (view === 'scanner') {
       loadScreenerData();
     } else if (view === 'backtest') {
-      loadArenaAndModels();
+      loadArena(false);
+      if (models.length === 0) {
+        loadModels();
+      }
       if (backtest) tick().then(renderBacktestCharts);
     } else if (view === 'portfolio') {
       loadPortfolioAndRisk().catch(() => {});
-      loadArenaAndModels();
+      loadModels();
     }
   }
 
@@ -1988,9 +2029,18 @@
       <div class="flex flex-col h-full p-4 gap-3 overflow-y-auto">
         <!-- Walk-Forward Arena Comparison Table -->
         <div class="bg-[#181818] border border-[#282828] rounded-[2px]">
-          <div class="px-3 py-2 border-b border-[#282828] flex items-center justify-between">
+          <div class="px-3 py-2 border-b border-[#282828] flex flex-wrap items-center justify-between gap-2">
             <h2 class="text-xs font-semibold uppercase tracking-wider text-white">Walk-Forward Arena</h2>
-            <span class="text-[11px] mono text-[#9A9A9A]">Single-slippage IDX costs · Real OOS / OHLCV replay</span>
+            <div class="flex items-center gap-2">
+              <span class="text-[11px] mono text-[#9A9A9A]">Single-slippage IDX costs · Real OOS / OHLCV replay</span>
+              <button
+                class="px-2 py-0.5 text-[11px] mono rounded-[2px] border border-[#535353] cursor-pointer text-[#B3B3B3] hover:text-white disabled:opacity-50"
+                disabled={arenaLoading}
+                onclick={() => loadArena(true)}
+              >
+                {arenaLoading ? 'Loading...' : 'Refresh'}
+              </button>
+            </div>
           </div>
           <div class="overflow-x-auto">
             <table class="w-full text-xs mono border-collapse">
@@ -2011,6 +2061,22 @@
                 </tr>
               </thead>
               <tbody>
+                {#if arenaError}
+                  <tr class="border-b border-[#282828] bg-[#121212]">
+                    <td colspan="12" class="px-3 py-2 text-[#E22134]">
+                      <div class="flex items-center justify-between gap-2">
+                        <span>Arena error: {arenaError}</span>
+                        <button
+                          class="px-2 py-0.5 text-[10px] rounded-[2px] border border-[#E22134] text-[#E22134] hover:bg-[#242424] cursor-pointer shrink-0 disabled:opacity-50"
+                          disabled={arenaLoading}
+                          onclick={() => loadArena(true)}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                {/if}
                 {#each arenaEntries as a}
                   <tr class="border-b border-[#282828] {btStrategyChoice === a.strategy_id ? 'bg-[#242424]' : ''}">
                     <td class="px-3 py-1.5 font-semibold text-white">{a.label}</td>
@@ -2050,9 +2116,15 @@
                     </td>
                   </tr>
                 {:else}
-                  <tr>
-                    <td colspan="12" class="px-3 py-3 text-[#9A9A9A]">Arena entries unavailable (check session authentication).</td>
-                  </tr>
+                  {#if arenaLoading}
+                    <tr>
+                      <td colspan="12" class="px-3 py-3 text-[#9A9A9A]">Computing Walk-Forward Arena...</td>
+                    </tr>
+                  {:else if !arenaError}
+                    <tr>
+                      <td colspan="12" class="px-3 py-3 text-[#9A9A9A]">Arena entries unavailable (check session authentication).</td>
+                    </tr>
+                  {/if}
                 {/each}
               </tbody>
             </table>
@@ -2551,6 +2623,8 @@
               </div>
             </div>
           </div>
+        {:else if portfolioLoading}
+          <div class="text-xs text-[#9A9A9A] mono">Loading portfolio...</div>
         {:else}
           <div class="text-xs text-[#9A9A9A] mono">Open via `folium ui` to attach ephemeral session cookie.</div>
         {/if}

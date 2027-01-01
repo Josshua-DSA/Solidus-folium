@@ -5,7 +5,7 @@ use chrono::Utc;
 use folium_domain::{Fundamentals, IntradayBar, OhlcvBar};
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::{RiskAuditEvent, StorageError, StorageResult};
+use crate::{StorageError, StorageResult};
 
 pub struct MarketRepo {
     path: PathBuf,
@@ -179,13 +179,52 @@ impl MarketRepo {
         };
         let rows = match limit {
             Some(n) => stmt
-                .query_map(params![ticker, n as i64], mapper)?
+                .query_map(params![ticker, n.clamp(1, 20_000) as i64], mapper)?
                 .collect::<Result<Vec<_>, _>>()?,
             None => stmt
                 .query_map(params![ticker], mapper)?
                 .collect::<Result<Vec<_>, _>>()?,
         };
         Ok(rows)
+    }
+
+    pub fn load_recent_ohlcv_all(
+        &self,
+        limit_per_ticker: usize,
+    ) -> StorageResult<HashMap<String, Vec<OhlcvBar>>> {
+        let lim = limit_per_ticker.clamp(1, 5_000) as i64;
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT date, ticker, open, high, low, close, volume, log_return
+            FROM (
+                SELECT date, ticker, open, high, low, close, volume, log_return,
+                       ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY date DESC) AS rn
+                FROM prices
+                WHERE open > 0 AND high > 0 AND low > 0 AND close > 0 AND high >= low
+            ) sub
+            WHERE rn <= ?1
+            ORDER BY ticker ASC, date ASC
+            "#,
+        )?;
+        let mut map: HashMap<String, Vec<OhlcvBar>> = HashMap::new();
+        let iter = stmt.query_map(params![lim], |r| {
+            Ok(OhlcvBar {
+                date: r.get(0)?,
+                ticker: r.get(1)?,
+                open: r.get(2)?,
+                high: r.get(3)?,
+                low: r.get(4)?,
+                close: r.get(5)?,
+                volume: r.get(6)?,
+                log_return: r.get(7)?,
+            })
+        })?;
+        for bar in iter {
+            let b = bar?;
+            map.entry(b.ticker.clone()).or_default().push(b);
+        }
+        Ok(map)
     }
 
     pub fn load_fundamentals(&self, ticker: &str) -> StorageResult<Option<Fundamentals>> {
@@ -236,7 +275,7 @@ impl MarketRepo {
              ) sub ORDER BY timestamp ASC",
         )?;
         let rows = stmt
-            .query_map(params![ticker, limit as i64], |r| {
+            .query_map(params![ticker, limit.clamp(1, 5_000) as i64], |r| {
                 Ok(IntradayBar {
                     timestamp: r.get(0)?,
                     ticker: r.get(1)?,
@@ -313,36 +352,5 @@ impl MarketRepo {
             params![ticker, sector, Utc::now().to_rfc3339()],
         )?;
         Ok(())
-    }
-
-    pub fn recent_risk_events(
-        &self,
-        account_id: &str,
-        limit: usize,
-    ) -> StorageResult<Vec<RiskAuditEvent>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, account_id, event_type, severity, ticker, metric_value, threshold, details_json, created_at
-             FROM risk_audit_log
-             WHERE account_id = ?1
-             ORDER BY id DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![account_id, limit.clamp(1, 500) as i64], |r| {
-                Ok(RiskAuditEvent {
-                    id: r.get(0)?,
-                    account_id: r.get(1)?,
-                    event_type: r.get(2)?,
-                    severity: r.get(3)?,
-                    ticker: r.get(4)?,
-                    metric_value: r.get(5)?,
-                    threshold: r.get(6)?,
-                    details_json: r.get(7)?,
-                    created_at: r.get(8)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
     }
 }

@@ -32,6 +32,16 @@ pub struct ServerState {
     pub tx: broadcast::Sender<DomainEvent>,
     pub token: String,
     pub token_path: PathBuf,
+    pub allowed_origins: Arc<Vec<String>>,
+}
+
+pub fn default_allowed_origins(port: u16) -> Vec<String> {
+    vec![
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+        "http://127.0.0.1:5173".to_string(),
+        "http://localhost:5173".to_string(),
+    ]
 }
 
 fn generate_ephemeral_token() -> String {
@@ -41,24 +51,43 @@ fn generate_ephemeral_token() -> String {
 }
 
 fn write_token_file(path: &std::path::Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, token)?;
+    let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(token.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
     if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         if let Some(tok) = auth.strip_prefix("Bearer ") {
-            if tok.trim() == expected {
+            if ct_eq(tok.trim(), expected) {
                 return true;
             }
         }
@@ -67,13 +96,22 @@ fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
         for part in cookie.split(';') {
             let trimmed = part.trim();
             if let Some(val) = trimmed.strip_prefix("folium_session=") {
-                if val == expected {
+                if ct_eq(val, expected) {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+fn blocking_err(err: tokio::task::JoinError) -> Response {
+    tracing::error!("blocking task failed: {err}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "internal server error" })),
+    )
+        .into_response()
 }
 
 fn app_err_response(err: AppError) -> Response {
@@ -83,21 +121,24 @@ fn app_err_response(err: AppError) -> Response {
         AppError::Rejected(m) => (StatusCode::BAD_REQUEST, m),
         AppError::Domain(e) => (StatusCode::BAD_REQUEST, e.to_string()),
         AppError::Storage(folium_storage::StorageError::Conflict(m)) => (StatusCode::CONFLICT, m),
-        other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        other => {
+            tracing::error!("internal API error: {other}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal server error".to_string(),
+            )
+        }
     };
     (status, Json(json!({ "error": msg }))).into_response()
 }
 
-pub fn build_router(state: ServerState, port: u16) -> Router {
-    let allowed = [
-        format!("http://127.0.0.1:{port}"),
-        format!("http://localhost:{port}"),
-        "http://127.0.0.1:5173".to_string(),
-        "http://localhost:5173".to_string(),
-    ];
+pub fn build_router(state: ServerState, _port: u16) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(
-            allowed.iter().filter_map(|s| HeaderValue::from_str(s).ok()),
+            state
+                .allowed_origins
+                .iter()
+                .filter_map(|s| HeaderValue::from_str(s).ok()),
         ))
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
@@ -134,8 +175,12 @@ pub fn build_router(state: ServerState, port: u16) -> Router {
         .with_state(state)
 }
 
-async fn health_handler(State(st): State<ServerState>) -> impl IntoResponse {
-    Json(st.app.health())
+async fn health_handler(State(st): State<ServerState>) -> Response {
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || app.health()).await {
+        Ok(h) => Json(h).into_response(),
+        Err(e) => blocking_err(e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -144,7 +189,7 @@ struct AuthQuery {
 }
 
 async fn auth_bootstrap(State(st): State<ServerState>, Query(q): Query<AuthQuery>) -> Response {
-    if q.token != st.token {
+    if !ct_eq(&q.token, &st.token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid token" }))).into_response();
     }
     let cookie = format!(
@@ -160,12 +205,25 @@ async fn auth_bootstrap(State(st): State<ServerState>, Query(q): Query<AuthQuery
 
 async fn ws_handler(
     State(st): State<ServerState>,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
+    req: axum::extract::Request,
 ) -> Response {
-    if !is_authorized(&headers, &st.token) {
+    if !is_authorized(req.headers(), &st.token) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
+    if let Some(origin) = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !st.allowed_origins.iter().any(|o| o == origin) {
+            return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+        }
+    }
+    let (mut parts, _) = req.into_parts();
+    let ws = match <WebSocketUpgrade as axum::extract::FromRequestParts<ServerState>>::from_request_parts(&mut parts, &st).await {
+        Ok(w) => w,
+        Err(rej) => return rej.into_response(),
+    };
     let rx = st.tx.subscribe();
     ws.on_upgrade(move |socket| handle_ws(socket, rx))
 }
@@ -203,9 +261,11 @@ async fn data_tickers(State(st): State<ServerState>, headers: HeaderMap) -> Resp
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match st.app.market.get_available_tickers() {
-        Ok(list) => Json(json!({ "tickers": list })).into_response(),
-        Err(e) => app_err_response(AppError::Storage(e)),
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || app.market.get_available_tickers()).await {
+        Ok(Ok(list)) => Json(json!({ "tickers": list })).into_response(),
+        Ok(Err(e)) => app_err_response(AppError::Storage(e)),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -223,9 +283,12 @@ async fn data_inspect(
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match st.app.inspect_ticker(&symbol, q.limit.unwrap_or(180)) {
-        Ok(data) => Json(data).into_response(),
-        Err(e) => app_err_response(e),
+    let app = st.app.clone();
+    let lim = q.limit.unwrap_or(180);
+    match tokio::task::spawn_blocking(move || app.inspect_ticker(&symbol, lim)).await {
+        Ok(Ok(data)) => Json(data).into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -237,9 +300,12 @@ async fn scanner_signals(
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match st.app.scan_signals(q.limit.unwrap_or(45)) {
-        Ok(signals) => Json(json!({ "signals": signals })).into_response(),
-        Err(e) => app_err_response(e),
+    let app = st.app.clone();
+    let lim = q.limit.unwrap_or(45);
+    match tokio::task::spawn_blocking(move || app.scan_signals(lim)).await {
+        Ok(Ok(signals)) => Json(json!({ "signals": signals })).into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -247,9 +313,11 @@ async fn portfolio_summary(State(st): State<ServerState>, headers: HeaderMap) ->
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match st.app.portfolio_summary() {
-        Ok(sum) => Json(sum).into_response(),
-        Err(e) => app_err_response(e),
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || app.portfolio_summary()).await {
+        Ok(Ok(sum)) => Json(sum).into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -261,9 +329,12 @@ async fn portfolio_fills(
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match st.app.state.list_fills("paper_default", q.limit.unwrap_or(50)) {
-        Ok(fills) => Json(json!({ "fills": fills })).into_response(),
-        Err(e) => app_err_response(AppError::Storage(e)),
+    let app = st.app.clone();
+    let lim = q.limit.unwrap_or(50);
+    match tokio::task::spawn_blocking(move || app.state.list_fills("paper_default", lim)).await {
+        Ok(Ok(fills)) => Json(json!({ "fills": fills })).into_response(),
+        Ok(Err(e)) => app_err_response(AppError::Storage(e)),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -275,9 +346,11 @@ async fn orders_preview(
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match st.app.preview_order(&req) {
-        Ok(res) => Json(res).into_response(),
-        Err(e) => app_err_response(e),
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || app.preview_order(&req)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -289,8 +362,15 @@ async fn orders_execute(
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match st.app.execute_order(&req) {
-        Ok(fill) => {
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || {
+        let fill = app.execute_order(&req)?;
+        let summary = app.portfolio_summary().ok();
+        Ok::<_, AppError>((fill, summary))
+    })
+    .await
+    {
+        Ok(Ok((fill, summary))) => {
             let _ = st.tx.send(DomainEvent::OrderFilled {
                 fill_id: fill.fill_id.clone(),
                 order_id: fill.order_id.clone(),
@@ -299,7 +379,7 @@ async fn orders_execute(
                 quantity_shares: fill.quantity_shares,
                 execution_price_idr: (fill.execution_price_sen as f64) / 100.0,
             });
-            if let Ok(sum) = st.app.portfolio_summary() {
+            if let Some(sum) = summary {
                 let _ = st.tx.send(DomainEvent::PortfolioUpdated {
                     account_id: sum.account_id,
                     nav_idr: sum.nav_idr,
@@ -308,7 +388,8 @@ async fn orders_execute(
             }
             (StatusCode::CREATED, Json(fill)).into_response()
         }
-        Err(e) => app_err_response(e),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -321,9 +402,11 @@ async fn backtest_run(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let req = body.map(|b| b.0).unwrap_or_default();
-    match st.app.run_backtest_mode(&req) {
-        Ok(rep) => Json(rep).into_response(),
-        Err(e) => app_err_response(e),
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || app.run_backtest_mode(&req)).await {
+        Ok(Ok(rep)) => Json(rep).into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -346,27 +429,34 @@ async fn backtest_report_html(
         model_id: q.model_id,
         ..BacktestRequest::default()
     };
-    let rep = match st.app.run_backtest_mode(&req) {
-        Ok(r) => r,
-        Err(e) => return app_err_response(e),
-    };
-    let arena = st.app.run_arena().unwrap_or_default();
-    let html = render_html_report(&rep, &arena);
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        html,
-    )
-        .into_response()
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || {
+        let rep = app.run_backtest_mode(&req)?;
+        let arena = app.run_arena().unwrap_or_default();
+        Ok::<_, AppError>(render_html_report(&rep, &arena))
+    })
+    .await
+    {
+        Ok(Ok(html)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            html,
+        )
+            .into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
+    }
 }
 
 async fn arena_run(State(st): State<ServerState>, headers: HeaderMap) -> Response {
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match st.app.run_arena() {
-        Ok(entries) => Json(json!({ "entries": entries })).into_response(),
-        Err(e) => app_err_response(e),
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || app.run_arena()).await {
+        Ok(Ok(entries)) => Json(json!({ "entries": entries })).into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -374,8 +464,9 @@ async fn portfolio_export_csv(State(st): State<ServerState>, headers: HeaderMap)
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match st.app.export_ledger_csv() {
-        Ok(csv) => (
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || app.export_ledger_csv()).await {
+        Ok(Ok(csv)) => (
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -387,7 +478,8 @@ async fn portfolio_export_csv(State(st): State<ServerState>, headers: HeaderMap)
             csv,
         )
             .into_response(),
-        Err(e) => app_err_response(e),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -395,9 +487,11 @@ async fn risk_status(State(st): State<ServerState>, headers: HeaderMap) -> Respo
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match st.app.risk_status() {
-        Ok(status) => Json(status).into_response(),
-        Err(e) => app_err_response(e),
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || app.risk_status()).await {
+        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -416,17 +510,30 @@ async fn risk_kill_switch(
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let reason = req.reason.as_deref().unwrap_or("Manual API toggle");
-    let status = st.app.set_kill_switch(req.active, "api", reason);
-    let _ = st.tx.send(DomainEvent::RiskAlert {
-        severity: if req.active { "CRITICAL" } else { "INFO" }.to_string(),
-        message: format!(
-            "Kill-switch {}: {}",
-            if req.active { "ENGAGED" } else { "CLEARED" },
-            reason
-        ),
-    });
-    Json(status).into_response()
+    let reason = req
+        .reason
+        .unwrap_or_else(|| "Manual API toggle".to_string());
+    let active = req.active;
+    let app = st.app.clone();
+    let reason_for_task = reason.clone();
+    match tokio::task::spawn_blocking(move || {
+        app.set_kill_switch(active, "api", &reason_for_task)
+    })
+    .await
+    {
+        Ok(status) => {
+            let _ = st.tx.send(DomainEvent::RiskAlert {
+                severity: if active { "CRITICAL" } else { "INFO" }.to_string(),
+                message: format!(
+                    "Kill-switch {}: {}",
+                    if active { "ENGAGED" } else { "CLEARED" },
+                    reason
+                ),
+            });
+            Json(status).into_response()
+        }
+        Err(e) => blocking_err(e),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -460,12 +567,16 @@ async fn jobs_sync(
                 .into_response();
             }
             Err(e) => {
-                let cached = st
-                    .app
-                    .market
-                    .load_ohlcv(tk, None)
-                    .map(|b| b.len())
-                    .unwrap_or(0);
+                let app = st.app.clone();
+                let tk_owned = tk.to_string();
+                let cached = tokio::task::spawn_blocking(move || {
+                    app.market
+                        .load_ohlcv(&tk_owned, None)
+                        .map(|b| b.len())
+                        .unwrap_or(0)
+                })
+                .await
+                .unwrap_or(0);
                 let _ = st.tx.send(DomainEvent::SyncProgress {
                     ticker: tk.to_string(),
                     done: 1,
@@ -482,10 +593,24 @@ async fn jobs_sync(
         }
     }
 
-    let tickers = st.app.market.get_available_tickers().unwrap_or_default();
-    let count = tickers.len();
-    let (min_date, max_date) = st.app.market.date_range().unwrap_or((None, None));
-    let snap = st.app.snapshot_meta().ok();
+    let app = st.app.clone();
+    let (count, min_date, max_date, snapshot_available) = match tokio::task::spawn_blocking(
+        move || {
+            let count = app
+                .market
+                .get_available_tickers()
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let (min_date, max_date) = app.market.date_range().unwrap_or((None, None));
+            let snapshot_available = app.snapshot_meta().map(|s| s.available).unwrap_or(false);
+            (count, min_date, max_date, snapshot_available)
+        },
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => return blocking_err(e),
+    };
     let _ = st.tx.send(DomainEvent::SyncProgress {
         ticker: "ALL".to_string(),
         done: count,
@@ -496,7 +621,7 @@ async fn jobs_sync(
         "tickers": count,
         "min_date": min_date,
         "max_date": max_date,
-        "snapshot_available": snap.map(|s| s.available).unwrap_or(false),
+        "snapshot_available": snapshot_available,
     }))
     .into_response()
 }
@@ -505,9 +630,11 @@ async fn models_list(State(st): State<ServerState>, headers: HeaderMap) -> Respo
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match st.app.list_models() {
-        Ok(models) => Json(json!({ "models": models })).into_response(),
-        Err(e) => app_err_response(e),
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || app.list_models()).await {
+        Ok(Ok(models)) => Json(json!({ "models": models })).into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -519,9 +646,15 @@ async fn models_promote(
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match st.app.promote_model(&id, "api", "Promoted via folium-server") {
-        Ok(m) => Json(m).into_response(),
-        Err(e) => app_err_response(e),
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || {
+        app.promote_model(&id, "api", "Promoted via folium-server")
+    })
+    .await
+    {
+        Ok(Ok(m)) => Json(m).into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -533,16 +666,27 @@ async fn models_archive(
     if !is_authorized(&headers, &st.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match st.app.archive_model(&id, "api", "Archived via folium-server") {
-        Ok(m) => Json(m).into_response(),
-        Err(e) => app_err_response(e),
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || {
+        app.archive_model(&id, "api", "Archived via folium-server")
+    })
+    .await
+    {
+        Ok(Ok(m)) => Json(m).into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
-async fn snapshot_meta(State(st): State<ServerState>) -> Response {
-    match st.app.snapshot_meta() {
-        Ok(m) => Json(m).into_response(),
-        Err(e) => app_err_response(e),
+async fn snapshot_meta(State(st): State<ServerState>, headers: HeaderMap) -> Response {
+    if !is_authorized(&headers, &st.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let app = st.app.clone();
+    match tokio::task::spawn_blocking(move || app.snapshot_meta()).await {
+        Ok(Ok(m)) => Json(m).into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -553,27 +697,38 @@ struct MonthsQuery {
 
 async fn snapshot_ksei(
     State(st): State<ServerState>,
+    headers: HeaderMap,
     Path(symbol): Path<String>,
     Query(q): Query<MonthsQuery>,
 ) -> Response {
-    match st.app.snapshot_ksei(&symbol, q.months.unwrap_or(12)) {
-        Ok(rows) => Json(json!({ "symbol": symbol, "rows": rows })).into_response(),
-        Err(e) => app_err_response(e),
+    if !is_authorized(&headers, &st.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let app = st.app.clone();
+    let months = q.months.unwrap_or(12);
+    let sym_resp = symbol.clone();
+    match tokio::task::spawn_blocking(move || app.snapshot_ksei(&symbol, months)).await {
+        Ok(Ok(rows)) => Json(json!({ "symbol": sym_resp, "rows": rows })).into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
 async fn snapshot_research(
     State(st): State<ServerState>,
+    headers: HeaderMap,
     Path(symbol): Path<String>,
     Query(q): Query<LimitQuery>,
 ) -> Response {
-    match st
-        .app
-        .snapshot
-        .research_for_ticker(&symbol, q.limit.unwrap_or(120))
-    {
-        Ok(rows) => Json(rows).into_response(),
-        Err(e) => app_err_response(AppError::Storage(e)),
+    if !is_authorized(&headers, &st.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let app = st.app.clone();
+    let lim = q.limit.unwrap_or(120);
+    match tokio::task::spawn_blocking(move || app.snapshot.research_for_ticker(&symbol, lim)).await {
+        Ok(Ok(rows)) => Json(rows).into_response(),
+        Ok(Err(e)) => app_err_response(AppError::Storage(e)),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -586,25 +741,32 @@ struct ScreenerQuery {
 
 async fn snapshot_screener(
     State(st): State<ServerState>,
+    headers: HeaderMap,
     Query(q): Query<ScreenerQuery>,
 ) -> Response {
-    let meta = match st.app.snapshot_meta() {
-        Ok(m) => m,
-        Err(e) => return app_err_response(e),
-    };
-    match st.app.snapshot_screener(
-        q.in_idx500.unwrap_or(true),
-        q.min_adv20.unwrap_or(0.0),
-        q.limit.unwrap_or(100),
-    ) {
-        Ok(rows) => Json(json!({
+    if !is_authorized(&headers, &st.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let app = st.app.clone();
+    let in_idx500 = q.in_idx500.unwrap_or(true);
+    let min_adv20 = q.min_adv20.unwrap_or(0.0);
+    let lim = q.limit.unwrap_or(100);
+    match tokio::task::spawn_blocking(move || {
+        let meta = app.snapshot_meta()?;
+        let rows = app.snapshot_screener(in_idx500, min_adv20, lim)?;
+        Ok::<_, AppError>((meta, rows))
+    })
+    .await
+    {
+        Ok(Ok((meta, rows))) => Json(json!({
             "available": meta.available,
             "data_as_of": meta.data_as_of,
             "active_research_model_id": meta.active_research_model_id,
             "rows": rows
         }))
         .into_response(),
-        Err(e) => app_err_response(e),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -613,10 +775,20 @@ struct DaysQuery {
     days: Option<usize>,
 }
 
-async fn snapshot_macro(State(st): State<ServerState>, Query(q): Query<DaysQuery>) -> Response {
-    match st.app.snapshot_macro(q.days.unwrap_or(60)) {
-        Ok(rows) => Json(json!({ "rows": rows })).into_response(),
-        Err(e) => app_err_response(e),
+async fn snapshot_macro(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    Query(q): Query<DaysQuery>,
+) -> Response {
+    if !is_authorized(&headers, &st.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let app = st.app.clone();
+    let days = q.days.unwrap_or(60);
+    match tokio::task::spawn_blocking(move || app.snapshot_macro(days)).await {
+        Ok(Ok(rows)) => Json(json!({ "rows": rows })).into_response(),
+        Ok(Err(e)) => app_err_response(e),
+        Err(e) => blocking_err(e),
     }
 }
 
@@ -654,6 +826,7 @@ pub async fn run_server(app: Arc<FoliumApp>, port: u16) -> anyhow::Result<String
         tx,
         token: token.clone(),
         token_path: token_path.clone(),
+        allowed_origins: Arc::new(default_allowed_origins(port)),
     };
     let router = build_router(state, port);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -712,6 +885,7 @@ mod tests {
             tx,
             token: "test-tok".into(),
             token_path: dir.path().join("daemon.token"),
+            allowed_origins: Arc::new(default_allowed_origins(8000)),
         };
         let router = build_router(state, 8000);
 
@@ -807,5 +981,69 @@ mod tests {
                 assert!(ct.starts_with(ct_prefix), "unexpected content-type {ct}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_auth_and_ws_origin_enforced() {
+        let dir = tempdir().unwrap();
+        let cfg = FoliumConfig::load_from_home(dir.path());
+        let app = Arc::new(FoliumApp::new(cfg).unwrap());
+        let (tx, _) = broadcast::channel(8);
+        let state = ServerState {
+            app,
+            tx,
+            token: "test-tok".into(),
+            token_path: dir.path().join("daemon.token"),
+            allowed_origins: Arc::new(default_allowed_origins(8000)),
+        };
+        let router = build_router(state, 8000);
+
+        // Unauthenticated snapshot request returns 401
+        let unauth = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/snapshot/meta")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated snapshot request returns 200
+        let authed = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/snapshot/meta")
+                    .header("authorization", "Bearer test-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+
+        // WebSocket upgrade with disallowed Origin returns 403
+        let bad_origin = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/ws/events")
+                    .header("authorization", "Bearer test-tok")
+                    .header("origin", "http://evil.example")
+                    .header("connection", "Upgrade")
+                    .header("upgrade", "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
     }
 }

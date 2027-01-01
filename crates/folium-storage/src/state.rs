@@ -339,7 +339,7 @@ impl StateRepo {
              FROM fills WHERE account_id = ?1 ORDER BY executed_at DESC LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![account_id, limit as i64], |r| {
+            .query_map(params![account_id, limit.clamp(1, 5_000) as i64], |r| {
                 let side_s: String = r.get(4)?;
                 Ok(FillRecord {
                     fill_id: r.get(0)?,
@@ -413,6 +413,47 @@ impl StateRepo {
             }
         }
 
+        if commission_sen < 0 || tax_sen < 0 || levy_sen < 0 || slippage_sen < 0 {
+            return Err(StorageError::Conflict(
+                "negative execution fee component".into(),
+            ));
+        }
+        let notional_sen = execution_price_sen
+            .checked_mul(quantity_shares)
+            .ok_or_else(|| StorageError::Conflict("order notional overflow".into()))?;
+
+        match side {
+            Side::Buy => {
+                let cash_sen: i64 = tx.query_row(
+                    "SELECT COALESCE(SUM(cash_delta_sen), 0) FROM ledger_entries WHERE account_id = ?1",
+                    params![account_id],
+                    |r| r.get(0),
+                )?;
+                let required = notional_sen
+                    .checked_add(commission_sen)
+                    .ok_or_else(|| {
+                        StorageError::Conflict("order cash requirement overflow".into())
+                    })?;
+                if cash_sen < required {
+                    return Err(StorageError::Conflict(
+                        "insufficient cash balance at commit".into(),
+                    ));
+                }
+            }
+            Side::Sell => {
+                let held_shares: i64 = tx.query_row(
+                    "SELECT COALESCE(SUM(shares_delta), 0) FROM ledger_entries WHERE account_id = ?1 AND ticker = ?2",
+                    params![account_id, ticker],
+                    |r| r.get(0),
+                )?;
+                if held_shares < quantity_shares {
+                    return Err(StorageError::Conflict(
+                        "insufficient share balance at commit".into(),
+                    ));
+                }
+            }
+        }
+
         let now = Utc::now().to_rfc3339();
         let order_id = Uuid::now_v7().to_string();
         let fill_id = Uuid::now_v7().to_string();
@@ -461,7 +502,6 @@ impl StateRepo {
             ],
         )?;
 
-        let notional_sen = execution_price_sen * quantity_shares;
         match side {
             Side::Buy => {
                 tx.execute(
@@ -617,7 +657,8 @@ impl StateRepo {
             params![version_id, m.stage, actor, reason, now],
         )?;
         tx.commit()?;
-        Ok(self.get_model(version_id)?.expect("promoted model exists"))
+        self.get_model(version_id)?
+            .ok_or_else(|| StorageError::NotFound(format!("model {version_id}")))
     }
 
     pub fn archive_model(&self, version_id: &str, actor: &str, reason: &str) -> StorageResult<ModelVersion> {
@@ -644,7 +685,8 @@ impl StateRepo {
             params![version_id, m.stage, actor, reason, now],
         )?;
         tx.commit()?;
-        Ok(self.get_model(version_id)?.expect("archived model exists"))
+        self.get_model(version_id)?
+            .ok_or_else(|| StorageError::NotFound(format!("model {version_id}")))
     }
 
     pub fn insert_model_for_test(&self, m: &ModelVersion) -> StorageResult<()> {

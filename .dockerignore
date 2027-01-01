@@ -25,13 +25,21 @@ ENV/
 
 # Local database & temp outputs (will be volume mounted)
 data/*.db
+data/eulerpool/
 outputs/logs/*.log
 outputs/backtest_results/*
 !outputs/backtest_results/.gitkeep
 !data/.gitkeep
 
-# Graphify & build artifacts
+# Build artifacts, workspaces, private docs & bundles
+target/
+web/node_modules/
+ml_lab/
+artifacts/
+Research_and_Journal/
+context/
 graphify-out/
 *.egg-info/
+*.zip
 dist/
 build/

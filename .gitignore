@@ -11,9 +11,6 @@ graphify-out/
 # Outputs & Temporary runs
 outputs/
 *.whl
-user_profile.json
-scipy_pypi.json
-install_uv.sh
 dist/
 build/
 *.spec
@@ -27,13 +24,8 @@ data/ihsg_trading.db*
 data/*.db*
 .cache/
 
-# MLOps & Model Artifacts
-mlruns/
-mlflow.db*
-.dvc/cache/
-artifacts/registry.db*
+# Model Artifacts
 artifacts/*.db*
-artifacts/saved_models/*.pkl
 artifacts/models/
 artifacts/research/
 
@@ -46,6 +38,7 @@ data/folium_snapshot.db*
 data/folium_state.db*
 ml_lab/.venv/
 ml_lab/data/
+ml_lab/*.zip
 target/
 web/node_modules/
 web/dist/

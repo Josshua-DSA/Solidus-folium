@@ -21,7 +21,13 @@ import polars as pl
 
 from ml_lab.features import FEATURE_NAMES, FEATURE_SCHEMA_HASH
 from ml_lab.features_v2 import FEATURE_SCHEMA_HASH_V2, SEQ_CHANNELS, SEQ_LEN, TAB_DIM
-from ml_lab.registry import _connect, next_version, register_bundle, upsert_research_bundle
+from ml_lab.registry import (
+    _connect,
+    next_version,
+    promote_version,
+    register_bundle,
+    upsert_research_bundle,
+)
 
 ALLOWED_MODEL_TYPES = ("xgboost", "lightgbm", "ensemble", "autoencoder", "neural")
 ALLOWED_TRACKS = ("production", "research")
@@ -30,6 +36,17 @@ REQUIRED_RESEARCH_COLS = REQUIRED_OOS_COLS | {"alpha_z", "confidence_1_5", "top_
 MAX_TOL_CEILING = 1e-4
 PROB_SUM_TOL = 1e-3
 DEFAULT_MAX_DATE = "2026-12-28"
+SAFE_VERSION_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+
+
+def _validate_version_id(version_id: str) -> str:
+    vid = version_id.strip()
+    if not vid or ".." in vid or not SAFE_VERSION_ID_RE.match(vid):
+        raise ValueError(
+            f"Invalid version_id override {version_id!r}; must match "
+            f"{SAFE_VERSION_ID_RE.pattern!r} without path traversal"
+        )
+    return vid
 
 
 def _sha256_file(path: pathlib.Path) -> str:
@@ -376,6 +393,7 @@ def import_kaggle_bundle(
     snapshot_out: pathlib.Path | None = None,
     clean_dir: pathlib.Path | None = None,
     max_date: str = DEFAULT_MAX_DATE,
+    version_id_override: str | None = None,
 ) -> dict[str, Any]:
     """Validate and atomically import a Kaggle model bundle (.zip or directory)."""
     src = pathlib.Path(source)
@@ -390,8 +408,10 @@ def import_kaggle_bundle(
             extract_dir.mkdir(parents=True, exist_ok=True)
             _safe_extract_zip(src, extract_dir)
             bundle_root = _resolve_bundle_root(extract_dir)
+            is_staged = True
         else:
             bundle_root = _resolve_bundle_root(src)
+            is_staged = False
 
         manifest_path = bundle_root / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -408,6 +428,20 @@ def import_kaggle_bundle(
             )
         if promote and track != "production":
             raise PermissionError("Research track models cannot be promoted to production")
+        if version_id_override is not None and track != "production":
+            raise ValueError("version_id_override is only supported for production track bundles")
+
+        if version_id_override is not None:
+            override_vid = _validate_version_id(version_id_override)
+            if manifest.get("version_id") != override_vid:
+                if not is_staged:
+                    staged_dir = pathlib.Path(tmp_name) / "staged"
+                    shutil.copytree(bundle_root, staged_dir)
+                    bundle_root = staged_dir
+                    manifest_path = bundle_root / "manifest.json"
+                    is_staged = True
+                manifest["version_id"] = override_vid
+                manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
         artifacts = manifest.get("artifacts")
         if not isinstance(artifacts, dict) or "oos_predictions" not in artifacts:
@@ -465,6 +499,23 @@ def import_kaggle_bundle(
 
             if existing is not None:
                 if existing[0] == manifest_sha:
+                    if promote and existing[1] != "production":
+                        promote_version(
+                            state_db,
+                            version_id,
+                            actor="kaggle_import",
+                            reason="Promoted existing bundle via kaggle_import",
+                        )
+                        return {
+                            "status": "promoted_existing",
+                            "track": "production",
+                            "version_id": version_id,
+                            "promoted": True,
+                            "stage": "production",
+                            "manifest_sha256": manifest_sha,
+                            "golden_max_abs_diff": max_golden_diff,
+                            "oos_stats": oos_stats,
+                        }
                     return {
                         "status": "already_imported",
                         "track": "production",
@@ -481,25 +532,29 @@ def import_kaggle_bundle(
 
             dest_dir = artifacts_dir / "models" / version_id
             _atomic_copy_dir(bundle_root, dest_dir)
-            register_bundle(
-                state_db,
-                model_type=model_type,
-                version_id=version_id,
-                version_num=version_num,
-                bundle_rel_dir=f"models/{version_id}",
-                manifest_sha256=manifest_sha,
-                artifact_sha256=verified_shas["model"],
-                feature_schema_hash=schema_hash,
-                opset_version=opset_version,
-                metrics=metrics,
-                config=manifest.get("training_provenance", {}),
-                track="production",
-                promote=promote,
-                actor="kaggle_import",
-                runtime_format="onnx",
-                description=f"Imported Kaggle {model_type} ONNX bundle (opset {opset_version})",
-                tags=["kaggle", model_type, "onnx"],
-            )
+            try:
+                register_bundle(
+                    state_db,
+                    model_type=model_type,
+                    version_id=version_id,
+                    version_num=version_num,
+                    bundle_rel_dir=f"models/{version_id}",
+                    manifest_sha256=manifest_sha,
+                    artifact_sha256=verified_shas["model"],
+                    feature_schema_hash=schema_hash,
+                    opset_version=opset_version,
+                    metrics=metrics,
+                    config=manifest.get("training_provenance", {}),
+                    track="production",
+                    promote=promote,
+                    actor="kaggle_import",
+                    runtime_format="onnx",
+                    description=f"Imported Kaggle {model_type} ONNX bundle (opset {opset_version})",
+                    tags=["kaggle", model_type, "onnx"],
+                )
+            except BaseException:
+                shutil.rmtree(dest_dir, ignore_errors=True)
+                raise
             return {
                 "status": "imported",
                 "track": "production",

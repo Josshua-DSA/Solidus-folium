@@ -206,7 +206,7 @@ def _parse_confidence_1_5(conf_val: Any, model_id: str) -> int | None:
         raise ValueError(
             f"Research bundle {model_id!r} has non-finite confidence_1_5={conf_val!r}"
         )
-    return int(conf_val)
+    return int(round(f))
 
 
 def _iso_date(val: Any) -> str | None:
@@ -821,22 +821,66 @@ def _extract_macro_rows(clean_dir: pathlib.Path, cutoff_dt: dt.date) -> list[tup
     return rows
 
 
+def _load_existing_research_state(
+    existing_db: pathlib.Path,
+) -> tuple[list[tuple[Any, ...]], str]:
+    if not existing_db.is_file():
+        return [], ""
+    conn = sqlite3.connect(f"{existing_db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='research_oos_replay'"
+        ).fetchone()
+        if tbl is None:
+            return [], ""
+        rows = conn.execute(
+            """
+            SELECT model_id, date, ticker, fold_id, p_loss, p_neutral, p_profit,
+                   alpha_z, confidence_1_5, top_drivers
+            FROM research_oos_replay
+            """
+        ).fetchall()
+        if not rows:
+            return [], ""
+        active_model_id = ""
+        meta_tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='snapshot_meta'"
+        ).fetchone()
+        if meta_tbl is not None:
+            row = conn.execute(
+                "SELECT value FROM snapshot_meta WHERE key = 'active_research_model_id'"
+            ).fetchone()
+            if row is not None and row[0]:
+                active_model_id = str(row[0])
+        return rows, active_model_id
+    except sqlite3.Error:
+        return [], ""
+    finally:
+        conn.close()
+
+
 def build_snapshot(
     out_path: pathlib.Path,
     research_bundles: list[pathlib.Path] | None = None,
     *,
     clean_dir: pathlib.Path | None = None,
+    clear_research: bool = False,
 ) -> dict[str, Any]:
     out_path = pathlib.Path(out_path)
     src_dir = pathlib.Path(clean_dir) if clean_dir is not None else DEFAULT_CLEAN_DIR
-    tmp_path = out_path.with_suffix(".db.tmp")
+    tmp_path = out_path.with_name(f"{out_path.name}.tmp.{os.getpid()}")
 
     # Validate audit gate and research bundles before touching disk.
     cutoff_date, audit_sha = _load_audit_metadata(src_dir)
     cutoff_dt = dt.date.fromisoformat(cutoff_date)
-    research_rows, active_model_id = _load_and_validate_research_bundles(
-        research_bundles, cutoff_date
-    )
+    if research_bundles:
+        research_rows, active_model_id = _load_and_validate_research_bundles(
+            research_bundles, cutoff_date
+        )
+    elif clear_research:
+        research_rows, active_model_id = [], ""
+    else:
+        research_rows, active_model_id = _load_existing_research_state(out_path)
 
     ksei_full = _build_ksei_full(src_dir, cutoff_dt)
     ksei_rows = _extract_ksei_rows(ksei_full)
@@ -975,6 +1019,12 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="Optional research-track bundle dir (manifest.json + oos_predictions.parquet)",
     )
+    parser.add_argument(
+        "--clear-research",
+        action="store_true",
+        default=False,
+        help="Clear existing research_oos_replay rows when no --research-bundle is supplied",
+    )
     return parser.parse_args()
 
 
@@ -984,6 +1034,7 @@ def main() -> None:
         args.out,
         research_bundles=args.research_bundles,
         clean_dir=args.clean_dir,
+        clear_research=args.clear_research,
     )
     print(json.dumps(summary, indent=2))
 
